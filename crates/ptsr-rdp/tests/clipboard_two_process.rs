@@ -219,16 +219,12 @@ fn two_processes_exchange_text_in_both_directions() {
                     requests += 1;
                 }
                 let replies = ch.on_message(&pdu);
+                announced_own |= replies.iter().any(|pdu| msg_type(pdu) == MSG_FORMAT_LIST);
                 answer(&mut io, replies).expect("answer");
             }
             Ok(None) => {}
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => panic!("read: {e}"),
-        }
-        // Свой запрос: забрать текст партнёра так же, как это делает продукт.
-        if !requested && let Ok(request) = ch.request_text() {
-            write_pdu(&mut io, &request).expect("request");
-            requested = true;
         }
         // Партнёр прислал свой текст: объявляем собственный один раз.
         if ch.ready() && !announced_own {
@@ -239,12 +235,23 @@ fn two_processes_exchange_text_in_both_directions() {
             }
         }
         if let Some(text) = ch.take_incoming() {
-            incoming = Some(text);
+            assert_eq!(text, REMOTE_TEXT);
+            if requested {
+                assert!(incoming.replace(text).is_none());
+            } else {
+                // После автоматической доставки повторяем вставку вручную.
+                let request = ch.request_text().expect("second paste");
+                write_pdu(&mut io, &request).expect("request");
+                requested = true;
+            }
         }
     }
 
     assert_eq!(incoming.as_deref(), Some(REMOTE_TEXT), "текст партнёра");
-    assert!(requests >= 1, "партнёр должен был запросить наш текст");
+    assert_eq!(
+        requests, 1,
+        "партнёр должен был запросить наш текст один раз"
+    );
     assert_eq!(ch.take_incoming(), None, "текст отдаётся один раз");
 
     // Лишних PDU нет: после обмена партнёр молчит, подтверждений не размножаем.
@@ -354,11 +361,14 @@ fn peer_process_acts_as_the_remote_end() {
 
     let mut ch = Channel::new(both());
     ch.offer(REMOTE_TEXT).expect("offer");
-    // Дочерний процесс играет сервер: возможности и Monitor Ready первыми.
+    // У стенда обе стороны используют клиентский Channel. Локально переводим
+    // серверный экземпляр в готовность; на проводе Monitor Ready идёт только
+    // от сервера. Запрос данных должен сформировать сам Channel.
+    let opening = ch.on_message(&monitor_ready());
+    assert!(opening.iter().any(|pdu| msg_type(pdu) == MSG_FORMAT_LIST));
     open_as_server(&mut io, true).expect("server open");
 
-    let mut requested = false;
-    let mut saw_formats = false;
+    let mut requests = 0;
     let mut incoming = None;
     let deadline = Instant::now() + Duration::from_secs(20);
     // Выходим только по EOF от родителя: закрыть сокет с непрочитанными
@@ -366,26 +376,28 @@ fn peer_process_acts_as_the_remote_end() {
     while Instant::now() < deadline {
         match frames.next(&mut io) {
             Ok(Some(pdu)) => {
-                if msg_type(&pdu) == MSG_FORMAT_LIST {
-                    saw_formats = true;
-                }
                 let replies = ch.on_message(&pdu);
+                for reply in &replies {
+                    if msg_type(reply) == MSG_FORMAT_DATA_REQUEST {
+                        assert_eq!(msg_type(&pdu), MSG_FORMAT_LIST);
+                        assert_eq!(*reply, format_data_request(13));
+                        assert!(ch.awaiting_reply());
+                        requests += 1;
+                    }
+                }
                 answer(&mut io, replies).expect("answer");
             }
             Ok(None) => {}
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => panic!("peer read: {e}"),
         }
-        // Сервер запрашивает текст клиента после его Format List.
-        if !requested && saw_formats {
-            write_pdu(&mut io, &format_data_request(13)).expect("request");
-            requested = true;
-        }
         if let Some(text) = ch.take_incoming() {
-            incoming = Some(text);
+            assert!(incoming.replace(text).is_none());
         }
     }
 
+    assert_eq!(requests, 1);
+    assert!(!ch.awaiting_reply());
     assert_eq!(
         incoming.as_deref(),
         Some(PARENT_TEXT),

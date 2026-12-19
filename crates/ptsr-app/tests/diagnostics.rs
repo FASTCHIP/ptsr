@@ -1,6 +1,6 @@
 #![cfg(feature = "desktop")]
 
-use ptsr_model::{PasswordChange, ProfileDraft, Protocol, SecretText};
+use ptsr_model::{Language, PasswordChange, ProfileDraft, Protocol, SecretText, Settings};
 use ptsr_profiles::Store;
 use std::{collections::BTreeMap, ffi::OsString, fs, path::Path, process::Command};
 
@@ -65,6 +65,23 @@ fn diagnostics_separates_protocols_across_restarts() {
     check_report(&dir, 1, 0);
 }
 
+fn profile(protocol: Protocol, port: u16) -> ProfileDraft {
+    ProfileDraft {
+        id: None,
+        name: format!("Private-{protocol:?}-{port}"),
+        folder: String::new(),
+        protocol,
+        host: HOST.into(),
+        port,
+        username: "private-user".into(),
+        icon: None,
+        resolution: Default::default(),
+        rdp_options: Default::default(),
+        gateway: None,
+        tags: Vec::new(),
+    }
+}
+
 fn seed_profiles(dir: &Path) {
     let mut store = Store::open(dir).unwrap();
     for (protocol, port) in [
@@ -73,20 +90,7 @@ fn seed_profiles(dir: &Path) {
         (Protocol::Ssh, 4000),
         (Protocol::Rdp, 4000),
     ] {
-        let draft = ProfileDraft {
-            id: None,
-            name: format!("Private-{protocol:?}-{port}"),
-            folder: String::new(),
-            protocol,
-            host: HOST.into(),
-            port,
-            username: "private-user".into(),
-            icon: None,
-            resolution: Default::default(),
-            rdp_options: Default::default(),
-            gateway: None,
-            tags: Vec::new(),
-        };
+        let draft = profile(protocol, port);
         let change = if cfg!(windows) && protocol == Protocol::Rdp {
             PasswordChange::New(SecretText::new("synthetic-marker".into()))
         } else {
@@ -125,6 +129,12 @@ fn repeated_report(dir: &Path) -> Vec<u8> {
 }
 
 fn expected(ns: usize, nr: usize, quota: &str) -> Vec<u8> {
+    expected_policy(ns, nr, quota, "off", DEFAULT_CLIPBOARD)
+}
+
+const DEFAULT_CLIPBOARD: &str = "paste=cr-lf-tab copy_on_select=yes";
+
+fn expected_policy(ns: usize, nr: usize, quota: &str, idle: &str, clipboard: &str) -> Vec<u8> {
     let auth = if cfg!(windows) { "yes" } else { "no" };
     let cert = if nr > 0 {
         " pin=SHA256:00:11:22:33…ee:ff"
@@ -143,7 +153,8 @@ fn expected(ns: usize, nr: usize, quota: &str) -> Vec<u8> {
     };
     format!(
         "ptsr-diagnostics 1\napp: {}\nplatform: {} {}\n\
-            profiles: 4\nfolders: 0\nrdp_pins: {nr}\nssh_pins: {ns}\ndrafts: {quota}\nitems: 4\n\
+            profiles: 4\nfolders: 0\nrdp_pins: {nr}\nssh_pins: {ns}\ndrafts: {quota}\n\
+            input_idle: {idle}\nssh_clipboard: {clipboard}\nitems: 4\n\
             - profile rdp f***.p***.test:4000 stored_auth={auth}{cert}\n\
             - profile ssh f***.p***.test:4000 stored_auth=no{key}\n\
             - profile ssh f***.p***.test:4001 stored_auth=no{neighbor}\n\
@@ -153,6 +164,179 @@ fn expected(ns: usize, nr: usize, quota: &str) -> Vec<u8> {
         std::env::consts::ARCH
     )
     .into_bytes()
+}
+
+#[test]
+fn diagnostics_idle_policy_is_persisted_and_language_independent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("private-location");
+    seed_profiles(&dir);
+    for language in [Language::Ru, Language::En] {
+        for (minutes, prompts, interactive, idle) in [
+            (
+                Some(1),
+                false,
+                false,
+                "forms=1min prompts=no interactive=no",
+            ),
+            (
+                Some(5),
+                true,
+                false,
+                "forms=5min prompts=yes interactive=no",
+            ),
+            (
+                Some(5),
+                false,
+                true,
+                "forms=5min prompts=no interactive=yes",
+            ),
+            (
+                Some(1),
+                true,
+                true,
+                "forms=1min prompts=yes interactive=yes",
+            ),
+            (None, true, true, "off"),
+        ] {
+            let settings = Settings {
+                language,
+                draft_idle_minutes: minutes,
+                time_login_prompts: prompts,
+                time_interactive: interactive,
+                ..Settings::default()
+            };
+            Store::open(&dir)
+                .unwrap()
+                .save_settings(settings.clone())
+                .unwrap();
+            assert_eq!(Store::open(&dir).unwrap().snapshot().settings, settings);
+            let before = files(&dir);
+            assert!(repeated_report(&dir) == expected_policy(0, 2, EMPTY, idle, DEFAULT_CLIPBOARD));
+            assert!(files(&dir) == before);
+            println!("{language:?} input_idle: {idle}; exact twice, book unchanged");
+        }
+    }
+}
+
+#[test]
+fn diagnostics_ssh_clipboard_uses_saved_choices_in_both_languages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    seed_profiles(dir);
+    let check = |clipboard| {
+        let before = files(dir);
+        let wanted = expected_policy(0, 2, EMPTY, "off", clipboard);
+        for _ in 0..2 {
+            let out = diagnostics(dir);
+            assert_eq!(out.status.code(), Some(0));
+            assert!(out.stderr.is_empty() && out.stdout == wanted);
+            assert!(files(dir) == before);
+        }
+    };
+    for language in [Language::Ru, Language::En] {
+        for (confirm_all_ssh_pastes, copy_on_select, line) in [
+            (false, false, "paste=cr-lf-tab copy_on_select=no"),
+            (false, true, DEFAULT_CLIPBOARD),
+            (true, true, "paste=all copy_on_select=yes"),
+            (true, false, "paste=all copy_on_select=no"),
+        ] {
+            let settings = Settings {
+                language,
+                confirm_all_ssh_pastes,
+                copy_on_select,
+                ..Settings::default()
+            };
+            Store::open(dir)
+                .unwrap()
+                .save_settings(settings.clone())
+                .unwrap();
+            assert_eq!(Store::open(dir).unwrap().snapshot().settings, settings);
+            check(line);
+            println!("{language:?} ssh_clipboard: {line}; exact twice, book unchanged");
+        }
+        // Both keys are present and non-default in the last case.
+        let path = dir.join("profiles-v1.json");
+        let mut book: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let fields = book["settings"].as_object_mut().unwrap();
+        assert_eq!(fields.remove("confirm_all_ssh_pastes"), Some(true.into()));
+        assert_eq!(fields.remove("copy_on_select"), Some(false.into()));
+        fs::write(path, serde_json::to_vec(&book).unwrap()).unwrap();
+        check(DEFAULT_CLIPBOARD);
+        println!("{language:?} both absent: defaults, exact twice, book unchanged");
+    }
+}
+
+#[test]
+fn diagnostics_policy_keeps_the_report_limit() {
+    for (count, truncated) in [(188, "no"), (189, "yes")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut store = Store::open(dir).unwrap();
+        store
+            .save_profiles(
+                (900..900 + count)
+                    .rev()
+                    .map(|port| profile(Protocol::Ssh, port))
+                    .collect(),
+            )
+            .unwrap();
+        drop(store);
+        let before = files(dir);
+        let report = repeated_report(dir);
+        assert!(files(dir) == before);
+        let mut expected = format!(
+            "ptsr-diagnostics 1\napp: {}\nplatform: {} {}\n\
+             profiles: {count}\nfolders: 0\nrdp_pins: 0\nssh_pins: 0\ndrafts: {EMPTY}\n\
+             input_idle: off\nssh_clipboard: {DEFAULT_CLIPBOARD}\nitems: {count}\n",
+            ptsr_model::build_label(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        for port in 900..=1087 {
+            expected.push_str(&format!(
+                "- profile ssh f***.p***.test:{port} stored_auth=no\n"
+            ));
+        }
+        expected.push_str(&format!("truncated: {truncated}\n"));
+        assert_eq!(report.iter().filter(|&&b| b == b'\n').count(), 200);
+        assert!(report == expected.as_bytes());
+        println!(
+            "items={count} lines=200 visible=188 truncated={truncated}; exact twice, book unchanged"
+        );
+    }
+}
+
+#[test]
+fn diagnostics_idle_policy_refuses_invalid_duration_privately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    Store::open(dir)
+        .unwrap()
+        .save_settings(Settings {
+            draft_idle_minutes: Some(5),
+            ..Settings::default()
+        })
+        .unwrap();
+    let good = repeated_report(dir);
+    let path = dir.join("profiles-v1.json");
+    let original = fs::read(&path).unwrap();
+    let mut book: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(book["settings"]["draft_idle_minutes"], 5);
+    book["settings"]["draft_idle_minutes"] = 2.into();
+    fs::write(&path, serde_json::to_vec(&book).unwrap()).unwrap();
+    let before = files(dir);
+    for _ in 0..2 {
+        let out = diagnostics(dir);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr == b"invalid or unsupported store; original files kept\n");
+        assert!(files(dir) == before);
+    }
+    fs::write(path, original).unwrap();
+    assert!(repeated_report(dir) == good);
+    println!("invalid duration: exit=1 twice, fixed error only, book unchanged; restored");
 }
 
 #[cfg(windows)]

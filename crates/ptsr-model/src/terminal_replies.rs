@@ -1,10 +1,24 @@
 //! ANSI reports returned by an interactive terminal. No remote clipboard/window side effects.
+
+const MAX_REPLY_BYTES: usize = 1024;
+
 #[derive(Default)]
 pub struct TerminalReplies {
     bytes: Vec<u8>,
+    full: bool,
 }
 impl TerminalReplies {
+    fn reply(&mut self, data: &[u8]) {
+        if self.bytes.len() + data.len() > MAX_REPLY_BYTES {
+            // Stop at the first missed reply to preserve request order.
+            self.full = true;
+        } else {
+            self.bytes.extend_from_slice(data);
+        }
+    }
+
     pub fn take(&mut self) -> Vec<u8> {
+        self.full = false;
         std::mem::take(&mut self.bytes)
     }
 }
@@ -17,16 +31,19 @@ impl vt100::Callbacks for TerminalReplies {
         params: &[&[u16]],
         c: char,
     ) {
-        if i1.is_some() || i2.is_some() || c != 'n' || self.bytes.len() >= 1024 {
+        if i1.is_some()
+            || i2.is_some()
+            || c != 'n'
+            || self.full
+            || self.bytes.len() == MAX_REPLY_BYTES
+        {
             return;
         }
         match *params {
-            [&[5]] => self.bytes.extend_from_slice(b"\x1b[0n"),
+            [&[5]] => self.reply(b"\x1b[0n"),
             [&[6]] => {
                 let (y, x) = screen.cursor_position();
-                self.bytes.extend_from_slice(
-                    format!("\x1b[{};{}R", u32::from(y) + 1, u32::from(x) + 1).as_bytes(),
-                );
+                self.reply(format!("\x1b[{};{}R", u32::from(y) + 1, u32::from(x) + 1).as_bytes());
             }
             _ => (),
         }
@@ -48,6 +65,36 @@ mod tests {
         p.process(b"n\x1b[5n");
         assert_eq!(p.callbacks_mut().take(), b"\x1b[3;9R\x1b[0n");
         p.process(b"\x1b]52;c;?\x07");
+        assert!(p.callbacks_mut().take().is_empty());
+    }
+
+    #[test]
+    fn drain_keeps_only_a_complete_prefix_and_resets_the_budget() {
+        let mut p = vt100::Parser::new_with_callbacks(
+            vt100::Parser::DEFAULT_ROWS,
+            vt100::Parser::DEFAULT_COLS,
+            0,
+            TerminalReplies::default(),
+        );
+        // Four bytes remain. A cursor report does not fit; a later status
+        // must not overtake it. Splitting the input does not reset the cap.
+        p.process(&b"\x1b[5n".repeat(255));
+        p.process(b"\x1b[7;13H\x1b[6n\x1b[5n");
+        let replies = p.callbacks_mut().take();
+        assert_eq!(replies.len(), 1020);
+        assert_eq!(replies, b"\x1b[0n".repeat(255));
+
+        // A short status reply can also cross the limit.
+        p.process(&b"\x1b[5n".repeat(254));
+        p.process(b"\x1b[6n\x1b[5n");
+        let mut expected = b"\x1b[0n".repeat(254);
+        expected.extend_from_slice(b"\x1b[7;13R");
+        assert_eq!(p.callbacks_mut().take(), expected);
+
+        p.process(&b"\x1b[5n".repeat(257));
+        assert_eq!(p.callbacks_mut().take(), b"\x1b[0n".repeat(256));
+        p.process(b"\x1b[6n");
+        assert_eq!(p.callbacks_mut().take(), b"\x1b[7;13R");
         assert!(p.callbacks_mut().take().is_empty());
     }
 }

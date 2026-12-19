@@ -37,13 +37,16 @@ enum Action {
     Help,
     Version,
 }
+#[cfg(windows)]
+fn windows_home(local_app_data: Option<OsString>) -> Result<PathBuf> {
+    let base = PathBuf::from(local_app_data.ok_or_else(|| anyhow!("LOCALAPPDATA is not set"))?);
+    validate_local_absolute(&base, "profile directory")?;
+    Ok(base.join("PTSR/profile"))
+}
 fn default_home() -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        let base = PathBuf::from(
-            std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow!("LOCALAPPDATA is not set"))?,
-        );
-        Ok(base.join("PTSR/profile"))
+        windows_home(std::env::var_os("LOCALAPPDATA"))
     }
     #[cfg(not(windows))]
     {
@@ -160,6 +163,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> {
             let (s, d) = (PathBuf::from(s), PathBuf::from(d));
             validate_local_absolute(&s, "source draft")?;
             validate_local_absolute(&d, "destination file")?;
+            if !ptsr_model::draft_destination(&d) {
+                bail!("Invalid draft destination");
+            }
             Ok(Action::Recover(s, d))
         }
         // --delete-draft <file> --confirm
@@ -318,6 +324,25 @@ fn diagnostics_report(dir: &Path) -> Result<String> {
         }
         Err(_) => "unavailable".to_owned(),
     };
+    let settings = &snapshot.settings;
+    let yes_no = |enabled| if enabled { "yes" } else { "no" };
+    let input_idle = match settings.draft_idle_minutes {
+        None => "off".to_owned(),
+        Some(minutes) => format!(
+            "forms={minutes}min prompts={} interactive={}",
+            yes_no(settings.time_login_prompts),
+            yes_no(settings.time_interactive)
+        ),
+    };
+    let paste = if settings.confirm_all_ssh_pastes {
+        "all"
+    } else {
+        "cr-lf-tab"
+    };
+    let ssh_clipboard = format!(
+        "paste={paste} copy_on_select={}",
+        yes_no(settings.copy_on_select)
+    );
     Ok(ptsr_model::diagnostics::render(
         &[
             ("app", &label),
@@ -327,6 +352,8 @@ fn diagnostics_report(dir: &Path) -> Result<String> {
             ("rdp_pins", &rdp.len().to_string()),
             ("ssh_pins", &ssh.len().to_string()),
             ("drafts", &drafts),
+            ("input_idle", &input_idle),
+            ("ssh_clipboard", &ssh_clipboard),
         ],
         &rows,
         ptsr_model::diagnostics::MAX_LINES,
@@ -397,6 +424,10 @@ pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match action {
         Action::Recover(src, dst) => match ptsr_profiles::Store::recover_editor_copy(&src, &dst) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(ptsr_profiles::Error::CredentialLocked) => {
+                eprintln!("Recovery failed (original draft kept): could not decrypt the draft");
+                ExitCode::FAILURE
+            }
             Err(e) => {
                 eprintln!("Recovery failed (original draft kept): {e}");
                 ExitCode::FAILURE
@@ -505,21 +536,71 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn recovery_destination_matches_plaintext_policy_before_io() {
+        let parse_to = |dst: &str| {
+            parse([
+                "--recover-draft".into(),
+                r"\\?\C:\qa\draft.dpapi".into(),
+                dst.into(),
+            ])
+        };
+        let local = r"C:\qa\Новая копия.txt";
+        assert!(
+            matches!(parse_to(local), Ok(Action::Recover(_, path)) if path == Path::new(local))
+        );
+        for dst in [
+            r"C:\qa\..\out.txt",
+            r"C:\qa\out.txt:extra",
+            r"C:\qa\out.txt.",
+            r"\\?\UNC\example.invalid\share\out.txt",
+        ] {
+            assert!(parse_to(dst).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn audit_paths_require_absolute_disk_syntax_before_io() {
         let local = r"C:\qa\file.dpapi";
+        let id = "00000000-0000-4000-8000-000000000000";
+        assert!(windows_home(None).is_err());
+        for home in [r"C:\qa\Тест", r"\\?\C:\qa"] {
+            assert_eq!(
+                windows_home(Some(home.into())).unwrap(),
+                Path::new(home).join("PTSR/profile")
+            );
+        }
         for p in [
             r"\\example.invalid\share\draft.dpapi",
+            r"//example.invalid/share/draft.dpapi",
             r"\\?\UNC\example.invalid\share\a",
             r"\\.\pipe\fixture",
+            r"\rooted",
             r"Z:relative",
             r"relative",
+            "",
         ] {
+            assert!(windows_home(Some(p.into())).is_err());
             for args in [
                 vec!["--profile-dir", p],
                 vec!["--list-drafts", p],
+                vec!["--diagnostics", p],
                 vec!["--delete-draft", p, "--confirm"],
                 vec!["--recover-draft", p, local],
                 vec!["--recover-draft", local, p],
+                vec!["--list-rdp-pins", p],
+                vec!["--list-rdp-pins", p, "--full"],
+                vec![
+                    "--forget-rdp-pin",
+                    p,
+                    "localhost",
+                    "3389",
+                    PIN_A,
+                    "--confirm",
+                ],
+                vec!["--set-rdp-share", p, id, local],
+                vec!["--set-rdp-share", local, id, p],
+                vec!["--clear-rdp-share", p, id, "--confirm"],
             ] {
                 assert!(parse(args.into_iter().map(OsString::from)).is_err());
             }
@@ -760,14 +841,26 @@ mod tests {
                 port: 3389,
                 username: "operator17".to_owned(),
             };
-            store
-                .save_profile(
-                    draft,
-                    ptsr_model::PasswordChange::New(ptsr_model::SecretText::new(
-                        "Pw-marker-42".to_owned(),
-                    )),
-                )
-                .unwrap();
+            let change = ptsr_model::PasswordChange::New(ptsr_model::SecretText::new(
+                "Pw-marker-42".to_owned(),
+            ));
+            #[cfg(windows)]
+            assert!(store.save_profile(draft, change).unwrap().has_password);
+            #[cfg(not(windows))]
+            {
+                assert!(matches!(
+                    store.save_profile(draft.clone(), change),
+                    Err(ptsr_profiles::Error::VaultUnavailable)
+                ));
+                assert!(store.snapshot().profiles.is_empty());
+                drop(store);
+                store = ptsr_profiles::Store::open(&dir).unwrap();
+                assert!(store.snapshot().profiles.is_empty());
+                let saved = store
+                    .save_profile(draft, ptsr_model::PasswordChange::Keep)
+                    .unwrap();
+                assert!(!saved.has_password);
+            }
             store
                 .pin_rdp_leaf("srv01.corp.example.lan", 3389, PIN_A)
                 .unwrap();
@@ -775,11 +868,13 @@ mod tests {
         let report = diagnostics_report(&dir).unwrap();
         assert!(report.starts_with(ptsr_model::diagnostics::HEADER));
         assert!(report.contains("items: 1"), "{report}");
-        assert!(
-            report.contains("s***.c***.e***.lan:3389 stored_auth=yes"),
-            "{report}"
+        let auth = if cfg!(windows) { "yes" } else { "no" };
+        let expected = format!(
+            "- profile rdp s***.c***.e***.lan:3389 stored_auth={auth} pin=SHA256:00:11:22:33…ee:ff"
         );
-        assert!(report.contains("pin=SHA256:00:11:22:33…ee:ff"), "{report}");
+        let mut rows = report.lines().filter(|line| line.contains("stored_auth="));
+        assert_eq!(rows.next(), Some(expected.as_str()));
+        assert_eq!(rows.next(), None);
         let local = dir.to_string_lossy().into_owned();
         for forbidden in [
             "Проект",

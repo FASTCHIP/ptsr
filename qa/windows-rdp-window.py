@@ -60,12 +60,17 @@ def enabled(w, label):
 
 def connect(w, title, peer):
     require(peer.child.poll() is None, 'fixture is not alive')
-    start = len(peer.events())
-    row = w.choose(lambda n: n.startswith('▣') and title in n)
-    w.click(row['name'])
-    require(len(peer.events()) == start, 'single profile selection made a network connection')
-    enabled(w, '▷ Connect')
-    w.click('▷ Connect')
+    baseline = tuple(peer.events())
+    start = len(baseline)
+
+    def quiet():
+        require(peer.child.poll() is None, 'fixture is not alive')
+        require(tuple(peer.events()) == baseline, 'single profile selection made a network connection')
+        require(peer.child.poll() is None, 'fixture stopped before Connect')
+
+    w.select_profile(title)
+    quiet()
+    w.session_action('▷ Connect', before=quiet)
     return start
 
 
@@ -457,7 +462,7 @@ def exercise(args, home, clean, peer, record):
     pin = home/'profile/rdp-leaves-v1.json'
     require(not pin.exists(), 'fresh seed has a persisted pin')
     with OwnedWindow(args.exe, home, clean) as w:
-        enabled(w, 'Language: English')
+        w.ready_main()
         io = OwnedInput(w)
         record('owned_window', {'pid': w.p.pid, 'hwnd': w.hw, 'isolated_store': True})
 

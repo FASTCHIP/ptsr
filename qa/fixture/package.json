@@ -1,0 +1,9 @@
+{
+  "name": "ptsr-fixture-check",
+  "private": true,
+  "version": "0.0.0",
+  "dependencies": {
+    "ssh2": "1.17.0",
+    "node-pty": "1.1.0"
+  }
+}

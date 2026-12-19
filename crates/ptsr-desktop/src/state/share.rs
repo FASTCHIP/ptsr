@@ -429,4 +429,65 @@ mod tests {
             Some(&DriveOutcome::Unconfirmed("wait-capabilities".into()))
         );
     }
+
+    #[test]
+    fn team11_late_revoke_cannot_replace_retry() {
+        let profile = "p1";
+        let kept = PathBuf::from("C:/kept");
+        let mut share = RdpShare::answered(profile.into(), Some(kept.clone()), None);
+
+        assert_eq!(share.root(), Some(&kept));
+        assert_eq!(share.pending_id(), None);
+        assert!(share.describes(profile));
+        assert_eq!(share.error(), None);
+        assert!(!share.waiting_for(profile));
+
+        assert!(share.begin(profile.into(), 41));
+        assert_eq!(share.root(), Some(&kept));
+        assert_eq!(share.pending_id(), Some(41));
+        assert!(!share.describes(profile));
+        assert_eq!(share.error(), None);
+        assert!(share.waiting_for(profile));
+
+        share.unavailable(41, profile, "revoke unavailable".into());
+        assert_eq!(share.root(), Some(&kept));
+        assert_eq!(share.pending_id(), None);
+        assert!(share.describes(profile));
+        assert_eq!(share.error(), Some("revoke unavailable"));
+        assert!(!share.waiting_for(profile));
+
+        assert!(share.begin(profile.into(), 42));
+
+        for fresh in [false, true] {
+            if fresh {
+                assert!(share.accept(42, profile.into(), None, None));
+            }
+
+            let check = |share: &RdpShare| {
+                assert_eq!(share.root(), (!fresh).then_some(&kept));
+                assert_eq!(share.pending_id(), (!fresh).then_some(42));
+                assert_eq!(share.describes(profile), fresh);
+                assert!(!share.describes("p2"));
+                assert_eq!(share.error(), None);
+                assert_eq!(share.waiting_for(profile), !fresh);
+                assert!(!share.waiting_for("p2"));
+            };
+
+            check(&share);
+
+            assert!(!share.accept(41, profile.into(), Some(PathBuf::from("C:/stale")), None,));
+            check(&share);
+
+            assert!(!share.accept(
+                41,
+                profile.into(),
+                Some(kept.clone()),
+                Some("late refusal".into()),
+            ));
+            check(&share);
+
+            share.unavailable(41, profile, "late failure".into());
+            check(&share);
+        }
+    }
 }

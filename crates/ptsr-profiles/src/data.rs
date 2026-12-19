@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ptsr_model::{AccountMeta, ProfileDraft, ProfileMeta, Protocol, Settings};
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,30 @@ pub(crate) struct Database {
 fn read_settings<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Settings, D::Error> {
-    let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+    // Reject ambiguous keys before legacy migration can discard either value.
+    struct UniqueSettings;
+    impl<'de> serde::de::Visitor<'de> for UniqueSettings {
+        type Value = serde_json::Map<String, serde_json::Value>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("settings with unique keys")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if fields.contains_key(&key) {
+                    return Err(serde::de::Error::custom("duplicate setting"));
+                }
+                fields.insert(key, map.next_value()?);
+            }
+            Ok(fields)
+        }
+    }
+    let mut fields = d.deserialize_map(UniqueSettings)?;
     let font = fields.remove("terminal_font");
     let quality = fields.remove("rdp_quality");
     if font.is_some() || quality.is_some() {
@@ -103,7 +126,56 @@ pub(crate) struct Pin {
 pub struct MetadataExport {
     pub(crate) format: String,
     pub(crate) folders: BTreeSet<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "read_folder_tags"
+    )]
+    pub(crate) folder_tags: BTreeMap<String, Vec<String>>,
     pub(crate) sessions: Vec<SessionFields>,
+}
+
+// A duplicate JSON key must not hide an invalid or conflicting declaration.
+fn read_folder_tags<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, Vec<String>>, D::Error> {
+    struct Tags;
+    impl<'de> serde::de::Visitor<'de> for Tags {
+        type Value = BTreeMap<String, Vec<String>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique folder paths mapped to tag lists")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((path, tags)) = map.next_entry::<String, Vec<String>>()? {
+                if out.len() >= MAX_ROWS || out.insert(path, tags).is_some() {
+                    return Err(serde::de::Error::custom("invalid folder tag map"));
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Tags)
+}
+
+impl MetadataExport {
+    pub(crate) fn validate_source(&self) -> Result<()> {
+        if self.format != EXPORT_FORMAT {
+            return Err(Error::InvalidInput("import format"));
+        }
+        if self.sessions.len() > MAX_ROWS || self.folders.len() > MAX_ROWS {
+            return Err(Error::Limit);
+        }
+        // Untagged legacy previews still accept path aliases. Tagged files
+        // must identify each owner unambiguously before filtering selection.
+        if !self.folder_tags.is_empty() {
+            validate_folders(&self.folders, &self.folder_tags)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -382,19 +454,24 @@ pub(crate) fn validate_database(db: &Database) -> Result<()> {
             return Err(Error::InvalidStore);
         }
     }
-    for folder in &db.folders {
+    validate_folders(&db.folders, &db.folder_tags)?;
+    if folder_set(db).len() > MAX_ROWS {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+fn validate_folders(folders: &BTreeSet<String>, own: &BTreeMap<String, Vec<String>>) -> Result<()> {
+    for folder in folders {
         if folder.is_empty() || folder_path(folder)? != *folder {
             return Err(Error::InvalidInput("folder"));
         }
     }
-    for (path, tags) in &db.folder_tags {
-        if !db.folders.contains(path) || tags.is_empty() || normalize_tags(tags) != *tags {
+    for (path, tags) in own {
+        if !folders.contains(path) || tags.is_empty() || normalize_tags(tags) != *tags {
             return Err(Error::InvalidStore);
         }
         check_tags(tags)?;
-    }
-    if folder_set(db).len() > MAX_ROWS {
-        return Err(Error::Limit);
     }
     Ok(())
 }

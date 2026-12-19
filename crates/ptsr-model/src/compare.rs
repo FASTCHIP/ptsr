@@ -75,6 +75,36 @@ pub struct Line {
     pub verdict: Verdict,
     pub local_size: Option<u64>,
     pub remote_size: Option<u64>,
+    /// From the listing mode, independent of whether the size was reported.
+    pub remote_file: bool,
+    /// A positive directory mode, never inferred from missing size or file mode.
+    pub remote_dir: bool,
+}
+
+/// A read-only check of one basename under the two displayed folders.
+pub struct Pair {
+    pub path: String,
+    pub local: std::path::PathBuf,
+    pub name: String,
+    pub length: u64,
+}
+
+impl Line {
+    pub fn pair_length(&self) -> Option<u64> {
+        let length = self.local_size?;
+        (self.remote_file
+            && !self.remote_dir
+            && matches!(self.verdict, Verdict::Same | Verdict::MetaDiffers)
+            && self.remote_size == Some(length))
+        .then_some(length)
+    }
+
+    pub fn downloadable(&self) -> bool {
+        self.verdict == Verdict::OnlyRemote && self.remote_file && !self.remote_dir
+    }
+    pub fn downloadable_folder(&self) -> bool {
+        self.verdict == Verdict::OnlyRemote && self.remote_dir && !self.remote_file
+    }
 }
 
 /// Deterministic display order: verdict rank first, then the name by bytes.
@@ -98,6 +128,8 @@ mod tests {
             verdict,
             local_size: None,
             remote_size: None,
+            remote_file: false,
+            remote_dir: false,
         }
     }
 

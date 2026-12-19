@@ -1,7 +1,8 @@
 //! Syntax modes of the SFTP editor. Detection follows the frozen Electron
-//! `CodePane`; highlighting is a bounded tokenizer that only chooses how the
+//! `CodePane`; Tree-sitter and the fallback lexer only choose how the
 //! draft is painted and never rewrites a byte of it.
 use eframe::egui;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -422,7 +423,71 @@ fn tag(b: &[u8], at: usize, out: &mut Vec<Span>) -> usize {
     j
 }
 
+// Highlighting is cosmetic: never reject an edit or keep a copy of the draft.
+// Incomplete input, large documents and exhausted budgets use the lexer below.
+const JSON_PARSE_LIMIT: usize = 64 * 1024;
+
+fn json_spans(text: &str, budget: Duration) -> Option<Vec<Span>> {
+    use tree_sitter::{ParseOptions, Parser};
+    if text.len() > JSON_PARSE_LIMIT {
+        return None;
+    }
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_json::LANGUAGE.into())
+        .ok()?;
+    let started = Instant::now();
+    let mut expired = |_: &tree_sitter::ParseState| started.elapsed() >= budget;
+    let tree = parser.parse_with_options(
+        &mut |offset, _| text.as_bytes().get(offset..).unwrap_or_default(),
+        None,
+        Some(ParseOptions::new().progress_callback(&mut expired)),
+    )?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    // Walk iteratively; quoted strings are atomic, including their escapes.
+    let mut cursor = tree.walk();
+    let mut out = Vec::new();
+    loop {
+        let node = cursor.node();
+        let class = match node.kind() {
+            "string" if cursor.field_name() == Some("key") => Some(Class::Key),
+            "string" => Some(Class::Str),
+            "number" => Some(Class::Number),
+            "true" | "false" | "null" => Some(Class::Keyword),
+            "comment" => Some(Class::Comment),
+            _ => None,
+        };
+        if let Some(class) = class {
+            let range = node.byte_range();
+            text.get(range.clone())?;
+            out.push(Span {
+                start: range.start,
+                end: range.end,
+                class,
+            });
+        } else if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(out);
+            }
+        }
+    }
+}
+
 pub(crate) fn spans(mode: Mode, text: &str) -> Vec<Span> {
+    spans_with_budget(mode, text, Duration::from_millis(5))
+}
+
+fn spans_with_budget(mode: Mode, text: &str, budget: Duration) -> Vec<Span> {
+    if mode == Mode::Json
+        && let Some(tokens) = json_spans(text, budget)
+    {
+        return tokens;
+    }
     let b = text.as_bytes();
     let mut out = Vec::new();
     if mode == Mode::Text {
@@ -745,6 +810,52 @@ mod tests {
             .map(|s| (text[s.start..s.end].to_string(), s.class))
             .collect()
     }
+    #[test]
+    fn preview128_json_roles_and_signed_exponent() {
+        let text = "{\"ключ\\\"\"\r\n : [ -1.2e-3, {\"флаг\":false}, null, \"x:y\"]}";
+        assert!(has(Mode::Json, text, "-1.2e-3", Class::Number));
+        assert!(has(Mode::Json, text, "\"ключ\\\"\"", Class::Key));
+        assert!(has(Mode::Json, text, "\"x:y\"", Class::Str));
+        assert!(has(Mode::Json, text, "false", Class::Keyword));
+        assert!(has(Mode::Json, text, "null", Class::Keyword));
+    }
+
+    #[test]
+    fn preview128_json_fallback_and_byte_ranges() {
+        let cut = "{\"ключ\": \"не завершено";
+        assert!(json_spans(cut, Duration::MAX).is_none());
+        assert!(has(Mode::Json, cut, "\"ключ\"", Class::Key));
+        let big = format!("[{}true]", " ".repeat(JSON_PARSE_LIMIT));
+        assert!(json_spans(&big, Duration::MAX).is_none());
+        assert!(has(Mode::Json, &big, "true", Class::Keyword));
+        let nested = format!("{}\"東京🦀\"{}", "[".repeat(40), "]".repeat(40));
+        // A time-limited parse may legitimately fall back even on valid JSON.
+        let parsed = json_spans(&nested, Duration::MAX).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].class, Class::Str);
+        assert_eq!(&nested[parsed[0].start..parsed[0].end], "\"東京🦀\"");
+        assert_eq!(spans(Mode::Json, &nested), parsed);
+    }
+
+    #[test]
+    fn json_cancelled_parse_preserves_all_string_ranges() {
+        // Give the parser enough work to reach the progress callback.
+        let token = "\"東京🦀\"";
+        let text = format!("[{}]", vec![token; 1024].join(","));
+        assert!(text.len() < JSON_PARSE_LIMIT);
+        let parsed = json_spans(&text, Duration::MAX).unwrap();
+        assert!(json_spans(&text, Duration::ZERO).is_none());
+        let fallback = spans_with_budget(Mode::Json, &text, Duration::ZERO);
+        assert_eq!(fallback, parsed);
+        assert_eq!(fallback.len(), 1024);
+        for (i, span) in fallback.iter().enumerate() {
+            let start = 1 + i * (token.len() + 1);
+            assert_eq!(span.class, Class::Str);
+            assert_eq!(span.start..span.end, start..start + token.len());
+            assert_eq!(&text[span.start..span.end], token);
+        }
+    }
+
     fn has(mode: Mode, text: &str, part: &str, class: Class) -> bool {
         classes(mode, text)
             .iter()

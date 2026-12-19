@@ -53,8 +53,9 @@ impl Meter {
     /// One published frame. Callers pass `Instant::now()` when they published it.
     pub fn frame(&mut self, at: Instant) {
         self.frames += 1;
-        self.times.push_back(at);
+        // Check for a gap before the new frame can hide it.
         self.expire(at);
+        self.times.push_back(at);
         if let Some(sent) = self.pending.take() {
             let elapsed = at.saturating_duration_since(sent);
             if elapsed <= LATENCY_LIMIT {
@@ -80,6 +81,10 @@ impl Meter {
             .is_some_and(|first| at.saturating_duration_since(*first) > WINDOW)
         {
             self.times.pop_front();
+        }
+        if self.times.is_empty() {
+            // Forget past samples, not a recent input still awaiting its frame.
+            self.latencies.clear();
         }
     }
 
@@ -130,6 +135,52 @@ mod tests {
 
     fn t(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn latency_expires_only_after_the_window_and_restarts_fresh() {
+        let mut meter = Meter::new();
+        let base = Instant::now();
+        let frame = base + Duration::from_millis(13);
+        let expired = frame + WINDOW + Duration::from_millis(1);
+        meter.input(base);
+        meter.frame(frame);
+        assert_eq!(meter.reading_at(frame + WINDOW).latency_ms, Some(13));
+        meter.input(expired);
+        let idle = meter.reading_at(expired);
+        assert_eq!(idle.latency_ms, None);
+        assert_eq!(idle.frames, 1);
+        meter.frame(expired + Duration::from_millis(7));
+        assert_eq!(meter.reading().latency_ms, Some(7));
+        assert_eq!(meter.reading().frames, 2);
+    }
+
+    #[test]
+    fn frame_after_long_silence_expires_latency_without_a_timer() {
+        for (extra, expected) in [(0, Some(13)), (1, None)] {
+            let mut meter = Meter::new();
+            let base = Instant::now();
+            let frame = base + Duration::from_millis(13);
+            meter.input(base);
+            meter.frame(frame);
+            meter.frame(frame + WINDOW + Duration::from_millis(extra));
+            assert_eq!(meter.reading().latency_ms, expected);
+            assert_eq!(meter.reading().frames, 2);
+        }
+    }
+
+    #[test]
+    fn expired_latencies_are_removed_without_losing_pending_input() {
+        let mut meter = Meter::new();
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        meter.input(at(0));
+        meter.frame(at(30));
+        meter.input(at(3020));
+        meter.frame(at(3030));
+        assert_eq!(meter.reading().latency_ms, Some(10));
+        assert_eq!(meter.reading().frames, 2);
+        assert_eq!(meter.latencies.len(), 1);
     }
 
     #[test]

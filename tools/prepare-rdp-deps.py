@@ -15,6 +15,8 @@ from urllib.request import urlopen
 ROOT=Path(__file__).resolve().parents[1]
 # Upstream .crate SHA-256 pins; adapters validated against exact original source bytes.
 LOCK={
+      'winit':('0.30.13','a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d',()),
+      'virtual-file-transfer':('0.1.0','5d9c42f5d67de3aea82b4e5a29d49cda2411f8d48e434f4a7cbedcb70e01a47c',()),
       'iso7816':('0.1.4', 'cd3c7e91da489667bb054f9cd2f1c60cc2ac4478a899f403d11dbc62189215b0', ()),
       'ironrdp-connector':('0.12.0', '0c7dc2114dd834136536b8381219fd192ceeda66039b9c7f391a468e3d046271', ()),
       'eframe':('0.35.0','8dc8234e2f681b2afd2b2e8c332fa614de2fddbdcb28d0acf5c420449682ea90',()),
@@ -41,6 +43,19 @@ def material(cargo,base,online,name):
             if member.isdir():continue
             p=PurePosixPath(member.name);check(member.isfile() and p.parts[0]==prefix and len(p.parts)>1 and '..' not in p.parts and '\\' not in member.name and ':' not in member.name and not p.is_absolute(),'unsafe archive member')
             key=PurePosixPath(*p.parts[1:]).as_posix();check(key not in files,'duplicate archive member');files[key]=arc.extractfile(member).read()
+    if name == 'winit':
+        expected = {'src/platform_impl/windows/definitions.rs': '9f07fd874b923be2689f4845dbdaa43825f245f95339300866e2a8da32964788', 'src/platform_impl/windows/drop_handler.rs': 'a130830db0d6a41d0f62b80740e12a4c5c6fb11f345dcb44c6b64f7e99ac3090'}
+        with tempfile.TemporaryDirectory() as tmp:
+            for source in expected:
+                out = Path(tmp)/source
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(files[source])
+            delta = (ROOT/'tools/patches/winit-ole-position.patch').read_text(encoding='utf8').encode()
+            subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--no-index', '-'],
+                           cwd=tmp, input=delta, check=True)
+            for source, digest in expected.items():
+                files[source] = (Path(tmp)/source).read_bytes()
+                check(hashlib.sha256(files[source]).hexdigest() == digest, 'unexpected winit bytes')
     if name == 'eframe':
         source = 'src/native/glow_integration.rs'
         patches = ROOT/'tools/patches'

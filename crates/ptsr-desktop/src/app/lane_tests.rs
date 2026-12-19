@@ -72,6 +72,60 @@ fn favorites_filter_is_independent_of_text_and_does_not_connect() {
 }
 
 #[test]
+fn home_search_filters_each_section_without_touching_the_tree() {
+    use super::tests::{click_at, label};
+    let (mut app, tx, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    let mut book = snapshot_in(&app, "Ops/Sub", &["Twin", "Twin", "Other"]);
+    book.folder_tags.insert("Ops".into(), vec!["Blue".into()]);
+    book.profiles[1].port = 2222;
+    book.favorites.insert("p1".into());
+    app.ws.recent = vec!["p1".into(), "p2".into()];
+    app.query = "Other".into();
+    tx.send(Event::Snapshot(book.clone())).unwrap();
+    let before = frame(&mut app, &ctx, 0.1, vec![]);
+    click_at(&mut app, &ctx, 0.2, label(&before, "Быстрый поиск…"));
+    frame(
+        &mut app,
+        &ctx,
+        0.4,
+        vec![egui::Event::Text("tWin #BLUE".into())],
+    );
+    let result = tree_text(&mut app, &ctx, 0.5);
+    let ports = |text: &[String]| {
+        text.iter()
+            .filter(|s| s.starts_with("Twin    "))
+            .map(|s| s.ends_with(":2222"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ports(&result), [true, true, false, true]);
+    assert!(!result.iter().any(|s| s.starts_with("Other    ")));
+    assert_eq!(app.query, "Other");
+    book.favorites = ["p0".to_string()].into();
+    tx.send(Event::Snapshot(book)).unwrap();
+    assert_eq!(
+        ports(&tree_text(&mut app, &ctx, 0.6)),
+        [true, false, false, true]
+    );
+    app.ws.recent = vec!["p0".into(), "p1".into()];
+    assert_eq!(
+        ports(&tree_text(&mut app, &ctx, 0.7)),
+        [false, true, false, false, true]
+    );
+    frame(
+        &mut app,
+        &ctx,
+        0.8,
+        vec![egui::Event::Text(" absent".into())],
+    );
+    let empty = tree_text(&mut app, &ctx, 0.9);
+    assert!(ports(&empty).is_empty());
+    assert!(empty.iter().any(|s| s == "Нет совпадений"));
+    assert!(app.ws.tabs.is_empty() && commands.try_recv().is_err());
+}
+
+#[test]
 fn tree_rebuilds_folder_rows_when_counts_are_unchanged() {
     let (mut app, tx, _rx) = fixture();
     let ctx = egui::Context::default();
@@ -97,6 +151,69 @@ fn tree_rebuilds_folder_rows_when_counts_are_unchanged() {
         !second.iter().any(|t| t == "Alpha One"),
         "stale session row: {second:?}"
     );
+}
+
+#[test]
+fn shift_click_includes_offscreen_favorites_in_tree_order() {
+    use super::tests::{click_at, label};
+    use egui::{Modifiers, PointerButton, TouchPhase};
+    let (mut app, tx, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    let mut book = snapshot_in(&app, "", &["Node"]);
+    let template = book.profiles[0].clone();
+    book.profiles = (0..10_000)
+        .map(|i| ProfileMeta {
+            id: format!("p{i}"),
+            name: format!("Node {i:04}"),
+            ..template.clone()
+        })
+        .collect();
+    let expected: Vec<_> = (0..10_000).step_by(100).map(|i| format!("p{i}")).collect();
+    book.favorites = expected.iter().cloned().collect();
+    tx.send(Event::Snapshot(book)).unwrap();
+    let view = frame(&mut app, &ctx, 0.1, vec![]);
+    click_at(&mut app, &ctx, 0.2, label(&view, "Избранное"));
+    let top = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(app.favorites_only);
+    let first = label(&top, "Node 0000");
+    click_at(&mut app, &ctx, 0.6, first);
+    assert_eq!(app.ws.selected.as_deref(), Some("p0"));
+    frame(
+        &mut app,
+        &ctx,
+        0.7,
+        vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: EVec2::new(0., -10000.),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let bottom = frame(&mut app, &ctx, 0.9, vec![]);
+    let pos = label(&bottom, "Node 9900");
+    frame(&mut app, &ctx, 1., vec![egui::Event::PointerMoved(pos)]);
+    let modifiers = Modifiers::SHIFT;
+    let events = [true, false].map(|pressed| egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    });
+    let _ = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(EPos2::ZERO, EVec2::new(1100., 720.))),
+            time: Some(1.1),
+            modifiers,
+            events: events.into(),
+            ..Default::default()
+        },
+        |ui| app.show(ui),
+    );
+    assert_eq!(app.ws.selected.as_deref(), Some("p9900"));
+    assert_eq!(app.ws.selection.len(), expected.len());
+    assert_eq!(app.ws.selection.ids(), expected);
+    assert!(app.ws.tabs.is_empty() && commands.try_recv().is_err());
 }
 
 #[test]
@@ -236,4 +353,147 @@ fn rows_below_the_threshold_are_all_drawn_and_an_empty_list_allocates_nothing() 
     let (empty, bottom) = rows_frame(400.0, 0, Some(3));
     assert!(empty.is_empty(), "{empty:?}");
     assert!(bottom <= 1.0, "empty list allocated {bottom}");
+}
+
+#[test]
+fn book122_protocol_and_port_filters_do_not_match_names_or_logins() {
+    let (mut app, tx, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    let mut s = snapshot_in(&app, "Отдел/Сеть", &["Резерв", "Резерв", "Резерв"]);
+    s.folder_tags.insert("Отдел".into(), vec!["WEST".into()]);
+    s.profiles[1].protocol = Protocol::Rdp;
+    s.profiles[1].port = 3389;
+    s.profiles[0].username = "rdp".into();
+    s.profiles[2].port = 3389;
+    for lang in [ptsr_model::Language::Ru, ptsr_model::Language::En] {
+        s.settings.language = lang;
+        tx.send(Event::Snapshot(s.clone())).unwrap();
+        frame(&mut app, &ctx, 0.1, vec![]);
+        for (text, want) in [
+            ("#West реЗерв proto:RDP port:3389", vec![1]),
+            ("протокол:ssh порт:3389 #west", vec![2]),
+            ("port:0", vec![]),
+            ("port:65536", vec![]),
+            ("proto:xyz", vec![]),
+            ("ПОРТ:22", vec![0]),
+            ("port:3389", vec![1, 2]),
+            ("rdp", vec![0, 1]),
+        ] {
+            let mut home = sidebar::HomeIndex::default();
+            home.refresh(&app.ws, text);
+            assert_eq!(home.saved, want, "{text}");
+            app.query = text.into();
+            frame(&mut app, &ctx, 0.2, vec![]);
+            let profiles = &app.ws.snapshot.profiles;
+            let expected: Vec<_> = want.iter().map(|&i| profiles[i].id.clone()).collect();
+            assert_eq!(
+                app.book_index.selection_order(profiles, None),
+                expected,
+                "tree {text}"
+            );
+            assert!(app.ws.tabs.is_empty());
+        }
+    }
+    assert!(
+        commands
+            .try_iter()
+            .all(|c| matches!(c, Command::Resize { .. }))
+    );
+}
+
+#[test]
+fn book122_accounts_filter_and_key_removal_are_bound_to_the_visible_identity() {
+    use super::tests::{click_text, has_text};
+    for lang in [ptsr_model::Language::Ru, ptsr_model::Language::En] {
+        for layout in ptsr_model::Interface::ALL {
+            let (mut app, tx, commands) = fixture();
+            let ctx = egui::Context::default();
+            let t = |a, b| lang.text(a, b);
+            frame(&mut app, &ctx, 0., vec![]);
+            let mut s = app.ws.snapshot.clone();
+            s.settings.language = lang;
+            s.settings.interface = layout;
+            s.accounts = [("a", "Иван"), ("b", "Пётр")]
+                .into_iter()
+                .map(|(id, username)| ptsr_model::AccountMeta {
+                    id: id.into(),
+                    name: "Server".into(),
+                    username: username.into(),
+                })
+                .collect();
+            tx.send(Event::Snapshot(s)).unwrap();
+            frame(&mut app, &ctx, 0.1, vec![]);
+            app.dialog = Some(Dialog::Accounts);
+            app.account_query = "несуществующий".into();
+            frame(&mut app, &ctx, 0.2, vec![]);
+            assert!(has_text(
+                &frame(&mut app, &ctx, 0.3, vec![]),
+                t("Совпадений нет", "No matches")
+            ));
+            click_text(&mut app, &ctx, 0.6, t("Очистить", "Clear"));
+            assert!(app.account_query.is_empty());
+            app.account_query = " ПЁТР ".into();
+            let out = frame(&mut app, &ctx, 0.7, vec![]);
+            assert!(has_text(&out, "Пётр") && !has_text(&out, "Иван"));
+            click_text(&mut app, &ctx, 1., t("Удалить", "Delete"));
+            assert!(matches!(&app.dialog,Some(Dialog::DeleteAccount(a)) if a.id=="b"));
+            assert!(commands.try_recv().is_err());
+            let list = |suffix: &str| {
+                format!(
+                    "ptsr-keys;1\nE\t1\ted25519\t{}\tAlpha\t\t/unused/a\nE\t2\ted25519\t{}\tBeta\tСевер{suffix}\t/unused/b\nD\t1\n",
+                    "A".repeat(43),
+                    "B".repeat(43)
+                )
+            };
+            tx.send(Event::Keys(Some(list("")))).unwrap();
+            app.dialog = Some(Dialog::Keys(crate::forms::KeysForm {
+                query: "СЕВЕР".into(),
+                ..Default::default()
+            }));
+            for i in 0..4 {
+                frame(&mut app, &ctx, 1.1 + i as f64 / 20., vec![]);
+            }
+            let view = frame(&mut app, &ctx, 1.35, vec![]);
+            assert!(has_text(&view, "Beta") && !has_text(&view, "Alpha"));
+            let armed = |a: &PtsrApp| matches!(&a.dialog,Some(Dialog::Keys(f)) if f.removal.as_ref().is_some_and(|x|x.id==2));
+            let del = t("Удалить", "Delete");
+            let confirm = t("Подтвердить удаление", "Confirm deletion");
+            click_text(&mut app, &ctx, 1.6, del);
+            assert!(armed(&app));
+            assert!(commands.try_recv().is_err());
+            tx.send(Event::Keys(Some(list("2")))).unwrap();
+            frame(&mut app, &ctx, 1.7, vec![]);
+            assert!(!armed(&app));
+            click_text(&mut app, &ctx, 2., del);
+            assert!(armed(&app));
+            let Some(Dialog::Keys(f)) = &mut app.dialog else {
+                panic!()
+            };
+            f.query = "/unused/a".into();
+            frame(&mut app, &ctx, 2.1, vec![]);
+            assert!(!armed(&app));
+            let Some(Dialog::Keys(f)) = &mut app.dialog else {
+                panic!()
+            };
+            f.query = "B".repeat(43);
+            click_text(&mut app, &ctx, 2.4, del);
+            assert!(armed(&app));
+            click_text(&mut app, &ctx, 2.7, t("Отмена", "Cancel"));
+            assert!(!armed(&app) && app.dialog.is_some());
+            assert!(commands.try_recv().is_err());
+            click_text(&mut app, &ctx, 3., del);
+            click_text(&mut app, &ctx, 3.3, confirm);
+            let Command::SaveKeys(text) = commands.try_recv().unwrap() else {
+                panic!("expected SaveKeys")
+            };
+            let keys = ptsr_model::keys::KeyList::parse(&text).unwrap();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys.default_id(), Some(1));
+            assert!(keys.get(2).is_none());
+            assert!(!app.ws.keys.loaded());
+            assert!(commands.try_recv().is_err());
+            assert!(app.ws.tabs.is_empty());
+        }
+    }
 }

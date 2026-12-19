@@ -19,8 +19,19 @@ pub(crate) struct Desktop {
     drive_access: Option<ptsr_model::rdp::DriveAccess>,
     text_access: Option<(ptsr_model::rdp::clipboard::Policy, bool)>,
     pub shrink_only: bool,
+    /// Explicit opt-out follows this pane, never the saved profile.
+    pub no_drive_or_text: bool,
     pub print: Option<PrintJob>,
     pub sound: Option<std::sync::Weak<ptsr_model::rdp::SoundMeter>>,
+    pub tone: Option<Box<ToneProgress>>,
+    // A failed attempt can be retried before the first Connected event.
+    // Only the original transport owns this probe, including during setup.
+    pub reader_requested: std::sync::Weak<std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) struct ToneProgress {
+    pub updates: std::sync::mpsc::Receiver<usize>,
+    pub samples: usize,
 }
 
 /// One receiver per explicitly approved login, never stored in the group or layout.
@@ -30,6 +41,11 @@ pub(crate) enum PrintJob {
 }
 
 impl Desktop {
+    /// Last texture submitted by this session, not a pending resize request.
+    pub fn displayed_size(&self) -> Option<(u16, u16)> {
+        self.image.as_ref().map(|(_, size)| *size)
+    }
+
     pub fn print_controls(&mut self, ui: &mut Ui, lang: Language, blocked: bool) -> bool {
         use std::sync::mpsc::TryRecvError;
         let t = |a, b| lang.text(a, b);
@@ -185,13 +201,16 @@ impl Desktop {
     }
 
     pub fn show(&mut self, ui: &mut Ui, pane: PaneId, lang: Language, enabled: bool) -> Shown {
-        if let Some((size, offset, frame)) = self
+        let changes = self
             .screen
             .as_ref()
-            .and_then(|screen| screen.take_damage(self.image.as_ref().map(|(_, size)| *size)))
-        {
+            .map(|screen| screen.take_damage(self.image.as_ref().map(|(_, size)| *size)))
+            .unwrap_or_default();
+        if !changes.is_empty() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        for (size, offset, frame) in changes {
             // Even a clipped or disabled pane can release a held button below.
             self.input.last.0 = self.input.last.0.min(size.0 - 1);
             self.input.last.1 = self.input.last.1.min(size.1 - 1);
@@ -818,6 +837,53 @@ mod tests {
         view.attach(next.clone());
         next.paint(2, 2, &[9; 16], pixel).unwrap();
         draw(&mut view, None, [2, 2], &[9, 9, 9, 255].repeat(4));
+    }
+
+    #[test]
+    fn rdp131_distant_tiles_do_not_upload_the_unchanged_desktop() {
+        let ctx = egui::Context::default();
+        let screen = Screen::default();
+        let mut view = Desktop::default();
+        view.attach(screen.clone());
+        let mut src = [0, 0, 0, 0].repeat(640 * 480);
+        assert_eq!(screen.paint(640, 480, &src, [0, 0, 639, 479]), Some(true));
+        let draw = |view: &mut Desktop| {
+            ctx.run_ui(Default::default(), |ui| {
+                view.show(ui, 1, Language::En, true);
+            })
+        };
+        let _ = draw(&mut view);
+        let id = view.image.as_ref().unwrap().0.id();
+        for (x, y, v) in [(0u16, 0u16, 45), (639, 479, 78), (0, 0, 93)] {
+            src[4 * (usize::from(y) * 640 + usize::from(x))] = v;
+            assert_eq!(screen.paint(640, 480, &src, [x, y, x, y]), Some(true));
+        }
+        let out = draw(&mut view);
+        let mut uploads = out
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(k, _)| *k == id)
+            .map(|(_, d)| {
+                let egui::ImageData::Color(im) = &d.image;
+                (d.pos, im.size, im.pixels[0].to_array())
+            })
+            .collect::<Vec<_>>();
+        uploads.sort_unstable();
+        assert_eq!(
+            uploads,
+            [
+                (Some([0, 0]), [1, 1], [93, 0, 0, 255]),
+                (Some([639, 479]), [1, 1], [78, 0, 0, 255])
+            ]
+        );
+        assert!(
+            !draw(&mut view)
+                .textures_delta
+                .set
+                .iter()
+                .any(|(k, _)| *k == id)
+        );
     }
 
     #[test]

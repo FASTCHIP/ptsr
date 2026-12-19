@@ -229,4 +229,27 @@ mod tests {
         assert!(a.pull().is_none());
         assert_eq!(n.load(Ordering::Relaxed), 3);
     }
+
+    #[test]
+    fn team11_close_during_empty_poll_stops_input() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let mut a = negotiated(&n);
+        assert_eq!(a.receive(&open(1024, 0)).len(), 2);
+        assert!(a.pull().is_none());
+        assert_eq!(n.load(Ordering::Relaxed), 1);
+        a.close(1);
+        for _ in 0..2 {
+            assert!(a.receive(&open(1024, 0)).is_empty());
+            assert!(a.pull().is_none() && a.source.is_none());
+            assert_eq!(n.load(Ordering::Relaxed), 1);
+        }
+        let m = Arc::new(AtomicUsize::new(0));
+        let mut b = negotiated(&m);
+        assert_eq!(b.receive(&open(1024, 0)).len(), 2);
+        assert!(b.pull().is_none());
+        let live = b.pull().unwrap();
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[1].size(), 2049);
+        assert_eq!(m.load(Ordering::Relaxed), 2);
+    }
 }

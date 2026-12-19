@@ -1928,6 +1928,197 @@ fn comparison_session(root: &Path) -> (peer::Peer, App) {
 
 #[cfg(windows)]
 #[test]
+fn sftp_selection_admits_every_target_or_none_and_cancels_by_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut server, app) = comparison_session(tmp.path());
+    let folder = tmp.path().join("selected");
+    std::fs::create_dir(&folder).unwrap();
+    let submit = |request, names: &[&str]| {
+        app.send(Command::DownloadSelection {
+            pane: 1,
+            request,
+            dir: "/".into(),
+            folder: folder.clone(),
+            names: names.iter().map(|n| n.to_string()).collect(),
+        })
+    };
+    let reject = |request, names: &[&str]| {
+        submit(request, names);
+        let next = app.until(|e| {
+            matches!(
+                e,
+                Event::SelectionAdmission { .. }
+                    | Event::TransferUpdate {
+                        state: TransferState::Queued,
+                        ..
+                    }
+            )
+        });
+        assert!(
+            matches!(next,Event::SelectionAdmission{pane:1,request:r,refusal:Some(ref reason)} if r==request && !reason.is_empty()),
+            "{next:?}"
+        );
+    };
+    reject(10, &[]);
+    reject(11, &["edit.conf", "../other"]);
+    reject(12, &["KI.txt", "Kı.txt"]);
+    let names = ["edit.conf", "empty.txt"];
+    let taken = folder.join(names[1]);
+    std::fs::write(&taken, b"kept").unwrap();
+    reject(13, &names);
+    assert_eq!(std::fs::read(&taken).unwrap(), b"kept");
+    std::fs::remove_file(taken).unwrap();
+    let mut queued = vec![];
+    for i in 0..7 {
+        let name = format!("hold-{i}.txt");
+        let local = tmp.path().join(&name);
+        std::fs::write(&local, b"test").unwrap();
+        app.send(Command::Upload {
+            pane: 1,
+            dir: if i == 0 { "/cancel" } else { "/nested" }.into(),
+            local,
+        });
+        let id = accepted_row(&app, 1, &name);
+        if i == 0 {
+            assert_eq!(transfer_row(&app, 1, &name, TransferState::Running), id);
+            peer_holds_a_write(&mut server);
+        } else {
+            queued.push((name, id));
+        }
+    }
+    reject(14, &names);
+    let cancel = |name: &str, transfer| {
+        app.send(Command::CancelTransfer { pane: 1, transfer });
+        assert_eq!(
+            transfer_row(&app, 1, name, TransferState::Cancelled),
+            transfer
+        );
+        app.until(|e| matches!(e,Event::Transfer{pane:1,message} if message.contains(name)));
+    };
+    let (name, id) = queued.pop().unwrap();
+    cancel(&name, id);
+    submit(15, &names);
+    let a = accepted_row(&app, 1, names[0]);
+    let b = accepted_row(&app, 1, names[1]);
+    assert_ne!(a, b);
+    assert!(matches!(
+        app.until(|e| matches!(e, Event::SelectionAdmission { .. })),
+        Event::SelectionAdmission {
+            pane: 1,
+            request: 15,
+            refusal: None
+        }
+    ));
+    cancel(names[1], b);
+    cancel(names[0], a);
+    for (name, id) in queued {
+        cancel(&name, id);
+    }
+    assert_eq!(server.line("edit-stats"), "0 0 0");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+    server.request("release");
+    transfer_row(&app, 1, "hold-0.txt", TransferState::Done);
+}
+
+#[cfg(windows)]
+#[test]
+fn drop126_duplicate_upload_reports_exact_destination_and_keeps_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_peer, app) = comparison_session(tmp.path());
+    let name = "once.bin";
+    let path = tmp.path().join(name);
+    let upload = || {
+        app.send(Command::Upload {
+            pane: 1,
+            dir: "/nested".into(),
+            local: path.clone(),
+        })
+    };
+    std::fs::write(&path, b"first").unwrap();
+    upload();
+    let first = transfer_row(&app, 1, name, TransferState::Done);
+    let notice = || {
+        let Event::Transfer { message, .. } =
+            app.until(|e| matches!(e, Event::Transfer { pane: 1, .. }))
+        else {
+            unreachable!()
+        };
+        message
+    };
+    let completed = notice();
+    std::fs::write(&path, b"other").unwrap();
+    upload();
+    let Event::TransferUpdate {
+        transfer, state, ..
+    } = app.until(
+        |e| matches!(e,Event::TransferUpdate{pane:1,state,name:n,..} if !state.active() && n==name),
+    )
+    else {
+        unreachable!()
+    };
+    assert_ne!(first, transfer);
+    let conflict = notice();
+    let actual = tmp.path().join("readback.bin");
+    app.send(Command::Download {
+        pane: 1,
+        dir: "/nested".into(),
+        name: name.into(),
+        local: actual.clone(),
+    });
+    transfer_row(&app, 1, name, TransferState::Done);
+    assert_eq!(std::fs::read(actual).unwrap(), b"first");
+    assert_eq!(std::fs::read(path).unwrap(), b"other");
+    assert!(
+        conflict.contains("/nested/once.bin")
+            && (conflict.contains("Не скопировано") || conflict.contains("Not copied")),
+        "missing explicit conflict: {conflict}"
+    );
+    assert!(completed.contains("/nested/once.bin"));
+    assert_eq!(state, TransferState::AlreadyExists);
+}
+
+#[cfg(windows)]
+#[test]
+fn sftp125_export_ack_requires_completed_bytes_without_ui_pump() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_server, app) = comparison_session(tmp.path());
+    let name = "transfer125.bin";
+    let source = tmp.path().join(name);
+    let bytes = (0..100_003).map(|i| (i * 41) as u8).collect::<Vec<_>>();
+    std::fs::write(&source, &bytes).unwrap();
+    app.send(Command::Upload {
+        pane: 1,
+        dir: "/nested".into(),
+        local: source,
+    });
+    transfer_row(&app, 1, name, TransferState::Done);
+    let local = tmp.path().join("to-explorer.bin");
+    let send = || {
+        let (complete, rx) = std::sync::mpsc::sync_channel(1);
+        app.send(Command::ExportFile {
+            pane: 1,
+            dir: "/nested".into(),
+            name: name.into(),
+            local: local.clone(),
+            complete,
+        });
+        rx
+    };
+    assert_eq!(
+        send().recv_timeout(Duration::from_secs(8)).unwrap(),
+        bytes.len() as u64
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), bytes);
+    std::fs::write(&local, b"keep").unwrap();
+    assert!(matches!(
+        send().recv_timeout(Duration::from_secs(8)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(std::fs::read(&local).unwrap(), b"keep");
+}
+
+#[cfg(windows)]
+#[test]
 fn explorer_queue_binds_the_exact_download_and_cancels_before_publication() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut server, app) = comparison_session(tmp.path());
@@ -2238,6 +2429,63 @@ fn sync_root_replaced_after_comparison_never_writes_or_lists_the_other_folder() 
     ));
 }
 
+#[cfg(windows)]
+#[test]
+fn sftp_pair_rechecks_children_and_keeps_failures_distinct() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut server, app) = comparison_session(tmp.path());
+    let local = tmp.path().join("listed");
+    fs::create_dir(&local).unwrap();
+    let check = |request, name: &str, length, expected| {
+        app.send(Command::CheckPair {
+            pane: 1,
+            request,
+            pair: ptsr_model::compare::Pair {
+                path: "/mode".into(),
+                local: local.clone(),
+                name: name.into(),
+                length,
+            },
+        });
+        assert!(
+            matches!(app.until(|e|matches!(e,Event::PairChecked{..})),Event::PairChecked{pane:1, request:r, equal} if r==request && equal==expected)
+        );
+    };
+    fs::write(local.join("link"), b"link").unwrap();
+    fs::write(local.join("REPORT.TXT"), b"report\n").unwrap();
+    check(1, "report.txt", 7, None);
+    check(2, "link", 4, None);
+    check(3, "../edit.conf", 13, None);
+    fs::remove_file(local.join("REPORT.TXT")).unwrap();
+    let file = local.join("report.txt");
+    fs::create_dir(&file).unwrap();
+    check(4, "report.txt", 7, None);
+    fs::remove_dir(&file).unwrap();
+    fs::write(&file, b"report\n").unwrap();
+    check(5, "report.txt", u64::MAX, None);
+    assert_eq!(server.line("edit-stats"), "0 0 0");
+    check(6, "report.txt", 7, Some(true));
+    fs::write(&file, b"REPORT\n").unwrap();
+    check(7, "report.txt", 7, Some(false));
+    fs::rename(&local, tmp.path().join("original")).unwrap();
+    fs::create_dir(tmp.path().join("other")).unwrap();
+    fs::write(tmp.path().join("other/report.txt"), b"report\n").unwrap();
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .current_dir(tmp.path())
+            .args(["/d", "/c", "mklink", "/j", "listed", "other"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"report\n");
+    check(8, "report.txt", 7, None);
+    assert_eq!(server.line("edit-stats"), "2 2 0");
+    assert_eq!(server.line("save-stats"), "0 0 0 0 0 0");
+}
+
 /// Plan item 6.3 (comparison, controller level): one read-only comparison
 /// reaches the pane with the verdict each name deserves, and the peer sees no
 /// write at all — no staging file, no rename, no setstat, no removal.
@@ -2295,6 +2543,12 @@ fn sftp_compare_reports_each_verdict_and_never_writes() {
     assert_eq!(verdict("SCRIPT.SH"), Verdict::CaseAlias);
     assert_eq!(verdict("lying.txt"), Verdict::OnlyRemote);
     assert_eq!(verdict("unknown"), Verdict::OnlyRemote);
+    for line in &lines {
+        assert_eq!(
+            line.downloadable(),
+            matches!(line.name.as_str(), "lying.txt" | "unknown")
+        );
+    }
     assert!(
         !lines.iter().any(|l| l.name == "link"),
         "a symlink is counted, never compared: {lines:?}"
@@ -2331,6 +2585,9 @@ fn sftp_compare_reports_each_verdict_and_never_writes() {
             panic!("a skipped link should not prevent comparison")
         };
         assert_eq!((reply, skipped), (request, 1));
+        let sub = lines.iter().find(|line| line.name == "sub").unwrap();
+        assert_eq!(sub.verdict, Verdict::OnlyRemote);
+        assert!(!sub.downloadable());
         let row = lines.iter().find(|line| line.name == name).unwrap();
         assert_eq!(row.verdict, Verdict::Unverifiable, "{name}");
         assert_eq!((row.local_size, row.remote_size), (Some(3), None));
@@ -4153,7 +4410,10 @@ fn rdp_pins_are_listed_and_revoked_only_on_an_exact_row() {
         Event::Notice(text) => text,
         _ => unreachable!(),
     };
-    assert!(!notice.is_empty());
+    assert_eq!(
+        notice,
+        "the stored fingerprint is different; pin not changed"
+    );
     assert_eq!(
         read(&app).as_deref(),
         Some(format!("a.example\t3389\t{fp_a}\nb.example\t3390\t{fp_b}\n").as_str())

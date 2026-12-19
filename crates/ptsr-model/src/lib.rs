@@ -83,9 +83,28 @@ impl Protocol {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Interface {
+    ClassicPro,
+    #[default]
+    Graphite,
+    Workspace,
+}
+impl Interface {
+    pub const ALL: [Self; 3] = [Self::ClassicPro, Self::Graphite, Self::Workspace];
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ClassicPro => "Classic Pro",
+            Self::Graphite => "Graphite",
+            Self::Workspace => "Workspace",
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub interface: Interface,
     pub theme: Theme,
     pub ui_scale_percent: u16,
     pub ui_font_weight: UiFontWeight,
@@ -95,12 +114,22 @@ pub struct Settings {
     pub copy_on_select: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub confirm_all_ssh_pastes: bool,
+    /// Idle interval for unsaved manual input in profile and account forms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_idle_minutes: Option<u8>,
+    /// Also apply the form timer to one-time SSH/RDP login prompts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub time_login_prompts: bool,
+    /// Clear idle interactive SSH answers individually, independently of one-time prompts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub time_interactive: bool,
     pub ssh_metrics: bool,
     pub sidebar_width: u16,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            interface: Interface::default(),
             theme: Theme::Light,
             ui_scale_percent: 100,
             ui_font_weight: UiFontWeight::Regular,
@@ -109,6 +138,9 @@ impl Default for Settings {
             history: 10000,
             copy_on_select: true,
             confirm_all_ssh_pastes: false,
+            draft_idle_minutes: None,
+            time_login_prompts: false,
+            time_interactive: false,
             ssh_metrics: true,
             sidebar_width: 280,
         }
@@ -117,6 +149,7 @@ impl Default for Settings {
 impl Settings {
     pub fn valid(&self) -> bool {
         UI_SCALE_PERCENTAGES.contains(&self.ui_scale_percent)
+            && matches!(self.draft_idle_minutes, None | Some(1 | 5))
             && matches!(self.font_size, 12 | 14 | 16 | 18 | 20 | 24)
             && matches!(self.history, 1000 | 5000 | 10000 | 50000)
             && (180..=900).contains(&self.sidebar_width)
@@ -360,6 +393,8 @@ pub enum PasswordChange {
     FromAccount(String),
 }
 pub type PaneId = u64;
+/// Includes the running transfer as well as jobs waiting on this pane.
+pub const MAX_ACTIVE_TRANSFERS: usize = 8;
 /// Concurrent SFTP editor documents (global UI bound, enforced per worker as well).
 pub const MAX_EDITOR_DOCUMENTS: usize = 8;
 /// Encoding an editor document is read with and written back as.
@@ -672,6 +707,38 @@ pub enum Command {
         cols: u16,
         rows: u16,
     },
+    /// Suppress drive and clipboard for this pane, including automatic retries.
+    ConnectRdpRestricted {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+    },
+    /// Offer only the fixed virtual reader for this attempt. A request is not a receipt.
+    ConnectReaderOnce {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// Supply a bounded synthetic signal, never microphone data. Counts are local only.
+    ConnectToneOnce {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        progress: std::sync::mpsc::SyncSender<usize>,
+    },
+    /// A separate consent for both diagnostics on one connection attempt.
+    ConnectDuplexOnce {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        progress: std::sync::mpsc::SyncSender<usize>,
+        feed: rdp::SoundFeed,
+    },
     /// Measure incoming stereo PCM for this attempt only, without playback.
     ConnectSoundOnce {
         pane: PaneId,
@@ -843,6 +910,30 @@ pub enum Command {
         name: String,
         local: PathBuf,
     },
+    /// A virtual file consumer can be waiting inside the native drag loop.
+    /// Acknowledge only after the download has been atomically published.
+    ExportFile {
+        pane: PaneId,
+        dir: String,
+        name: String,
+        local: PathBuf,
+        complete: std::sync::mpsc::SyncSender<u64>,
+    },
+    /// One recursive transfer to an absent child of the selected local folder.
+    DownloadFolder {
+        pane: PaneId,
+        dir: String,
+        name: String,
+        local: PathBuf,
+    },
+    /// One queue admission, followed by independent cancellable downloads.
+    DownloadSelection {
+        pane: PaneId,
+        request: u64,
+        dir: String,
+        folder: PathBuf,
+        names: Vec<String>,
+    },
     /// Pause a running transfer or resume its existing private stage.
     PauseTransfer {
         pane: PaneId,
@@ -885,6 +976,11 @@ pub enum Command {
         path: String,
         local: PathBuf,
     },
+    CheckPair {
+        pane: PaneId,
+        request: u64,
+        pair: compare::Pair,
+    },
     /// Send the names a comparison reported as existing only locally. This is
     /// the only step of the comparison that writes: every confirmed name is
     /// created anew in `path`, an entry the server already has is refused
@@ -914,6 +1010,8 @@ pub enum TransferState {
     Paused,
     Done,
     Failed,
+    /// A remote upload was refused without replacing the existing entry.
+    AlreadyExists,
     Cancelled,
     /// A remote publish may have happened. Do not retry automatically.
     Unconfirmed,
@@ -1148,11 +1246,23 @@ pub enum Event {
         pane: PaneId,
         message: String,
     },
+    /// Admission only. Success does not imply publication of any file.
+    SelectionAdmission {
+        pane: PaneId,
+        request: u64,
+        refusal: Option<String>,
+    },
     /// Stop displaying live transfer controls from a retired SSH connection.
     TransferChannelClosed(PaneId),
+    /// Single download rejected before it had a queue ID. Match the entire
+    /// destination on this pane, never the basename or the message text.
+    DownloadRefused {
+        pane: PaneId,
+        local: PathBuf,
+        message: String,
+    },
     /// Associates the queue id with the exact destination, not a possibly
     /// duplicated remote basename. This is not permission to read the file.
-    #[cfg(windows)]
     DownloadTarget {
         pane: PaneId,
         transfer: u64,
@@ -1207,6 +1317,12 @@ pub enum Event {
         local: String,
         lines: Vec<compare::Line>,
         skipped: usize,
+    },
+    /// None means the check failed, not that the bytes differ.
+    PairChecked {
+        pane: PaneId,
+        request: u64,
+        equal: Option<bool>,
     },
     /// The comparison could not read one of the two sides; nothing was changed.
     CompareFailed {
@@ -1326,6 +1442,10 @@ impl fmt::Debug for Command {
             Self::Connect { .. } => "Connect",
             Self::ConnectChecked { .. } => "ConnectChecked",
             Self::ConnectPrintOnce { .. } => "ConnectPrintOnce",
+            Self::ConnectRdpRestricted { .. } => "ConnectRdpRestricted",
+            Self::ConnectReaderOnce { .. } => "ConnectReaderOnce",
+            Self::ConnectToneOnce { .. } => "ConnectToneOnce",
+            Self::ConnectDuplexOnce { .. } => "ConnectDuplexOnce",
             Self::ConnectSoundOnce { .. } => "ConnectSoundOnce",
             Self::ConnectAgent { .. } => "ConnectAgent",
             Self::ConnectInteractive { .. } => "ConnectInteractive",
@@ -1352,11 +1472,15 @@ impl fmt::Debug for Command {
             Self::CheckText { .. } => "CheckText",
             Self::ForgetText { .. } => "ForgetText",
             Self::Download { .. } => "Download",
+            Self::ExportFile { .. } => "ExportFile",
+            Self::DownloadFolder { .. } => "DownloadFolder",
+            Self::DownloadSelection { .. } => "DownloadSelection",
             Self::CancelTransfer { .. } => "CancelTransfer",
             Self::PauseTransfer { .. } => "PauseTransfer",
             Self::Delete { .. } => "Delete",
             Self::Chmod { .. } => "Chmod",
             Self::CompareDirs { .. } => "CompareDirs",
+            Self::CheckPair { .. } => "CheckPair",
             Self::SyncLocal { .. } => "SyncLocal",
             Self::ReadSecurityOverview { .. } => "ReadSecurityOverview",
             Self::RevokeRdpDrives { .. } => "RevokeRdpDrives",
@@ -1407,13 +1531,15 @@ impl fmt::Debug for Event {
             Self::Metrics { .. } => "Metrics",
             Self::Transfer { .. } => "Transfer",
             Self::TransferChannelClosed(_) => "TransferChannelClosed",
-            #[cfg(windows)]
+            Self::SelectionAdmission { .. } => "SelectionAdmission",
+            Self::DownloadRefused { .. } => "DownloadRefused",
             Self::DownloadTarget { .. } => "DownloadTarget",
             Self::TransferUpdate { .. } => "TransferUpdate",
             Self::TransferProgress { .. } => "TransferProgress",
             Self::Deleted { .. } => "Deleted",
             Self::ModeChanged { .. } => "ModeChanged",
             Self::Compared { .. } => "Compared",
+            Self::PairChecked { .. } => "PairChecked",
             Self::CompareFailed { .. } => "CompareFailed",
             Self::Synced { .. } => "Synced",
             Self::SyncFailed { .. } => "SyncFailed",

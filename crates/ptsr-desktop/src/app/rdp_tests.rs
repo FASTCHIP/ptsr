@@ -50,6 +50,20 @@ fn node<'a>(
         .find(|(_, n)| n.label() == Some(name))
         .map(|(id, n)| (*id, n))
 }
+fn painted_height(output: &FullOutput) -> u16 {
+    let h = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == egui::Color32::BLACK && r.rect.width() > 700. => {
+                Some(r.rect.height())
+            }
+            _ => None,
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(h >= 580., "viewport regression: {h}");
+    (h * output.pixels_per_point).round() as u16
+}
 fn image_rect(output: &FullOutput) -> Rect {
     let (_, img) = node(output, "Удалённый рабочий стол").expect("first-frame Image");
     assert_eq!(img.role(), accesskit::Role::Image);
@@ -88,6 +102,408 @@ fn assert_no_input(cmd: &Receiver<Command>, expected: PaneId) {
     }
 }
 
+fn restored_consent(lang: Language) {
+    use super::tests::click_text;
+    use crate::state::Content;
+    use ptsr_model::command_queue::{Delivery, channel};
+    let (source, ctx, _events, _cmd) = fixture_rdp();
+    let mut book = source.ws.snapshot.clone();
+    book.settings.language = lang;
+    let target = book.profiles[1].clone();
+    let (tx, queue) = channel(1);
+    let (_events, rx) = std::sync::mpsc::channel();
+    let mut app = PtsrApp::new(tx, rx);
+    app.ws.event(Event::Snapshot(book));
+    let layout = "ptsr-layout;1;1\n1;0;0;rdp\n1;0;1;rdp";
+    app.ws.event(Event::Layout(layout.into()));
+    app.ws.pick("ssh-1");
+    let action = lang.text(
+        "RDP: без диска и обмена текстом",
+        "RDP: no drive or text sharing",
+    );
+    let confirm = lang.text("Подключиться без доступа", "Connect without sharing");
+    let empty = |app: &PtsrApp, id| {
+        let tab = app.ws.tab(id).unwrap();
+        assert_eq!(tab.stage, Stage::Closed);
+        assert!(matches!(tab.content, Content::Empty));
+    };
+    for (i, case) in ["cancel", "busy", "profile", "pane", "ok"]
+        .into_iter()
+        .enumerate()
+    {
+        let t = 2.0 * i as f64 + 0.5;
+        let out = frame(&mut app, &ctx, t - 0.3, vec![]);
+        assert!(has_text(&out, action), "missing restored action: {action}");
+        click_text(&mut app, &ctx, t, action);
+        frame(&mut app, &ctx, t + 0.1, vec![]);
+        let shown = frame(&mut app, &ctx, t + 0.2, vec![]);
+        assert!(has_text(&shown, "qa@fixture.invalid:3389"));
+        assert!(has_text(
+            &shown,
+            lang.text("автовосстановлении", "automatic retries")
+        ));
+        empty(&app, 2);
+        if case == "busy" {
+            assert!(app.ws.send(Command::AddFolder("busy".into())));
+        }
+        if case == "profile" {
+            app.ws.snapshot.profiles[1].name.push('X');
+        }
+        if case == "pane" {
+            app.ws.focus(1);
+        }
+        let button = if case == "cancel" {
+            lang.text("Отмена", "Cancel")
+        } else {
+            confirm
+        };
+        click_text(&mut app, &ctx, t + 0.6, button);
+        assert!(app.dialog.is_none());
+        if case == "busy" {
+            assert!(
+                app.ws
+                    .notice
+                    .contains(lang.text("Служба занята", "Backend busy"))
+            );
+            assert!(matches!(
+                queue.recv(),
+                Delivery::Command(Command::AddFolder(_))
+            ));
+        }
+        if case == "pane" {
+            assert!(
+                matches!(queue.recv(),Delivery::Command(Command::SaveLayout(record)) if record == layout.replacen(";1;1", ";1;0", 1))
+            );
+            app.ws.focus(2);
+        }
+        app.ws.snapshot.profiles[1] = target.clone();
+        empty(&app, 1);
+        assert_eq!(app.ws.tabs.len(), 2);
+        assert_eq!(app.ws.layout_record(), layout);
+        if case != "ok" {
+            empty(&app, 2);
+            assert!(app.ws.send(Command::AddFolder("barrier".into())));
+            assert!(matches!(
+                queue.recv(),
+                Delivery::Command(Command::AddFolder(_))
+            ));
+        }
+    }
+    assert_eq!(app.ws.tab(2).unwrap().stage, Stage::Connecting);
+    assert!(
+        matches!(queue.recv(),Delivery::Command(Command::ConnectRdpRestricted{pane:2,target:p,..}) if p==target)
+    );
+    let view = frame(&mut app, &ctx, 10., vec![]);
+    assert!(!has_text(&view, action));
+    assert!(has_text(
+        &view,
+        lang.text("Без диска и обмена текстом", "No drive or text sharing")
+    ));
+}
+
+#[test]
+fn restored_restricted_ru() {
+    restored_consent(Language::Ru);
+}
+#[test]
+fn restored_restricted_en() {
+    restored_consent(Language::En);
+}
+
+fn retry_consent(lang: Language, stage: Stage) {
+    use super::tests::click_text;
+    use crate::state::Content;
+    use ptsr_model::command_queue::{Delivery, channel};
+    let (source, ctx, _events, _cmd) = fixture_rdp();
+    let mut book = source.ws.snapshot.clone();
+    book.settings.language = lang;
+    let target = book.profiles[1].clone();
+    let (tx, queue) = channel(1);
+    let (_events, rx) = std::sync::mpsc::channel();
+    let mut app = PtsrApp::new(tx, rx);
+    app.ws.event(Event::Snapshot(book));
+    let layout = "ptsr-layout;1;1\n1;0;0;rdp\n1;0;1;rdp";
+    app.ws.event(Event::Layout(layout.into()));
+    app.ws.connect_pane(2);
+    assert!(
+        matches!(queue.recv(), Delivery::Command(Command::ConnectChecked {pane:2, target:p,..}) if p==target)
+    );
+    app.ws.event(Event::State {
+        pane: 2,
+        stage,
+        message: String::new(),
+    });
+    app.ws.pick("ssh-1");
+    let action = lang.text(
+        "Повторить без диска и обмена текстом",
+        "Reconnect without drive or text sharing",
+    );
+    for (i, case) in ["cancel", "busy", "rename", "port", "pane", "ok"]
+        .into_iter()
+        .enumerate()
+    {
+        let t = 2. * i as f64 + 0.5;
+        let out = frame(&mut app, &ctx, t - 0.3, vec![]);
+        assert!(has_text(&out, action), "missing retry action: {action}");
+        click_text(&mut app, &ctx, t, action);
+        frame(&mut app, &ctx, t + 0.1, vec![]);
+        let shown = frame(&mut app, &ctx, t + 0.2, vec![]);
+        assert!(has_text(&shown, "qa@fixture.invalid:3389"));
+        assert!(has_text(&shown, lang.text("вручную", "manual")));
+        match case {
+            "busy" => assert!(app.ws.send(Command::AddFolder("busy".into()))),
+            "rename" => app.ws.snapshot.profiles[1].name.push('X'),
+            "port" => app.ws.snapshot.profiles[1].port += 1,
+            "pane" => app.ws.focus(1),
+            _ => {}
+        }
+        let button = if case == "cancel" {
+            lang.text("Отмена", "Cancel")
+        } else {
+            lang.text("Подключиться без доступа", "Connect without sharing")
+        };
+        click_text(&mut app, &ctx, t + 0.6, button);
+        assert!(app.dialog.is_none());
+        if case == "busy" {
+            assert!(
+                app.ws
+                    .notice
+                    .contains(lang.text("Служба занята", "Backend busy"))
+            );
+            assert!(matches!(
+                queue.recv(),
+                Delivery::Command(Command::AddFolder(_))
+            ));
+        }
+        if case == "pane" {
+            assert!(
+                matches!(queue.recv(), Delivery::Command(Command::SaveLayout(record)) if record==layout.replacen(";1;1",";1;0",1))
+            );
+            app.ws.focus(2);
+        }
+        app.ws.snapshot.profiles[1] = target.clone();
+        assert_eq!(app.ws.layout_record(), layout);
+        assert_eq!(app.ws.tabs.len(), 2);
+        assert_eq!(app.ws.groups[0].panes, [1]);
+        assert!(matches!(app.ws.tab(1).unwrap().content, Content::Empty));
+        if case != "ok" {
+            assert_eq!(app.ws.active, Some(2));
+            let old = app.ws.tab(2).unwrap();
+            assert_eq!(old.stage, stage);
+            assert!(matches!(&old.content,Content::Desktop(d) if !d.no_drive_or_text));
+            assert!(app.ws.send(Command::AddFolder("barrier".into())));
+            assert!(matches!(
+                queue.recv(),
+                Delivery::Command(Command::AddFolder(_))
+            ));
+        }
+    }
+    let fresh = app.ws.active.unwrap();
+    assert!(fresh > 2 && app.ws.tab(2).is_none());
+    assert_eq!(app.ws.groups[1].panes, [fresh]);
+    assert_eq!(app.ws.groups[1].focus, fresh);
+    assert_eq!(app.ws.tab(fresh).unwrap().stage, Stage::Connecting);
+    assert!(
+        matches!(queue.recv(), Delivery::Command(Command::ConnectRdpRestricted {pane,target:p,..}) if pane==fresh && p==target)
+    );
+
+    // Exercise actual teardown: setting stage directly would miss the desktop reset.
+    app.ws.event(Event::State {
+        pane: fresh,
+        stage,
+        message: String::new(),
+    });
+    let ended = frame(&mut app, &ctx, 13.0, vec![]);
+    click_text(
+        &mut app,
+        &ctx,
+        13.5,
+        lang.text("Подключиться снова", "Reconnect"),
+    );
+    let retry = app.ws.active.unwrap();
+    assert!(retry > fresh && app.ws.tab(fresh).is_none());
+    assert!(
+        matches!(queue.recv(), Delivery::Command(Command::ConnectRdpRestricted {pane,target:p,..}) if pane==retry && p==target)
+    );
+    assert!(!has_text(&ended, action));
+    assert!(has_text(
+        &ended,
+        lang.text("Без диска и обмена текстом", "No drive or text sharing")
+    ));
+    assert_eq!(app.ws.groups[0].panes, [1]);
+    assert_eq!(app.ws.groups[1].panes, [retry]);
+    assert_eq!(app.ws.layout_record(), layout);
+}
+#[test]
+fn retry_restricted_ru() {
+    retry_consent(Language::Ru, Stage::Closed);
+    retry_consent(Language::Ru, Stage::Failed);
+}
+#[test]
+fn retry_restricted_en() {
+    retry_consent(Language::En, Stage::Closed);
+    retry_consent(Language::En, Stage::Failed);
+}
+
+fn restricted_consent(lang: Language) {
+    use super::tests::{click_text, open_menu};
+    let (mut app, ctx, _tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.language = lang;
+    app.ws.pick("rdp");
+    let action = lang.text(
+        "RDP: без диска и обмена текстом",
+        "RDP: no drive or text sharing",
+    );
+    for (time, stale) in [(0.5, false), (1.7, true)] {
+        let menu = open_menu(&mut app, &ctx, time - 0.2, "PTSR  ▾");
+        assert!(has_text(&menu, action), "missing action: {action}");
+        click_text(&mut app, &ctx, time, action);
+        frame(&mut app, &ctx, time + 0.1, vec![]);
+        let shown = frame(&mut app, &ctx, time + 0.2, vec![]);
+        for text in [
+            "qa@fixture.invalid:3389",
+            lang.text("автовосстановлении", "automatic retries"),
+            lang.text("Профиль не изменится", "The profile will not change"),
+        ] {
+            assert!(has_text(&shown, text), "missing {text}");
+        }
+        assert!(cmd.try_recv().is_err());
+        let button = if stale {
+            app.ws.snapshot.profiles[1].port += 1;
+            lang.text("Подключиться без доступа", "Connect without sharing")
+        } else {
+            lang.text("Отмена", "Cancel")
+        };
+        click_text(&mut app, &ctx, time + 0.5, button);
+        assert!(app.dialog.is_none() && app.ws.tabs.is_empty());
+        assert!(cmd.try_recv().is_err());
+    }
+}
+
+#[test]
+fn rdp_restricted_consent_ru() {
+    restricted_consent(Language::Ru);
+}
+
+#[test]
+fn rdp_restricted_consent_en() {
+    restricted_consent(Language::En);
+}
+
+fn reader_consent(lang: Language) {
+    use super::tests::{click_text, open_menu};
+    let (mut app, ctx, _tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.language = lang;
+    app.ws.pick("rdp");
+    let action = lang.text("RDP: проверить считыватель", "RDP: check reader");
+    for (time, stale) in [(0.5, false), (1.7, true)] {
+        let menu = open_menu(&mut app, &ctx, time - 0.2, "PTSR  ▾");
+        assert!(has_text(&menu, action), "missing reader action: {action}");
+        click_text(&mut app, &ctx, time, action);
+        frame(&mut app, &ctx, time + 0.1, vec![]);
+        let shown = frame(&mut app, &ctx, time + 0.2, vec![]);
+        for text in [
+            "qa@fixture.invalid:3389",
+            lang.text("виртуальный считыватель PTSR", "virtual reader PTSR"),
+            lang.text("Без карты и устройств", "No card or devices"),
+            lang.text("без диска RDP", "without a redirected drive"),
+        ] {
+            assert!(has_text(&shown, text), "missing {text}");
+        }
+        assert!(cmd.try_recv().is_err());
+        let button = if stale {
+            app.ws.snapshot.profiles[1].port += 1;
+            lang.text("Разрешить на один вход", "Allow for this login")
+        } else {
+            lang.text("Отмена", "Cancel")
+        };
+        click_text(&mut app, &ctx, time + 0.5, button);
+        assert!(app.dialog.is_none() && app.ws.tabs.is_empty());
+        assert!(cmd.try_recv().is_err());
+    }
+}
+
+#[test]
+fn rdp_reader_consent_ru() {
+    reader_consent(Language::Ru);
+}
+
+#[test]
+fn rdp_reader_consent_en() {
+    reader_consent(Language::En);
+}
+
+fn audio_consent(lang: Language, duplex: bool) {
+    use super::tests::{click_text, open_menu};
+    let (mut app, ctx, _tx, cmd) = fixture_rdp();
+    app.ws.snapshot.settings.language = lang;
+    app.ws.pick("rdp");
+    let en = lang == Language::En;
+    let action = if duplex {
+        lang.text("RDP: звук в обе стороны", "RDP: two-way sound check")
+    } else {
+        lang.text("RDP: отправить тестовый сигнал", "RDP: send test tone")
+    };
+    for (time, cancel) in [(0.5, true), (1.7, false)] {
+        let menu = open_menu(&mut app, &ctx, time - 0.2, "PTSR  ▾");
+        assert!(has_text(&menu, action), "missing audio action: {action}");
+        click_text(&mut app, &ctx, time, action);
+        frame(&mut app, &ctx, time + 0.1, vec![]);
+        let shown = frame(&mut app, &ctx, time + 0.2, vec![]);
+        assert!(has_text(&shown, "qa@fixture.invalid:3389"));
+        assert!(has_text(
+            &shown,
+            if en {
+                "No microphone"
+            } else {
+                "Без микрофона"
+            }
+        ));
+        if duplex {
+            for message in [
+                lang.text("короткий тестовый сигнал", "short test tone"),
+                lang.text("пики входящего звука", "incoming audio peaks"),
+                lang.text("Разрешение не сохраняется", "Permission is not saved"),
+            ] {
+                assert!(has_text(&shown, message));
+            }
+        }
+        assert!(cmd.try_recv().is_err());
+        if !cancel {
+            app.ws.snapshot.profiles[1].port += 1;
+        }
+        let button = match (cancel, en) {
+            (true, true) => "Cancel",
+            (true, false) => "Отмена",
+            (false, true) => "Allow for this login",
+            (false, false) => "Разрешить на один вход",
+        };
+        click_text(&mut app, &ctx, time + 0.5, button);
+        assert!(app.dialog.is_none() && app.ws.tabs.is_empty());
+        assert!(cmd.try_recv().is_err());
+    }
+}
+
+#[test]
+fn rdp_audin_consent_ru() {
+    audio_consent(Language::Ru, false);
+}
+
+#[test]
+fn rdp_audin_consent_en() {
+    audio_consent(Language::En, false);
+}
+
+#[test]
+fn rdp_duplex_consent_ru() {
+    audio_consent(Language::Ru, true);
+}
+
+#[test]
+fn rdp_duplex_consent_en() {
+    audio_consent(Language::En, true);
+}
+
 #[test]
 fn rdp_sound_once_never_follows_a_changed_target_or_cancel() {
     use super::tests::click_text;
@@ -95,7 +511,7 @@ fn rdp_sound_once_never_follows_a_changed_target_or_cancel() {
     app.ws.snapshot.settings.language = Language::En;
     app.ws.pick("rdp");
     for (time, cancel) in [(0.4, true), (1.5, false)] {
-        let first = frame(&mut app, &ctx, time - 0.2, vec![]);
+        let first = super::tests::open_menu(&mut app, &ctx, time - 0.2, "PTSR  ▾");
         assert!(has_text(&first, "RDP: check sound"));
         click_text(&mut app, &ctx, time, "RDP: check sound");
         frame(&mut app, &ctx, time + 0.1, vec![]);
@@ -167,7 +583,7 @@ fn rdp_print_once_requires_fresh_consent_for_the_displayed_destination() {
     let (mut app, ctx, _tx, cmd) = fixture_rdp();
     app.ws.snapshot.settings.language = Language::En;
     app.ws.pick("rdp");
-    let first = frame(&mut app, &ctx, 0.1, vec![]);
+    let first = super::tests::open_menu(&mut app, &ctx, 0.1, "PTSR  ▾");
     assert!(has_text(&first, "RDP: receive print job"));
     click_text(&mut app, &ctx, 0.5, "RDP: receive print job");
     frame(&mut app, &ctx, 0.6, vec![]);
@@ -243,6 +659,8 @@ fn rdp_retry_prompt_survives_transport_loss_but_not_cancel() {
     assert!(has_text(&live, "QA attached"));
     assert!(app.ws.challenges.is_empty());
 
+    app.ws.snapshot.settings.draft_idle_minutes = Some(1);
+    app.ws.snapshot.settings.time_login_prompts = true;
     state(Stage::Connecting, "QA reconnect");
     let pause = frame(&mut app, &ctx, 0.2, vec![]);
     assert!(has_text(&pause, "QA reconnect"));
@@ -254,13 +672,19 @@ fn rdp_retry_prompt_survives_transport_loss_but_not_cancel() {
     let prompt = frame(&mut app, &ctx, 0.4, vec![]);
     assert_eq!(app.ws.challenges.len(), 1);
     assert!(has_text(&prompt, "QA retry"));
-    click_at(&mut app, &ctx, 0.6, label(&prompt, "Отмена"));
+    let typed = frame(&mut app, &ctx, 0.5, vec![egui::Event::Text("a".into())]);
+    assert!(has_text(&typed, "•"));
+    let expired = frame(&mut app, &ctx, 90., vec![egui::Event::Text("b".into())]);
+    assert!(has_text(&expired, "После простоя повторите ввод"));
+    assert!(app.challenge_secret.empty() && app.ws.challenges.len() == 1);
+    assert!(cmd.try_recv().is_err());
+    super::tests::click_text(&mut app, &ctx, 91., "Отмена");
     assert!(matches!(cmd.try_recv(), Ok(Command::Close(id)) if id == pane));
     state(Stage::Connecting, "late");
     state(Stage::Authenticating, "late");
     question();
     state(Stage::Connected, "late");
-    let closed = frame(&mut app, &ctx, 0.7, vec![]);
+    let closed = frame(&mut app, &ctx, 92., vec![]);
     assert_eq!(app.ws.tab(pane).unwrap().stage, Stage::Closed);
     assert!(app.ws.challenges.is_empty());
     assert!(!has_text(&closed, "QA retry"));
@@ -597,11 +1021,13 @@ fn a_connected_pane_asks_its_session_for_the_settled_viewport_once() {
     // The first drawn frame only starts the settle timer.
     frame(&mut app, &ctx, 1.3, vec![]);
     assert!(resizes(&cmd, pane).is_empty());
-    frame(&mut app, &ctx, 1.75, vec![]);
+    let settled = frame(&mut app, &ctx, 1.75, vec![]);
     let asked = resizes(&cmd, pane);
-    // The pane viewport is 810x580 points in the 1100x720 fixture window at
-    // 100 % scale, so the request is exactly the pane, not the session's size.
-    assert_eq!(asked, [(810, 580)], "one request for the settled viewport");
+    assert_eq!(
+        asked,
+        [(810, painted_height(&settled))],
+        "one request for the settled viewport"
+    );
     let (width, height) = asked[0];
     assert_eq!(width % 2, 0, "MS-RDPEDISP requires an even width");
     assert!(
@@ -641,8 +1067,13 @@ fn the_resize_request_follows_the_display_scale_in_physical_pixels() {
     assert!(screen.update(80, 60, &[4, 1, 21, 255].repeat(80 * 60)));
     tx.send(Event::RdpScreen { pane, screen }).unwrap();
     let mut asked = Vec::new();
+    let mut height = 0;
     for t in [0.1, 0.6, 1.0, 1.5, 2.0] {
-        frame(&mut app, &ctx, t, vec![]);
+        let output = frame(&mut app, &ctx, t, vec![]);
+        if t == 2.0 {
+            assert_eq!(output.pixels_per_point, 1.5);
+            height = painted_height(&output);
+        }
         asked.extend(cmd.try_iter().filter_map(|c| match c {
             Command::RdpResize {
                 pane: p,
@@ -656,9 +1087,7 @@ fn the_resize_request_follows_the_display_scale_in_physical_pixels() {
             other => panic!("unexpected command {other:?}"),
         }));
     }
-    // The pane is about 810.7x580 points; at 150 % that is 1216x870 physical
-    // pixels, so the pane asks for 1.5x the desktop instead of a soft image.
-    assert_eq!(asked, [(1216, 870)]);
+    assert_eq!(asked, [(1216, height)]);
 }
 
 #[test]
@@ -1483,7 +1912,132 @@ fn center_stop_drives_freezes_panes_and_modes_and_counts_only_acks() {
 }
 
 #[test]
+fn center_stop_text_checks_panes_directions_and_readiness_before_sending() {
+    use super::tests::click_text;
+    use ptsr_model::rdp::clipboard::Policy;
+    let (mut app, ctx, tx, commands) = fixture_rdp();
+    let access = |pane, policy, ready| {
+        tx.send(Event::RdpTextAccess {
+            pane,
+            policy,
+            ready,
+        })
+        .unwrap()
+    };
+    let send = Policy {
+        to_remote: true,
+        to_local: false,
+    };
+    let receive = Policy {
+        to_remote: false,
+        to_local: true,
+    };
+    let off = Policy::default();
+    let [a, b, c] = [send, receive, off].map(|policy| {
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        })
+        .unwrap();
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap();
+        access(pane, policy, policy.advertised());
+        pane
+    });
+    tx.send(Event::RdpDriveAccess {
+        pane: a,
+        access: Some(ptsr_model::rdp::DriveAccess::SingleFile),
+    })
+    .unwrap();
+    open_empty_security_overview(&mut app, &ctx, &tx, &commands);
+    let stop = "Остановить обмен текстом во всех панелях…";
+    let confirm = "Подтвердить остановку обмена";
+    let counts = "На сервер: 1 · С сервера: 1 · Ожидают канала: 0";
+    click_text(&mut app, &ctx, 1., stop);
+    label(
+        &frame(&mut app, &ctx, 1.1, vec![]),
+        "Панелей для остановки обмена: 2",
+    );
+    click_text(&mut app, &ctx, 1.4, "Отмена");
+    assert_no_overview_requests(&commands);
+    for i in 0..3 {
+        let t = 2. + i as f64;
+        click_text(&mut app, &ctx, t, stop);
+        let out = frame(&mut app, &ctx, t + 0.1, vec![]);
+        label(&out, counts);
+        let pos = label(&out, confirm);
+        match i {
+            0 => {
+                access(b, off, false);
+                access(c, receive, true);
+            }
+            1 => {
+                access(a, receive, true);
+                access(c, send, true);
+            }
+            _ => access(c, send, false),
+        }
+        click_at(&mut app, &ctx, t + 0.4, pos);
+        let changed = frame(&mut app, &ctx, t + 0.5, vec![]);
+        label(
+            &changed,
+            if i == 2 {
+                "На сервер: 0 · С сервера: 1 · Ожидают канала: 1"
+            } else {
+                counts
+            },
+        );
+        label(
+            &changed,
+            "Панели или права изменились. Проверьте список заново.",
+        );
+        assert_no_overview_requests(&commands);
+        click_text(&mut app, &ctx, t + 0.8, "Отмена");
+    }
+    click_text(&mut app, &ctx, 5.2, stop);
+    app.ws.tabs.swap(0, 2);
+    click_text(&mut app, &ctx, 5.6, confirm);
+    let sent: Vec<_> = commands.try_iter().collect();
+    assert!(
+        matches!(&sent[..],[Command::StopRdpText{pane:x},Command::StopRdpText{pane:y}] if (*x,*y)==(a,c))
+    );
+    label(
+        &frame(&mut app, &ctx, 5.8, vec![]),
+        "На сервер: 0 · С сервера: 1 · Ожидают канала: 1",
+    );
+    access(a, off, false);
+    label(
+        &frame(&mut app, &ctx, 6., vec![]),
+        "На сервер: 0 · С сервера: 0 · Ожидают канала: 1",
+    );
+    access(c, off, false);
+    let done = frame(&mut app, &ctx, 6.2, vec![]);
+    label(&done, "На сервер: 0 · С сервера: 0 · Ожидают канала: 0");
+    label(
+        &done,
+        "Папка с записью: 0 · Только чтение: 0 · Один файл: 1",
+    );
+    assert!(!has_text(&done, stop));
+    assert_no_overview_requests(&commands);
+}
+
+#[test]
 fn center_stop_drives_partial_queue_does_not_clear_access() {
+    partial_stop_queue(false);
+}
+
+#[test]
+fn center_stop_text_partial_queue_does_not_clear_access() {
+    partial_stop_queue(true);
+}
+
+fn partial_stop_queue(text: bool) {
     use super::tests::click_text;
     use ptsr_model::command_queue::{Delivery, channel};
     let (source, ctx, _events, _cmd) = fixture_rdp();
@@ -1511,16 +2065,33 @@ fn center_stop_drives_partial_queue_does_not_clear_access() {
             pane,
             access: Some(ptsr_model::rdp::DriveAccess::WritableFolder),
         });
+        app.ws.event(Event::RdpTextAccess {
+            pane,
+            policy: ptsr_model::rdp::clipboard::Policy {
+                to_remote: true,
+                to_local: true,
+            },
+            ready: true,
+        });
         pane
     });
+    let (start, confirm) = if text {
+        (
+            "Остановить обмен текстом во всех панелях…",
+            "Подтвердить остановку обмена",
+        )
+    } else {
+        ("Отключить P: во всех панелях…", "Подтвердить отключение P:")
+    };
     frame(&mut app, &ctx, 0.1, vec![]);
     click_text(&mut app, &ctx, 0.5, "Безопасность…");
     for i in 0..2 {
         let t = 1. + i as f64;
-        click_text(&mut app, &ctx, t, "Отключить P: во всех панелях…");
-        click_text(&mut app, &ctx, t + 0.4, "Подтвердить отключение P:");
+        click_text(&mut app, &ctx, t, start);
+        click_text(&mut app, &ctx, t + 0.4, confirm);
         let out = frame(&mut app, &ctx, t + 0.6, vec![]);
         label(&out, "Папка с записью: 2 · Только чтение: 0 · Один файл: 0");
+        label(&out, "На сервер: 2 · С сервера: 2 · Ожидают канала: 0");
         label(
             &out,
             &format!("Не отправлено: {}. Проверьте доступ и повторите.", 2 - i),
@@ -1530,20 +2101,34 @@ fn center_stop_drives_partial_queue_does_not_clear_access() {
                 queue.recv(),
                 Delivery::Command(Command::ReadSecurityOverview { .. })
             ));
+        } else if text {
+            assert!(
+                matches!(queue.recv(),Delivery::Command(Command::StopRdpText{pane}) if pane==a)
+            );
         } else {
             assert!(
                 matches!(queue.recv(),Delivery::Command(Command::StopRdpDrive{pane}) if pane==a)
             );
         }
     }
-    app.ws.event(Event::RdpDriveAccess {
-        pane: a,
-        access: None,
-    });
-    label(
-        &frame(&mut app, &ctx, 3., vec![]),
-        "Папка с записью: 1 · Только чтение: 0 · Один файл: 0",
-    );
+    if text {
+        app.ws.event(Event::RdpTextAccess {
+            pane: a,
+            policy: Default::default(),
+            ready: false,
+        });
+        let out = frame(&mut app, &ctx, 3., vec![]);
+        label(&out, "На сервер: 1 · С сервера: 1 · Ожидают канала: 0");
+        label(&out, "Папка с записью: 2 · Только чтение: 0 · Один файл: 0");
+    } else {
+        app.ws.event(Event::RdpDriveAccess {
+            pane: a,
+            access: None,
+        });
+        let out = frame(&mut app, &ctx, 3., vec![]);
+        label(&out, "Папка с записью: 1 · Только чтение: 0 · Один файл: 0");
+        label(&out, "На сервер: 2 · С сервера: 2 · Ожидают канала: 0");
+    }
 }
 
 #[test]
@@ -1784,6 +2369,57 @@ fn live_drive_access_belongs_to_one_desktop_not_its_profile_or_message() {
     assert!(!has_text(&frame(&mut app, &ctx, 0.7, vec![]), "Сейчас P:"));
     app.ws.focus(b);
     assert!(has_text(&frame(&mut app, &ctx, 0.8, vec![]), file));
+}
+
+#[test]
+fn rdp132_panel_distinguishes_profile_from_received_pixels_across_reconnect() {
+    for (lang, source, image) in [
+        (Language::Ru, "Старт: профиль", "Кадр:"),
+        (Language::En, "Start: profile", "Frame:"),
+    ] {
+        let (mut app, ctx, tx, _cmd) = fixture_rdp();
+        app.ws.snapshot.settings.language = lang;
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        let state = |stage| {
+            tx.send(Event::State {
+                pane,
+                stage,
+                message: String::new(),
+            })
+            .unwrap()
+        };
+        state(Stage::Connected);
+        let initial = frame(&mut app, &ctx, 0.1, vec![]);
+        assert!(has_text(&initial, source));
+        assert!(!has_text(&initial, &format!("{image} 1024×768")));
+        let screen = Screen::default();
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: screen.clone(),
+        })
+        .unwrap();
+        for (i, (w, h)) in [(800, 600), (640, 480)].into_iter().enumerate() {
+            assert!(screen.update(
+                w,
+                h,
+                &[11, 12, 13, 255].repeat(usize::from(w) * usize::from(h))
+            ));
+            let time = 0.2 + i as f64;
+            frame(&mut app, &ctx, time, vec![]);
+            let drawn = frame(&mut app, &ctx, time + 0.05, vec![]);
+            assert!(has_text(&drawn, source));
+            assert!(has_text(&drawn, &format!("{image} {w}×{h}")));
+            if i == 1 {
+                assert!(!has_text(&drawn, "800×600"));
+            }
+        }
+        state(Stage::Connecting);
+        state(Stage::Connected);
+        let next = frame(&mut app, &ctx, 2.5, vec![]);
+        assert!(has_text(&next, source));
+        assert!(!has_text(&next, "640×480"));
+    }
 }
 
 #[test]
@@ -2380,4 +3016,108 @@ fn the_refresh_is_not_offered_while_the_folder_dialog_is_running() {
         has_text(&shot, "share-fixture"),
         "the folder on screen is not dropped by a refused refresh"
     );
+}
+
+fn ended_print(stage: Stage, collect_first: bool, late: bool) {
+    use super::tests::click_text;
+    use crate::{
+        rdp_view::PrintJob,
+        state::{Content, RdpOnce},
+    };
+    let (mut app, ctx, _events, commands) = fixture_rdp();
+    let target = app.ws.snapshot.profiles[1].clone();
+    let lang = app.ws.snapshot.settings.language;
+    app.ws.pick(&target.id);
+    app.ws.confirm_rdp_once(target.clone(), RdpOnce::Print);
+    let pane = app.ws.active.unwrap();
+    let mut opens = commands
+        .try_iter()
+        .filter(|c| !matches!(c, Command::SaveLayout(_)));
+    let Some(Command::ConnectPrintOnce { pane: id, job, .. }) = opens.next() else {
+        panic!("missing printer login")
+    };
+    assert_eq!(id, pane);
+    assert!(opens.next().is_none());
+    let bytes = [0, 255, 1, 13, 10];
+    if !late {
+        job.send(bytes.to_vec()).unwrap();
+    }
+    let pending = |app: &PtsrApp| matches!(&app.ws.tab(pane).unwrap().content,Content::Desktop(d) if d.print.is_some());
+    let ready = |app: &PtsrApp| matches!(&app.ws.tab(pane).unwrap().content,Content::Desktop(d) if matches!(&d.print,Some(PrintJob::Ready(v)) if v==&bytes));
+    if collect_first {
+        frame(&mut app, &ctx, 0.2, vec![]);
+        assert!(ready(&app));
+    }
+    app.ws.event(Event::State {
+        pane,
+        stage,
+        message: String::new(),
+    });
+    assert_eq!(app.ws.tab(pane).unwrap().stage, stage);
+    assert!(pending(&app), "lost printer at teardown");
+    if late {
+        frame(&mut app, &ctx, 0.3, vec![]);
+        assert!(pending(&app) && !ready(&app));
+        app.ws.reconnect_rdp(pane);
+        assert_eq!(app.ws.active, Some(pane));
+        job.send(bytes.to_vec()).unwrap();
+    }
+    drop(job);
+    app.ws.reconnect_rdp(pane);
+    app.ws.confirm_restricted_retry(pane, &target);
+    assert_eq!(app.ws.active, Some(pane));
+    let shown = frame(&mut app, &ctx, 0.6, vec![]);
+    assert!(ready(&app));
+    assert!(has_text(
+        &shown,
+        lang.text(
+            "Сохраните или сбросьте задание перед повтором.",
+            "Save or discard the job before reconnecting."
+        )
+    ));
+    let retry = lang.text("Подключиться снова", "Reconnect");
+    click_text(&mut app, &ctx, 1., retry);
+    click_text(
+        &mut app,
+        &ctx,
+        1.5,
+        lang.text(
+            "Повторить без диска и обмена текстом",
+            "Reconnect without drive or text sharing",
+        ),
+    );
+    assert!(app.dialog.is_none() && ready(&app));
+    assert!(
+        commands
+            .try_iter()
+            .all(|c| matches!(c, Command::SaveLayout(_)))
+    );
+    click_text(
+        &mut app,
+        &ctx,
+        2.,
+        lang.text("Сбросить задание", "Discard job"),
+    );
+    assert!(!pending(&app));
+    click_text(&mut app, &ctx, 2.5, retry);
+    let fresh = app.ws.active.unwrap();
+    assert!(fresh > pane && app.ws.tab(pane).is_none());
+    let mut opens = commands
+        .try_iter()
+        .filter(|c| !matches!(c, Command::SaveLayout(_)));
+    assert!(
+        matches!(opens.next(),Some(Command::ConnectChecked{pane:id,target:p,..}) if id==fresh && p==target)
+    );
+    assert!(opens.next().is_none());
+}
+
+#[test]
+fn print_end_before_first_frame() {
+    ended_print(Stage::Closed, false, false);
+    ended_print(Stage::Failed, false, true);
+}
+
+#[test]
+fn print_end_after_collection() {
+    ended_print(Stage::Failed, true, false);
 }

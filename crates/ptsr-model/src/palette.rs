@@ -26,16 +26,16 @@ pub const LIGHT: Palette = Palette {
     toolbar_bg: 0xfafafa,
 };
 pub const DARK: Palette = Palette {
-    bg: 0x252526,
-    panel: 0x1e1e1e,
-    border: 0x3c3c3c,
-    text: 0xd4d4d4,
-    muted: 0x9d9d9d,
-    accent: 0x3b8eea,
-    tab_active: 0x1e1e1e,
-    tab_inactive: 0x2d2d2d,
-    hover: 0x333333,
-    toolbar_bg: 0x2d2d2d,
+    bg: 0x111820,
+    panel: 0x18212d,
+    border: 0x35455a,
+    text: 0xe6edf5,
+    muted: 0xacbdd2,
+    accent: 0x2ce4cc,
+    tab_active: 0x18212d,
+    tab_inactive: 0x202b39,
+    hover: 0x32485c,
+    toolbar_bg: 0x202b39,
 };
 pub const BLACK_GREEN: Palette = Palette {
     bg: 0x000000,

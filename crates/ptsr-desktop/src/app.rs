@@ -1,4 +1,5 @@
 mod dialogs;
+mod home;
 mod interactive;
 #[cfg(test)]
 mod lane_tests;
@@ -14,7 +15,7 @@ pub(crate) use tags::parse_tags;
 #[cfg(test)]
 mod tree_drag_tests;
 mod visible;
-use relief::raised;
+use relief::{Icon, raised};
 
 use crate::{
     forms::{Dialog, ProfileForm, Secret},
@@ -77,7 +78,7 @@ pub fn run_with(
     journal_dir: Option<std::path::PathBuf>,
 ) -> eframe::Result<()> {
     let command_tx = command_tx.into();
-    eframe::run_native(
+    let result = eframe::run_native(
         "PTSR",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
@@ -94,7 +95,10 @@ pub fn run_with(
                 journal_dir.clone(),
             )))
         }),
-    )
+    );
+    #[cfg(windows)]
+    crate::explorer::shutdown_exports();
+    result
 }
 
 /// An independent view with no transport or persistent UI storage of its own.
@@ -103,6 +107,8 @@ pub struct PtsrApp {
     sidebar: bool,
     sidebar_drag: Option<splitter::Drag>,
     files: bool,
+    narrow: bool,
+    deferred_files: bool,
     // A reconnect can replace the transport between frames without changing panes.
     observed_ssh: Option<(PaneId, u64)>,
     watching: Option<(PaneId, u64)>,
@@ -111,6 +117,9 @@ pub struct PtsrApp {
     active_group: Option<ptsr_model::DynamicGroup>,
     group_draft: Option<ptsr_model::DynamicGroup>,
     book_index: sidebar::TreeIndex,
+    home_query: String,
+    account_query: String,
+    home_index: sidebar::HomeIndex,
     folded: HashSet<String>,
     folder: String,
     dialog: Option<Dialog>,
@@ -143,6 +152,8 @@ impl PtsrApp {
             sidebar: true,
             sidebar_drag: None,
             files: false,
+            narrow: false,
+            deferred_files: false,
             observed_ssh: None,
             watching: None,
             query: String::new(),
@@ -150,6 +161,9 @@ impl PtsrApp {
             active_group: None,
             group_draft: None,
             book_index: Default::default(),
+            home_query: String::new(),
+            account_query: String::new(),
+            home_index: Default::default(),
             folded: HashSet::new(),
             folder: String::new(),
             dialog: None,
@@ -187,6 +201,16 @@ impl PtsrApp {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(32));
         let settings = self.ws.snapshot.settings.clone();
+        // Hidden rounds must expire before tab switches or pending Send actions.
+        if settings.time_interactive
+            && let Some(minutes) = settings.draft_idle_minutes
+        {
+            self.ws.expire_interactive(ui.ctx(), minutes);
+        }
+        // A challenge or the exchange overlay can hide a still-open form.
+        if let Some(dialog) = &mut self.dialog {
+            dialog.expire_draft(ui.ctx(), settings.draft_idle_minutes);
+        }
         appearance(ui.ctx(), &settings);
         let p = settings.theme.palette();
         let lang = settings.language;
@@ -262,6 +286,12 @@ impl PtsrApp {
             if blocked {
                 ui.disable();
             }
+            let narrow = ui.available_width() <= 650.;
+            if narrow && !self.narrow && self.files && self.sidebar {
+                self.sidebar = false;
+                self.deferred_files = true;
+            }
+            self.narrow = narrow;
             self.sync_files();
             self.top(ui, lang, p);
             let (body, _) = ui.allocate_exact_size(
@@ -274,8 +304,62 @@ impl PtsrApp {
             );
             ui.painter().rect_filled(body, 0.0, rgb(p.panel));
             let mut work = body;
+            if self.narrow
+                && self.sidebar
+                && self.files
+                && self.ws.active_tab().is_some_and(Tab::connected_ssh)
+            {
+                // The file view replaces, rather than squeezes, the live terminal.
+                self.sidebar_drag = None;
+                let mut files =
+                    ui.new_child(UiBuilder::new().id_salt("compact-files").max_rect(body));
+                files.set_clip_rect(body.intersect(ui.clip_rect()));
+                ScrollArea::vertical()
+                    .id_salt(("files", self.ws.active))
+                    .show(&mut files, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.sftp(ui, lang);
+                    });
+                self.status(ui, lang, p);
+                return;
+            }
+            if settings.interface == ptsr_model::Interface::Workspace && !self.narrow {
+                let strip = egui::Rect::from_min_size(body.min, Vec2::new(54., body.height()));
+                ui.painter().rect_filled(strip, 0., rgb(p.toolbar_bg));
+                let mut tools = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("activity")
+                        .max_rect(strip.shrink(3.))
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                if tools
+                    .selectable_label(self.sidebar && !self.files, "☰")
+                    .on_hover_text(lang.text("Сессии", "Sessions"))
+                    .clicked()
+                {
+                    self.sidebar = !self.sidebar || self.files;
+                    self.files = false;
+                }
+                if tools
+                    .add_enabled(!self.ws.offline, raised(">_"))
+                    .on_hover_text(lang.text("Терминал", "Terminal"))
+                    .clicked()
+                {
+                    self.ws.local();
+                    self.focus_terminal = true;
+                }
+                if self.ws.active_tab().is_some_and(Tab::connected_ssh)
+                    && tools
+                        .selectable_label(self.sidebar && self.files, "SFTP")
+                        .clicked()
+                {
+                    self.sidebar = !self.sidebar || !self.files;
+                    self.files = true;
+                }
+                work.min.x = strip.max.x;
+            }
             if self.sidebar {
-                let (left, right) = self.split_sidebar(ui, body, &settings);
+                let (left, right) = self.split_sidebar(ui, work, &settings);
                 work = right;
                 let mut left_ui = ui.new_child(
                     UiBuilder::new()
@@ -295,7 +379,7 @@ impl PtsrApp {
                     .layout(Layout::top_down(Align::Min)),
             );
             content.set_clip_rect(work.intersect(ui.clip_rect()));
-            self.tabs(&mut content, lang, p);
+            self.tabs(&mut content, &settings, p);
             if self.ws.active != previous {
                 self.focus_terminal = true;
                 self.sync_files();
@@ -424,6 +508,28 @@ impl PtsrApp {
                 .collect()
         })
     }
+    fn open_files(&mut self) {
+        let Some(tab) = self.ws.active_tab().filter(|tab| tab.connected_ssh()) else {
+            return;
+        };
+        self.deferred_files = false;
+        self.sidebar = true;
+        self.files = true;
+        if tab.sftp.address.is_empty() && !tab.sftp.address_draft && tab.sftp.pending.is_none() {
+            self.ws.list(tab.id, ".".into());
+        }
+    }
+    fn toggle_files(&mut self) {
+        if self.files && self.sidebar {
+            self.files = false;
+            if self.narrow {
+                self.sidebar = false;
+                self.focus_terminal = true;
+            }
+        } else {
+            self.open_files();
+        }
+    }
     fn sync_files(&mut self) {
         let ssh = self
             .ws
@@ -432,17 +538,16 @@ impl PtsrApp {
             .map(|tab| (tab.id, tab.ssh_generation));
         if self.observed_ssh != ssh {
             self.observed_ssh = ssh;
-            self.files = ssh.is_some();
-            if let Some((pane, _)) = ssh {
-                self.sidebar = true;
-                if self
-                    .ws
-                    .tab(pane)
-                    .is_some_and(|tab| tab.sftp.address.is_empty() && !tab.sftp.address_draft)
-                {
-                    self.ws.list(pane, ".".into());
-                }
+            self.deferred_files = ssh.is_some();
+            self.files = false;
+            if self.narrow && ssh.is_some() {
+                self.sidebar = false;
             }
+        }
+        // A narrow first connection defers the listing until explicit open or
+        // the first wide frame. Watching follows the transport, not the view.
+        if !self.narrow && self.deferred_files {
+            self.open_files();
         }
         let next = ssh.filter(|_| self.ws.snapshot.settings.ssh_metrics && !self.ws.offline);
         if self.watching != next {
@@ -518,184 +623,431 @@ impl PtsrApp {
         }
     }
     fn top(&mut self, ui: &mut Ui, lang: Language, p: Palette) {
+        let pad = if self.narrow {
+            1
+        } else if self.ws.snapshot.settings.interface == ptsr_model::Interface::ClassicPro {
+            3
+        } else {
+            6
+        };
+        panel(ui, p.toolbar_bg, p.border, pad, |ui| {
+            ui.horizontal(|ui| self.command_row(ui, lang, p))
+        });
+    }
+    fn command_row(&mut self, ui: &mut Ui, lang: Language, p: Palette) {
         let t = |a, b| lang.text(a, b);
         let can_edit = self.ws.ready && !self.ws.offline;
-        panel(ui, p.toolbar_bg, p.border, 4, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.add(raised(t("Сессии", "Sessions"))).clicked() {
-                    self.sidebar = true;
-                    self.files = false;
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Новая сессия", "New session")))
-                    .clicked()
-                {
-                    self.new_profile();
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Импорт", "Import")))
-                    .clicked()
-                {
-                    self.ws.exchange.open(crate::exchange::Direction::Import);
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Экспорт", "Export")))
-                    .clicked()
-                {
-                    self.ws.exchange.open(crate::exchange::Direction::Export);
-                }
-                if ui
-                    .add(raised(t("Боковая панель", "View sidebar")))
-                    .clicked()
-                {
-                    self.sidebar = !self.sidebar;
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Учётные записи", "Accounts")))
-                    .clicked()
-                {
-                    self.dialog = Some(Dialog::Accounts);
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Ключи…", "Keys…")))
-                    .clicked()
-                {
-                    self.dialog = Some(Dialog::Keys(crate::forms::KeysForm::default()));
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Сертификаты RDP…", "RDP certificates…")))
-                    .on_hover_text(t(
-                        "Список закреплённых сертификатов серверов RDP и отзыв закрепления",
-                        "Pinned RDP server certificates and revocation",
-                    ))
-                    .clicked()
-                    && self.ws.pins_load()
-                {
-                    self.dialog = Some(Dialog::Trust(crate::forms::TrustForm::default()));
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Отпечатки SSH…", "SSH fingerprints…")))
-                    .clicked()
-                    && self.ws.ssh_pins_load()
-                {
-                    self.dialog = Some(Dialog::Trust(crate::forms::TrustForm {
-                        ssh: true,
-                        ..Default::default()
-                    }));
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Черновики…", "Drafts…")))
-                    .clicked()
-                    && self.ws.load_drafts()
-                {
-                    self.dialog = Some(Dialog::Drafts);
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Язык: Русский", "Language: English")))
-                    .clicked()
-                {
-                    self.set_language();
-                }
-                if ui.add(raised(t("О приложении", "About"))).clicked() {
-                    self.dialog = Some(Dialog::About);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(!self.ws.offline, raised(t("▣ Терминал", "▣ Terminal")))
-                    .on_hover_text("Ctrl+Shift+T")
-                    .clicked()
-                {
-                    self.ws.local();
-                    self.focus_terminal = true;
-                }
-                if ui
-                    .add_enabled(
-                        !self.ws.offline && self.ws.profile().is_some(),
-                        raised(t("▷ Подключить", "▷ Connect")),
-                    )
-                    .on_disabled_hover_text(t(
-                        "Выберите сохранённую сессию SSH, Telnet или RDP.",
-                        "Select a saved SSH, Telnet, or RDP session.",
-                    ))
-                    .clicked()
-                {
-                    self.connect_selected();
-                }
-                if ui
-                    .add_enabled(
-                        !self.ws.offline
-                            && self
-                                .ws
-                                .profile()
-                                .is_some_and(|p| p.protocol == Protocol::Ssh),
-                        raised(t("SSH: интерактивный вход", "SSH: interactive login")),
-                    )
-                    .clicked()
-                {
-                    self.ws.connect_interactive();
-                    self.focus_terminal = true;
-                }
-                if ui
-                    .add_enabled(
-                        !self.ws.offline
-                            && self.ws.profile().is_some_and(|p| p.protocol == Protocol::Ssh),
-                        raised(t("SSH: агент", "SSH: agent")),
-                    )
-                    .on_hover_text(t(
-                        "Один ключ в локальном SSH-агенте. Без проброса и перехода на пароль.",
-                        "Requires one key in the local SSH agent. No forwarding or password fallback.",
-                    ))
-                    .clicked()
-                {
-                    self.ws.connect_agent();
-                    self.focus_terminal = true;
-                }
-                if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
-                    && ui
-                        .add_enabled(
-                            !self.ws.offline,
-                            raised(t("RDP: принять задание печати", "RDP: receive print job")),
-                        )
-                        .clicked()
-                {
-                    self.dialog = Some(Dialog::PrintOnce(target.clone()));
-                }
-                if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
-                    && ui.add_enabled(!self.ws.offline, raised(t("RDP: проверить звук", "RDP: check sound"))).clicked()
-                {
-                    self.dialog = Some(Dialog::SoundOnce(target.clone()));
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Настройки", "Settings")))
-                    .clicked()
-                {
-                    self.dialog = Some(Dialog::Settings(self.ws.snapshot.settings.clone()));
-                }
-                if ui
-                    .add_enabled(can_edit, raised(t("Безопасность…", "Security…")))
-                    .clicked()
-                {
-                    self.ws.load_security();
-                    self.dialog = Some(Dialog::Security(Default::default()));
-                }
-                if self.ws.active_tab().is_some_and(Tab::connected_ssh)
-                    && ui.add(raised("SFTP")).clicked()
-                {
-                    self.sidebar = true;
-                    self.files = !self.files;
-                }
-            });
+        use ptsr_model::Interface;
+        let mode = self.ws.snapshot.settings.interface;
+        let classic = mode == Interface::ClassicPro;
+        let wide = ui.available_width() >= 930.;
+        let compact = self.narrow;
+        let rail = mode == Interface::Workspace && !compact;
+
+        ui.set_min_height(if classic || compact { 23. } else { 28. });
+        if !classic {
+            ui.spacing_mut().item_spacing.x = 7.;
+        }
+        let menu_height = (ui.ctx().content_rect().bottom()
+            - ui.cursor().top()
+            - ui.spacing().interact_size.y
+            - 20.)
+            .max(60.);
+        // A click on a submenu or the scrollbar is not a command. Only leaf
+        // actions close the menu explicitly; keep normal outside dismissal.
+        egui::containers::menu::MenuButton::new(
+            RichText::new("PTSR  ▾").strong().color(rgb(p.accent)),
+        )
+        .config(
+            egui::containers::menu::MenuConfig::default()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        )
+        .ui(ui, |ui| {
+            ui.set_min_width(198.);
+            ScrollArea::vertical()
+                .id_salt("command-menu")
+                .max_height(menu_height)
+                .show(ui, |ui| {
+                    self.command_menu(ui, lang, compact, wide, can_edit);
+                    if let Some(id) = ui.memory(|m| m.focused())
+                        && let Some(item) = ui.ctx().read_response(id)
+                        && item.layer_id == ui.layer_id()
+                        && item.gained_focus()
+                    {
+                        item.scroll_to_me(None);
+                    }
+                });
         });
+        if ui
+            .add_enabled(can_edit, Icon::New.button(t("Новая сессия", "New session")))
+            .clicked()
+        {
+            self.new_profile();
+        }
+        if !wide {
+            self.settings_button(ui, lang, can_edit);
+        }
+        if !compact {
+            self.session_buttons(ui, lang, rail, false);
+        } else if self.ws.active_tab().is_some_and(Tab::connected_ssh)
+            && ui
+                .add(raised("SFTP"))
+                .on_hover_text(if self.sidebar && self.files {
+                    t("Вернуться в терминал", "Back to terminal")
+                } else {
+                    t("Показать файлы", "Show files")
+                })
+                .clicked()
+        {
+            self.toggle_files();
+        }
+        if wide {
+            ui.separator();
+            if classic {
+                self.sidebar_buttons(ui, lang, false);
+            } else if ui
+                .button(t("Поиск сессий     Ctrl+K", "Find sessions     Ctrl+K"))
+                .clicked()
+            {
+                self.sidebar = true;
+                self.files = false;
+                ui.memory_mut(|m| m.request_focus(egui::Id::new("session-filter")));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.settings_button(ui, lang, can_edit);
+                self.security_button(ui, lang, can_edit, false);
+            });
+        }
+    }
+    fn settings_button(&mut self, ui: &mut Ui, lang: Language, can_edit: bool) {
+        if ui
+            .add_enabled(
+                can_edit,
+                Icon::Settings.button(lang.text("Настройки", "Settings")),
+            )
+            .clicked()
+        {
+            self.dialog = Some(Dialog::settings(&self.ws.snapshot.settings));
+        }
+    }
+    fn security_button(&mut self, ui: &mut Ui, lang: Language, can_edit: bool, in_menu: bool) {
+        if ui
+            .add_enabled(can_edit, raised(lang.text("Безопасность…", "Security…")))
+            .clicked()
+        {
+            if in_menu {
+                ui.close();
+            }
+            self.ws.load_security();
+            self.dialog = Some(Dialog::Security(Default::default()));
+        }
+    }
+    fn sidebar_buttons(&mut self, ui: &mut Ui, lang: Language, in_menu: bool) {
+        let t = |a, b| lang.text(a, b);
+        if ui
+            .add(Icon::Sessions.button(t("Сессии", "Sessions")))
+            .clicked()
+        {
+            if in_menu {
+                ui.close();
+            }
+            self.sidebar = true;
+            self.files = false;
+        }
+        if ui
+            .add(Icon::Sidebar.button(t("Боковая панель", "View sidebar")))
+            .clicked()
+        {
+            if in_menu {
+                ui.close();
+            }
+            self.sidebar = !self.sidebar;
+        }
+    }
+    fn submenu(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+        ui.menu_button(title, |ui| {
+            // Finish positioning before the next click. During the first
+            // sizing pass the invisible flyout can overlap its parent.
+            if ui.is_sizing_pass() {
+                ui.ctx().request_discard("position command submenu");
+            }
+            body(ui);
+        });
+    }
+    fn command_menu(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        compact: bool,
+        wide: bool,
+        can_edit: bool,
+    ) {
+        let t = |a, b| lang.text(a, b);
+        Self::submenu(ui, t("Профили", "Profiles"), |ui| {
+            self.sidebar_buttons(ui, lang, true);
+            if ui
+                .add_enabled(can_edit, Icon::Import.button(t("Импорт", "Import")))
+                .clicked()
+            {
+                ui.close();
+                self.ws.exchange.open(crate::exchange::Direction::Import);
+            }
+            if ui
+                .add_enabled(can_edit, Icon::Export.button(t("Экспорт", "Export")))
+                .clicked()
+            {
+                ui.close();
+                self.ws.exchange.open(crate::exchange::Direction::Export);
+            }
+            if ui
+                .add_enabled(
+                    can_edit,
+                    Icon::Accounts.button(t("Учётные записи", "Accounts")),
+                )
+                .clicked()
+            {
+                ui.close();
+                self.account_query.clear();
+                self.dialog = Some(Dialog::Accounts);
+            }
+        });
+        if compact {
+            Self::submenu(ui, t("Сеанс", "Session"), |ui| {
+                self.session_buttons(ui, lang, false, true)
+            });
+        }
+        ui.separator();
+        self.connection_menu(ui, lang);
+        ui.separator();
+        self.management_menu(ui, lang, can_edit);
+        if !wide {
+            self.security_button(ui, lang, can_edit, true);
+        }
+        ui.separator();
+        if ui
+            .add_enabled(can_edit, raised(t("Язык: Русский", "Language: English")))
+            .clicked()
+        {
+            ui.close();
+            self.set_language();
+        }
+        if ui.add(raised(t("О приложении", "About"))).clicked() {
+            ui.close();
+            self.dialog = Some(Dialog::About);
+        }
+    }
+    fn connection_menu(&mut self, ui: &mut Ui, lang: Language) {
+        let t = |a, b| lang.text(a, b);
+        if ui
+            .add_enabled(
+                !self.ws.offline
+                    && self
+                        .ws
+                        .profile()
+                        .is_some_and(|p| p.protocol == Protocol::Ssh),
+                raised(t("SSH: интерактивный вход", "SSH: interactive login")),
+            )
+            .clicked()
+        {
+            ui.close();
+            self.ws.connect_interactive();
+            self.focus_terminal = true;
+        }
+        if ui
+            .add_enabled(
+                !self.ws.offline
+                    && self
+                        .ws
+                        .profile()
+                        .is_some_and(|p| p.protocol == Protocol::Ssh),
+                raised(t("SSH: агент", "SSH: agent")),
+            )
+            .on_hover_text(t(
+                "Один ключ в локальном SSH-агенте. Без проброса и перехода на пароль.",
+                "Requires one key in the local SSH agent. No forwarding or password fallback.",
+            ))
+            .clicked()
+        {
+            ui.close();
+            self.ws.connect_agent();
+            self.focus_terminal = true;
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t("RDP: принять задание печати", "RDP: receive print job")),
+                )
+                .clicked()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::PrintOnce(target.clone()));
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t("RDP: проверить звук", "RDP: check sound")),
+                )
+                .clicked()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::SoundOnce(target.clone()));
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t("RDP: отправить тестовый сигнал", "RDP: send test tone")),
+                )
+                .clicked()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::ToneOnce(target.clone()));
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t("RDP: звук в обе стороны", "RDP: two-way sound check")),
+                )
+                .clicked()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::DuplexOnce(target.clone()));
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t("RDP: проверить считыватель", "RDP: check reader")),
+                )
+                .clicked()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::ReaderOnce(target.clone()));
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t(
+                        "RDP: без диска и обмена текстом",
+                        "RDP: no drive or text sharing",
+                    )),
+                )
+                .clicked()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::RdpRestricted(target.clone()));
+        }
+    }
+    fn management_menu(&mut self, ui: &mut Ui, lang: Language, can_edit: bool) {
+        let t = |a, b| lang.text(a, b);
+        if ui
+            .add_enabled(can_edit, raised(t("Ключи…", "Keys…")))
+            .clicked()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::Keys(crate::forms::KeysForm::default()));
+        }
+        if ui
+            .add_enabled(can_edit, raised(t("Сертификаты RDP…", "RDP certificates…")))
+            .on_hover_text(t(
+                "Список закреплённых сертификатов серверов RDP и отзыв закрепления",
+                "Pinned RDP server certificates and revocation",
+            ))
+            .clicked()
+            && self.ws.pins_load()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::Trust(crate::forms::TrustForm::default()));
+        }
+        if ui
+            .add_enabled(can_edit, raised(t("Отпечатки SSH…", "SSH fingerprints…")))
+            .clicked()
+            && self.ws.ssh_pins_load()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::Trust(crate::forms::TrustForm {
+                ssh: true,
+                ..Default::default()
+            }));
+        }
+        if ui
+            .add_enabled(can_edit, raised(t("Черновики…", "Drafts…")))
+            .clicked()
+            && self.ws.load_drafts()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::Drafts);
+        }
+    }
+    fn session_buttons(&mut self, ui: &mut Ui, lang: Language, rail: bool, in_menu: bool) {
+        let t = |a, b| lang.text(a, b);
+        if !rail
+            && ui
+                .add_enabled(!self.ws.offline, raised(t("▣ Терминал", "▣ Terminal")))
+                .on_hover_text("Ctrl+Shift+T")
+                .clicked()
+        {
+            if in_menu {
+                ui.close();
+            }
+            self.ws.local();
+            self.focus_terminal = true;
+        }
+        if ui
+            .add_enabled(
+                !self.ws.offline && self.ws.profile().is_some(),
+                raised(t("▷ Подключить", "▷ Connect")),
+            )
+            .on_disabled_hover_text(t(
+                "Выберите сохранённую сессию SSH, Telnet или RDP.",
+                "Select a saved SSH, Telnet, or RDP session.",
+            ))
+            .clicked()
+        {
+            if in_menu {
+                ui.close();
+            }
+            self.connect_selected();
+        }
+        if !rail
+            && self.ws.active_tab().is_some_and(Tab::connected_ssh)
+            && ui.add(raised("SFTP")).clicked()
+        {
+            if in_menu {
+                ui.close();
+            }
+            self.toggle_files();
+        }
     }
     fn new_profile(&mut self) {
         self.dialog = Some(Dialog::Profile(ProfileForm::new(None, self.folder.clone())));
     }
-    fn tabs(&mut self, ui: &mut Ui, lang: Language, p: Palette) {
+    fn inline_tools(&self) -> bool {
+        self.narrow
+            && self.ws.active_tab().is_some_and(|tab| {
+                tab.stage == Stage::Connected
+                    && matches!(tab.content, crate::state::Content::Terminal(_))
+                    && self
+                        .ws
+                        .group(tab.id)
+                        .is_some_and(|group| group.panes.len() == 1)
+            })
+    }
+    fn tabs(&mut self, ui: &mut Ui, settings: &Settings, p: Palette) {
+        let lang = settings.language;
         let mut close = None;
-        panel(ui, p.bg, p.border, 3, |ui| {
+        let inline = self.inline_tools();
+        panel(ui, p.bg, p.border, if inline { 1 } else { 3 }, |ui| {
             ScrollArea::horizontal().id_salt("tabs").show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if inline && let Some(id) = self.ws.active {
+                        self.pane_commands(ui, id, settings, !ui.is_enabled());
+                        ui.separator();
+                    }
                     if tab_button(
                         ui,
                         lang.text("⌂ Главная", "⌂ Home"),
@@ -723,7 +1075,11 @@ impl PtsrApp {
                                 selected_group == Some(group.id),
                                 self.ws.snapshot.settings.theme,
                             )
-                            .on_hover_text(stage_name(lang, tab.stage))
+                            .on_hover_text(format!(
+                                "{} · {}",
+                                Self::title(tab, lang),
+                                stage_name(lang, tab.stage)
+                            ))
                             .clicked()
                             {
                                 focus = Some(group.focus);
@@ -769,14 +1125,41 @@ impl PtsrApp {
         blocked: bool,
         active: bool,
     ) -> bool {
-        let restored = self
-            .ws
-            .tab(id)
-            .is_some_and(|tab| matches!(tab.content, crate::state::Content::Empty));
-        if restored {
+        let Some(tab) = self.ws.tab(id) else {
+            return false;
+        };
+        if matches!(tab.content, crate::state::Content::Empty) {
             self.restored_pane(ui, id, s, blocked);
             return false;
         }
+        // Use the endpoint approved at connect time, not the editable book.
+        let destination = tab.connected_ssh().then(|| {
+            let group = self.ws.group(id);
+            // Split headers number cells in display order. IDs also count non-pane
+            // requests, and the remaining cells move when a pane closes.
+            let pane = group
+                .filter(|g| g.split != crate::state::Split::One)
+                .and_then(|g| g.panes.iter().position(|&p| p == id))
+                .map_or_else(
+                    || format!("#{id}"),
+                    |i| format!("{} {}", s.language.text("Панель", "Pane"), i + 1),
+                );
+            let Some(p) = group.and_then(|g| g.target.as_ref()) else {
+                return format!("{pane} · {}", tab.title);
+            };
+            let host = &p.host;
+            let port = p.port;
+            // Keep the port inside the 160-character preview for long DNS names.
+            if host.len() > 120 {
+                let label = s.language.text("порт", "port");
+                format!("{pane} · {label} {port} · {host} · {}", tab.title)
+            } else if host.contains(':') && !host.starts_with('[') {
+                format!("{pane} · [{host}]:{port} · {}", tab.title)
+            } else {
+                format!("{pane} · {host}:{port} · {}", tab.title)
+            }
+        });
+        let inline = self.inline_tools();
         let Some(tab) = self.ws.tab_mut(id) else {
             return false;
         };
@@ -794,15 +1177,14 @@ impl PtsrApp {
             });
             ui.separator();
         }
-        let destination = tab.connected_ssh().then(|| tab.title.clone());
-        let style_menu = connected && active;
+        let style_menu = connected && active && !inline;
         if style_menu {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.menu_button("Aa", |ui| session_style_menu(ui, tab, s.language));
             });
         }
-        let appearance = tab.style.resolved();
+        let appearance = tab.terminal_appearance(s);
         let ssh = destination
             .as_deref()
             .map(|destination| crate::terminal::SshInput {
@@ -883,131 +1265,24 @@ impl PtsrApp {
             }
             ui.ctx().request_repaint();
         }
-    }
-    fn home(&mut self, ui: &mut Ui, lang: Language, p: Palette) {
-        let t = |a, b| lang.text(a, b);
-        let edit = self.ws.ready && !self.ws.offline;
-        ScrollArea::vertical().id_salt("home").show(ui, |ui| {
-            Frame::new()
-                .inner_margin(egui::Margin::symmetric(38, 30))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let logo = ui
-                            .ctx()
-                            .data_mut(|d| {
-                                d.get_temp::<egui::TextureHandle>(egui::Id::new("ptsr-logo"))
-                            })
-                            .unwrap_or_else(|| {
-                                let icon = crate::app_icon();
-                                let texture = ui.ctx().load_texture(
-                                    "ptsr",
-                                    egui::ColorImage::from_rgba_unmultiplied(
-                                        [icon.width as usize, icon.height as usize],
-                                        &icon.rgba,
-                                    ),
-                                    Default::default(),
-                                );
-                                ui.ctx().data_mut(|d| {
-                                    d.insert_temp(egui::Id::new("ptsr-logo"), texture.clone())
-                                });
-                                texture
-                            });
-                        ui.image((logo.id(), egui::vec2(44., 44.)));
-                        ui.label(RichText::new("PTSR").size(30.).strong());
-                    });
-                    ui.label(
-                        RichText::new(t(
-                            "ПТСР · Персональный Терминал Сессий и Ресурсов",
-                            "Personal Terminal for Sessions and Resources",
-                        ))
-                        .color(rgb(p.muted)),
-                    );
-                    ui.label(t(
-                        "PTSR — всё под контролем. Почти.",
-                        "Keep calm and reconnect.",
-                    ));
-                    ui.add_space(21.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.ws.offline,
-                                Button::new(t("▣ Локальный терминал", "▣ Start local terminal"))
-                                    .min_size([155.0, 34.0].into()),
-                            )
-                            .clicked()
-                        {
-                            self.ws.local();
-                        }
-                        if ui
-                            .add_enabled(
-                                edit,
-                                Button::new(t("Новая сессия", "New session"))
-                                    .min_size([105.0, 34.0].into()),
-                            )
-                            .clicked()
-                        {
-                            self.new_profile();
-                        }
-                        if ui
-                            .add_enabled(
-                                edit,
-                                Button::new(t("Сменить тему", "Switch theme"))
-                                    .min_size([105.0, 34.0].into()),
-                            )
-                            .clicked()
-                        {
-                            self.set_theme();
-                        }
-                    });
-                    ui.add_space(20.0);
-                    if !self.ws.recent.is_empty() {
-                        ui.strong(t("Недавние сессии", "Recent sessions"));
-                        for id in self.ws.recent.clone() {
-                            if let Some(row) = self
-                                .ws
-                                .snapshot
-                                .profiles
-                                .iter()
-                                .find(|p| p.id == id)
-                                .cloned()
-                            {
-                                self.home_row(ui, &row, lang);
-                            }
-                        }
-                        ui.add_space(12.0);
-                    }
-                    ui.strong(t("Сохранённые сессии", "Saved sessions"));
-                    if self.ws.snapshot.profiles.is_empty() {
-                        ui.label(t(
-                            "Создайте сессию через «Новая сессия»",
-                            "Create a session with ‘New session’",
-                        ));
-                    }
-                    visible::rows(ui, self.ws.snapshot.profiles.len(), None, |ui, index| {
-                        let row = self.ws.snapshot.profiles[index].clone();
-                        self.home_row(ui, &row, lang);
-                    });
-                });
-        });
-    }
-    fn home_row(&mut self, ui: &mut Ui, p: &ProfileMeta, lang: Language) {
-        let mut label = format!("{}    {}@{}:{}", p.name, p.username, p.host, p.port);
-        if let Some(ms) = self.ws.durations.get(&p.id) {
-            // Last-known session length, from the moment the session connected.
-            label.push_str("    ");
-            label.push_str(&crate::state::human_duration(ms, lang));
-        }
-        if ui
-            .add_enabled(
-                !self.ws.offline,
-                crate::session_icons::row(ui, p.icon, p.protocol, &label).frame(false),
-            )
-            .on_disabled_hover_text(lang.text("Служба отключена", "Backend disconnected"))
-            .clicked()
+        if protocol == Some(Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    enabled,
+                    Button::new(t(
+                        "RDP: без диска и обмена текстом",
+                        "RDP: no drive or text sharing",
+                    )),
+                )
+                .clicked()
+            && let Some(profile) = self.ws.group(id).and_then(|g| g.target.clone())
         {
-            self.pick_profile(&p.id, true);
+            self.ws.focus(id);
+            self.dialog = Some(Dialog::RestoredRestricted { pane: id, profile });
+            ui.ctx().request_repaint();
         }
     }
+
     fn status(&mut self, ui: &mut Ui, lang: Language, p: Palette) {
         let t = |a, b| lang.text(a, b);
         panel(ui, p.toolbar_bg, p.border, 2, |ui| {
@@ -1056,34 +1331,15 @@ impl PtsrApp {
             {
                 tab.metrics = Some(ptsr_model::MetricsState::Opening);
             }
+            let journal_hint = t(
+                "Журнал сеанса: только факты, без содержимого терминала. Отдельный файл в каталоге профиля.",
+                "Session journal: facts only, no terminal content. A separate file inside the profile directory.",
+            );
+            // Place actions first so long names, byte counts and messages cannot
+            // push them outside the window or take a second terminal row.
             ui.horizontal(|ui| {
-                if let Some(tab) = self.ws.active_tab() {
-                    ui.label(Self::title(tab, lang));
-                    ui.small(stage_name(lang, tab.stage));
-                    if tab.connected_ssh() && let crate::state::Content::Terminal(term)=&tab.content {ui.small(format!("{}: {} {} · {}: {} {}",t("Вывод","Output"),term.received_bytes,t("Б","B"),t("Ввод","Input"),term.sent_bytes,t("Б","B"))).on_hover_text(t("Локальные счётчики байтов этой панели терминала: вывод получен от сервера, ввод отправлен в канал SSH. Без SFTP и туннелей; это не скорость сети и не нагрузка сервера.","Local byte counters of this terminal pane: output received from the server, input handed to the SSH channel. Excludes SFTP and tunnels; not network speed or server load."));}
-                    if tab.connected_ssh() {
-                        // Recording is opt-in: this button only opens the consent dialog.
-                        let recording = tab.journal.is_some();
-                        let label = if recording {
-                            t("● журнал", "● journal")
-                        } else {
-                            t("Журнал", "Journal")
-                        };
-                        if ui.small_button(label).on_hover_text(t("Журнал сеанса: только факты, без содержимого терминала. Отдельный файл в каталоге профиля.","Session journal: facts only, no terminal content. A separate file inside the profile directory.")).clicked() {
-                            self.dialog = Some(Dialog::Journal {
-                                pane: tab.id,
-                                generation: tab.ssh_generation,
-                                consent: false,
-                            });
-                        }
-                    }
-                } else {
-                    ui.label(if self.ws.ready {
-                        "PTSR"
-                    } else {
-                        t("Ожидание данных…", "Waiting for profiles…")
-                    });
-                }
+                ui.spacing_mut().interact_size.y = 18.;
+                ui.spacing_mut().button_padding = Vec2::new(4., 1.);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
@@ -1094,14 +1350,162 @@ impl PtsrApp {
                     {
                         self.set_theme();
                     }
-                    if self.ws.editors.len()==1 {let ed=&mut self.ws.editors[0];if (ed.hidden || !ui.ctx().embed_viewports()) && ui.button(t("Вернуться в редактор SFTP","Resume SFTP editor")).clicked(){ed.bring_back();self.focus_terminal=false;}} else if !self.ws.editors.is_empty(){ui.menu_button(format!("{} ({})",t("Окна редактора","Editor windows"),self.ws.editors.len()),|ui|{for ed in &mut self.ws.editors{if ui.button(format!("{} · {}",ed.pane,ed.path)).clicked(){ed.bring_back();ui.close();}}});}
+                    self.editor_switcher(ui, lang);
                     if !self.ws.notice.is_empty() {
-                        ui.add(egui::Label::new(&self.ws.notice).truncate())
-                            .on_hover_text(&self.ws.notice);
+                        ui.push_id("status-notice", |ui| {
+                            ui.menu_button(t("Сообщение", "Notice"), |ui| {
+                                ui.set_width(300.);
+                                ScrollArea::vertical()
+                                    .max_height(150.)
+                                    .id_salt(&self.ws.notice)
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Label::new(&self.ws.notice).wrap());
+                                    });
+                            });
+                        });
                     }
+                    let tab = self.ws.active_tab();
+                    if let Some(tab) = tab.filter(|tab| tab.connected_ssh()) {
+                        let label = if tab.recording() {
+                            t("● журнал", "● journal")
+                        } else {
+                            t("Журнал", "Journal")
+                        };
+                        let open = ui
+                            .push_id(("journal", tab.id, tab.ssh_generation), |ui| {
+                                ui.small_button(label).on_hover_text(journal_hint).clicked()
+                            })
+                            .inner;
+                        if open {
+                            self.dialog = Some(Dialog::Journal {
+                                pane: tab.id,
+                                generation: tab.ssh_generation,
+                                consent: false,
+                            });
+                        }
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        Self::session_status(ui, lang, tab, self.ws.ready, &self.ws.notice);
+                    });
                 });
-            })
+            });
         });
+    }
+    fn session_status(ui: &mut Ui, lang: Language, tab: Option<&Tab>, ready: bool, notice: &str) {
+        let t = |a, b| lang.text(a, b);
+        let tip = t(
+            "Локальные счётчики байтов этой панели терминала: вывод получен от сервера, ввод отправлен в канал SSH. Без SFTP и туннелей; это не скорость сети и не нагрузка сервера.",
+            "Local byte counters of this terminal pane: output received from the server, input handed to the SSH channel. Excludes SFTP and tunnels; not network speed or server load.",
+        );
+        let mut title = if ready {
+            "PTSR"
+        } else {
+            t("Ожидание данных…", "Waiting for profiles…")
+        };
+        if let Some(tab) = tab {
+            title = Self::title(tab, lang);
+            let stage = stage_name(lang, tab.stage);
+            let counters = if tab.connected_ssh()
+                && let crate::state::Content::Terminal(term) = &tab.content
+            {
+                Some(format!(
+                    "{}: {} {} · {}: {} {}",
+                    t("Вывод", "Output"),
+                    term.received_bytes,
+                    t("Б", "B"),
+                    t("Ввод", "Input"),
+                    term.sent_bytes,
+                    t("Б", "B")
+                ))
+            } else {
+                None
+            };
+
+            ui.push_id(("session-info", tab.id), |ui| {
+                let label = if ui.available_width() < 180. && tab.stage == Stage::Authenticating {
+                    t("Вход…", "Login…")
+                } else {
+                    stage
+                };
+                ui.menu_button(label, |ui| {
+                    ui.set_width(300.);
+                    ScrollArea::vertical().max_height(150.).show(ui, |ui| {
+                        ui.strong(stage);
+                        if let Some(text) = &counters {
+                            ui.add(egui::Label::new(text).wrap()).on_hover_text(tip);
+                        }
+                        ui.add(egui::Label::new(title).wrap());
+                    });
+                });
+            });
+            if let Some(text) = counters
+                && ui.available_width() > 480.
+            {
+                ui.small(text).on_hover_text(tip);
+            }
+        }
+        let preview = if notice.is_empty() { title } else { notice };
+        if ui.available_width() > 18. {
+            ui.add(egui::Label::new(preview).truncate())
+                .on_hover_text(preview);
+        }
+    }
+    fn editor_switcher(&mut self, ui: &mut Ui, lang: Language) {
+        let t = |a, b| lang.text(a, b);
+        let label = t("Редактор", "Editor");
+        let mut restore = None;
+        match self.ws.editors.as_slice() {
+            [] => return,
+            [ed] => {
+                if ed.hidden || !ui.ctx().embed_viewports() {
+                    ui.push_id(("resume", ed.pane, ed.doc), |ui| {
+                        if ui
+                            .button(label)
+                            .on_hover_text(format!(
+                                "{} · {}",
+                                t("Вернуться в редактор SFTP", "Resume SFTP editor"),
+                                ed.path
+                            ))
+                            .clicked()
+                        {
+                            restore = Some((ed.pane, ed.doc));
+                        }
+                    });
+                }
+            }
+            editors => {
+                ui.push_id("editor-switcher", |ui| {
+                    ui.menu_button(format!("{} ({})", label, editors.len()), |ui| {
+                        ui.set_width(300.);
+                        ScrollArea::vertical().max_height(150.).show(ui, |ui| {
+                            for ed in editors {
+                                ui.push_id((ed.pane, ed.doc), |ui| {
+                                    let caption = format!("{} · {}", ed.pane, ed.path);
+                                    if ui
+                                        .add(Button::new(caption).truncate())
+                                        .on_hover_text(&ed.path)
+                                        .clicked()
+                                    {
+                                        restore = Some((ed.pane, ed.doc));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            }
+        }
+        if let Some(key) = restore
+            && let Some(ed) = self
+                .ws
+                .editors
+                .iter_mut()
+                .find(|ed| (ed.pane, ed.doc) == key)
+        {
+            ed.bring_back();
+            self.focus_terminal = false;
+        }
     }
 }
 impl Drop for PtsrApp {
@@ -1113,13 +1517,19 @@ impl Drop for PtsrApp {
 }
 
 impl eframe::App for PtsrApp {
+    #[cfg(windows)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        crate::explorer::release_after_drag(ctx, input);
+    }
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
 }
 fn tab_button(ui: &mut Ui, label: &str, active: bool, theme: Theme) -> egui::Response {
     let p = theme.palette();
-    let mut button = Button::new(label)
+    // Leave the outline to egui for hover and focus; the underline tracks selection.
+    let button = Button::new(label)
+        .selected(active)
         .fill(rgb(if active { p.tab_active } else { p.tab_inactive }))
         .min_size([65.0, 23.0].into())
         .corner_radius(CornerRadius {
@@ -1128,15 +1538,15 @@ fn tab_button(ui: &mut Ui, label: &str, active: bool, theme: Theme) -> egui::Res
             sw: 0,
             se: 0,
         });
-    if theme == Theme::BlackGreen {
-        // Keep egui's state-dependent stroke; selection must survive focus moving away.
-        button = button.selected(active);
-    } else {
-        button = button.stroke(Stroke::new(1.0, rgb(p.border)));
-    }
-    let response = ui.add(button);
+    // Do not let a long name bury the close action or the next tab.
+    let response = ui
+        .scope(|ui| {
+            ui.set_max_width(160.);
+            ui.add(button.truncate())
+        })
+        .inner;
     relief::bevel(ui, &response);
-    if theme == Theme::BlackGreen && active {
+    if active {
         let rect = response.rect.shrink(3.0);
         ui.painter().line_segment(
             [rect.left_bottom(), rect.right_bottom()],
@@ -1153,13 +1563,37 @@ fn session_palette(theme: ptsr_terminal::style::Theme) -> Palette {
         T::Light => ptsr_model::palette::LIGHT,
         T::Dark => ptsr_model::palette::DARK,
         T::BlackGreen => ptsr_model::palette::BLACK_GREEN,
+        T::ClassicBlack => Palette {
+            panel: 0,
+            text: 0xeeeeee,
+            ..ptsr_model::palette::DARK
+        },
     }
 }
 
-/// The per-session style menu. Every item writes only to this pane's
-/// `SessionStyle`; the saved settings stay untouched.
+/// Per-pane actions and style overrides. Never edits the saved settings.
 fn session_style_menu(ui: &mut Ui, tab: &mut Tab, l: Language) {
     use ptsr_terminal::style::{CursorBlink, CursorShape, FONT_SIZES, Theme as T};
+    if tab.connected_ssh() {
+        let id = (tab.id, tab.ssh_generation);
+        if let Some(term) = tab.term_mut() {
+            let copy = ui
+                .push_id(id, |ui| {
+                    ui.add_enabled(
+                        term.mouse.can_copy(term),
+                        egui::Button::new(l.text("Копировать", "Copy")),
+                    )
+                })
+                .inner;
+            if copy.clicked()
+                && let Some(text) = term.mouse.selection_text(term)
+            {
+                ui.ctx().copy_text(text);
+                ui.close();
+            }
+            ui.separator();
+        }
+    }
     let appearance = tab.style.resolved();
     ui.label(l.text("Размер шрифта", "Font size"));
     ui.horizontal(|ui| {
@@ -1204,13 +1638,22 @@ fn session_style_menu(ui: &mut Ui, tab: &mut Tab, l: Language) {
     }
     ui.separator();
     ui.label(l.text("Тема сессии", "Session theme"));
+    let pinned = tab.style.theme_override();
+    if ui
+        .selectable_label(pinned.is_none(), l.text("Как в приложении", "Follow app"))
+        .clicked()
+    {
+        tab.style.follow_theme();
+        ui.close();
+    }
     for (theme, ru, en) in [
+        (T::ClassicBlack, "Классическая (чёрная)", "Classic black"),
         (T::Light, "Светлая", "Light"),
         (T::Dark, "Тёмная", "Dark"),
         (T::BlackGreen, "Чёрно-зелёная", "Black-green"),
     ] {
         if ui
-            .selectable_label(appearance.theme == theme, l.text(ru, en))
+            .selectable_label(pinned == Some(theme), l.text(ru, en))
             .clicked()
         {
             tab.style.set_theme(theme);
@@ -1262,7 +1705,7 @@ fn visual(theme: Theme, p: Palette) -> egui::Style {
             &mut v.widgets.inactive,
             match theme {
                 Theme::Light => 0xe9edf1,
-                Theme::Dark => 0x393b3e,
+                Theme::Dark => 0x293748,
                 Theme::BlackGreen => 0x0c190f,
             },
         ),
@@ -1273,15 +1716,19 @@ fn visual(theme: Theme, p: Palette) -> egui::Style {
         widget.corner_radius = CornerRadius::same(3);
         widget.bg_fill = rgb(color);
         widget.weak_bg_fill = rgb(color);
-        widget.bg_stroke = Stroke::new(1.0, rgb(p.border));
         widget.fg_stroke = Stroke::new(1.0, rgb(p.text));
     }
-    if theme == Theme::BlackGreen {
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, rgb(p.accent));
-        let emphasized = Stroke::new(2.0, rgb(0xc0ffd2));
-        v.widgets.active.bg_stroke = emphasized;
-        v.widgets.open.bg_stroke = emphasized;
-    }
+    // Keep decorative separators subdued, but make interactive edges distinct.
+    let (edge, focus) = match theme {
+        Theme::Light => (0x808080, 0x002754),
+        Theme::Dark => (0x8798ab, 0xe6edf5),
+        Theme::BlackGreen => (p.border, 0xc0ffd2),
+    };
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, rgb(edge));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, rgb(p.accent));
+    v.widgets.active.bg_stroke = Stroke::new(2.0, rgb(focus));
+    v.widgets.open.bg_stroke = v.widgets.active.bg_stroke;
+    v.error_fg_color = crate::forms::warning_color(v.dark_mode);
     let mut style = egui::Style {
         visuals: v,
         ..Default::default()

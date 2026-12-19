@@ -92,6 +92,8 @@ if (metricsFixture) {
   files.set('/sys/devices/system/cpu/online', Buffer.from('0-3\n'));
   for (const p of Object.keys(metricOpens)) meta.set(p, { mode: 0o100444, uid: 0, gid: 0, mtime: 1700000000 });
 }
+const uploadDelay = process.argv.includes('--upload-latency') ? 20 : 0;
+let unacked = 0, peakWrites = 0;
 let extRenames=0,stageOpens=0,stageWrites=0,stageSetstats=0,stageRemoves=0,refuseSetstat=false,rejectRename=false,clock=1700000000;
 // Tree upload QA: count created directories and optionally corrupt one
 // published file so the client's byte comparison is exercised.
@@ -320,6 +322,13 @@ function makeSftp(sftp, connection) {
       if (item.p.startsWith('/faults/') && offset > 0) return fail(id);
       files.set(item.p, Buffer.concat([old, data]));
       stageWrites++;
+      if (uploadDelay) {
+        peakWrites = Math.max(peakWrites, ++unacked);
+        // Force out-of-order replies. Writes themselves must remain ordered.
+        const reject = process.argv.includes('--reject-middle') && offset === 65536;
+        return setTimeout(() => { unacked--; if (reject) fail(id); else ok(id); },
+          uploadDelay + (offset === 32768 ? 12 : 0));
+      }
       if(editFixture && holdEditorWrite){holdEditorWrite=false;assert.equal(delayedWrite,undefined);delayedWrite=()=>ok(id);return;}
       if (mutateOnStageWrite && files.has('/edit.conf')) {
         files.set('/edit.conf', Buffer.from('third-party\r\n'));
@@ -695,6 +704,12 @@ process.stdin.on('data', chunk => {
     else if(editFixture && line==='edit-hex')process.stdout.write(`${files.get('/edit.conf').toString('hex')}\n`);
     else if(editFixture && line==='edit-setuid'){const m=meta.get('/edit.conf');meta.set('/edit.conf',{...m,mode:0o104755});}
     else if(editFixture && line==='mutate-on-stage-write')mutateOnStageWrite=true;
+    else if (line === 'write-window') {
+      const body=files.get('/nested/probe.bin');
+      const hash=body ? createHash('sha256').update(body).digest('hex') : 'missing';
+      const pending=[...files.keys()].filter(p=>p.split('/').pop().startsWith('.ptsr-')).length;
+      process.stdout.write(`${peakWrites} ${unacked} ${pending} ${hash}\n`);
+    }
     else if (line === 'download-heal') downloadFault = false;
     else if (line === 'download-fault') downloadFault = true;
     else if (line === 'download-replace') { files.set('/faults/resume.bin', Buffer.alloc(70001, 0x22)); meta.set('/faults/resume.bin', { mode: 0o100600, uid: 1000, gid: 1000, mtime: 1700000001 }); }
@@ -707,6 +722,19 @@ process.stdin.on('data', chunk => {
     else if(modeFixture && line==='mode-refuse'){modeRefuse=true;process.stdout.write('ok\n');}
     else if(modeFixture && line==='mode-allow'){modeRefuse=false;modeSilent=false;process.stdout.write('ok\n');}
     else if(modeFixture && line==='mode-silent'){modeSilent=true;process.stdout.write('ok\n');}
+    else if (line === 'encrypted-sample') {
+      // Local test input only. Never register the sample with the SSH server.
+      const passphrase = require('node:crypto').randomBytes(32);
+      for (let attempt = 0; attempt < 8; ++attempt) {
+        const pair = utils.generateKeyPairSync('ed25519', { cipher: 'aes256-ctr', passphrase });
+        const parsed = utils.parseKey(pair.private, passphrase);
+        if (!(parsed instanceof Error)) {
+          process.stdout.write(pair.private.replaceAll('\n', '\\n') + '\n');
+          break;
+        }
+        if (attempt === 7) throw new Error('could not generate encrypted QA sample');
+      }
+    }
     else if (line === 'quit') quit();
     else throw Error('unknown QA command');
   }

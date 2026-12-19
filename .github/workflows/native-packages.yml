@@ -1,0 +1,46 @@
+name: Native checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - name: Test Windows from clean sources
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 || exit /b 1
+          rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt || exit /b 1
+          set "RUSTUP_TOOLCHAIN=1.99.0"
+          set "CARGO_HOME=%RUNNER_TEMP%\cargo-home"
+          set "npm_config_cache=%RUNNER_TEMP%\npm-cache"
+          python -I -B -X utf8 tools/check-windows-ci.py "%RUNNER_TEMP%\windows-ci"
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and test Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+          rustup toolchain install 1.94.0 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.94.0 CARGO_HOME="$RUNNER_TEMP/cargo-home"
+          python3 -I -B tools/prepare-rdp-deps.py --download
+          python3 -I -B tools/prepare-rdp-deps.py --check
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          python3 -I -B tools/check-linux-ci.py "$RUNNER_TEMP/linux-ci"

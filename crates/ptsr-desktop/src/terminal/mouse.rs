@@ -83,6 +83,21 @@ impl SshMouse {
         self.wheel -= self.wheel.trunc();
         self.delta = (i16::from(self.size(base)) + steps as i16).clamp(8, 48) - i16::from(base);
     }
+    // The menu is drawn before handle() invalidates stale screen coordinates.
+    pub fn can_copy(&self, term: &Terminal) -> bool {
+        !self.held
+            && !self.awaiting_confirmation()
+            && self.stamp == (term.revision(), term.scroll)
+            && self.range.is_some_and(|(start, _)| self.selected(start))
+    }
+
+    pub fn selection_text(&self, term: &Terminal) -> Option<String> {
+        if !self.can_copy(term) {
+            return None;
+        }
+        self.copy_range(term)
+    }
+
     fn copy_range(&self, term: &Terminal) -> Option<String> {
         let (a, b) = self.range?;
         let (mut first, last) = (a.min(b), a.max(b));

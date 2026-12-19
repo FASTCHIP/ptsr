@@ -30,12 +30,23 @@ fn folder_tag_matches(mut path: &str, tags: &FolderTags, needle: &str) -> bool {
     false
 }
 
+/// Both indices pass a lowercased query. Only explicit field names change
+/// substring matching; IPv6 addresses and plain protocol names remain free text.
+fn field_filter(token: &str) -> Option<(&str, &str)> {
+    let (key, value) = token.split_once(':')?;
+    match key {
+        "proto" | "protocol" | "протокол" => Some(("proto", value)),
+        "port" | "порт" => Some(("port", value)),
+        _ => None,
+    }
+}
+
 fn folder_matches(path: &str, tags: &FolderTags, query: &str) -> bool {
     query
         .split_whitespace()
         .all(|term| match term.strip_prefix('#') {
             Some(tag) => tag.is_empty() || folder_tag_matches(path, tags, tag),
-            None => path.to_lowercase().contains(term),
+            None => field_filter(term).is_none() && path.to_lowercase().contains(term),
         })
 }
 
@@ -59,6 +70,20 @@ fn matches_query(profile: &ProfileMeta, query: &str, tags: &FolderTags) -> bool 
             Protocol::Rdp => "rdp",
             Protocol::Telnet => "telnet",
         };
+        if let Some((key, value)) = field_filter(token) {
+            let matches = if key == "proto" {
+                protocol == value
+            } else {
+                value.bytes().all(|b| b.is_ascii_digit())
+                    && value
+                        .parse::<u16>()
+                        .is_ok_and(|port| port > 0 && port == profile.port)
+            };
+            if !matches {
+                return false;
+            }
+            continue;
+        }
         let needle = token.to_lowercase();
         let hit = [
             protocol,
@@ -75,7 +100,75 @@ fn matches_query(profile: &ProfileMeta, query: &str, tags: &FolderTags) -> bool 
     }
     true
 }
+/// Home and the tree share matching rules, not their filters or display order.
+#[derive(Default)]
+pub(in crate::app) struct HomeIndex {
+    stamp: Option<(u64, usize)>,
+    query: String,
+    history: Vec<String>,
+    pub(in crate::app) recent: Vec<usize>,
+    pub(in crate::app) favorites: Vec<usize>,
+    pub(in crate::app) saved: Vec<usize>,
+}
+
+impl HomeIndex {
+    pub(in crate::app) fn refresh(&mut self, ws: &Workspace, input: &str) {
+        let book = &ws.snapshot;
+        let stamp = Some((ws.book_epoch, book.profiles.len()));
+        let query = input.trim().to_lowercase();
+        // Opening a session reorders history without a new snapshot.
+        if self.stamp == stamp && self.query == query && self.history == ws.recent {
+            return;
+        }
+        self.stamp = stamp;
+        self.query = query;
+        self.history.clone_from(&ws.recent);
+        self.saved.clear();
+        self.favorites.clear();
+        self.recent.clear();
+        let mut recent: BTreeMap<_, _> =
+            self.history.iter().map(|id| (id.as_str(), None)).collect();
+        for (i, profile) in book.profiles.iter().enumerate() {
+            if !self.query.is_empty() && !matches_query(profile, &self.query, &book.folder_tags) {
+                continue;
+            }
+            self.saved.push(i);
+            if book.favorites.contains(&profile.id) {
+                self.favorites.push(i);
+            }
+            if let Some(slot) = recent.get_mut(profile.id.as_str()) {
+                *slot = Some(i);
+            }
+        }
+        self.recent
+            .extend(self.history.iter().filter_map(|id| recent[id.as_str()]));
+    }
+}
+
 impl TreeIndex {
+    /// A Shift range spans logical rows, including those outside the viewport.
+    /// Match folder_row: expanded children, then own profiles, then root profiles.
+    pub(in crate::app) fn selection_order(
+        &self,
+        profiles: &[ProfileMeta],
+        folded: Option<&HashSet<String>>,
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut stack: Vec<_> = self.roots.iter().rev().map(|path| (path, false)).collect();
+        while let Some((path, visited)) = stack.pop() {
+            if visited {
+                ids.extend(self.list[path].iter().map(|&i| profiles[i].id.clone()));
+            } else if !folded.is_some_and(|set| set.contains(path)) {
+                stack.push((path, true));
+                if let Some(children) = self.children.get(path) {
+                    stack.extend(children.iter().rev().map(|child| (child, false)));
+                }
+            }
+        }
+        ids.extend(self.root_profiles.iter().map(|&i| profiles[i].id.clone()));
+        ids
+    }
+
     pub(super) fn refresh(
         &mut self,
         epoch: u64,

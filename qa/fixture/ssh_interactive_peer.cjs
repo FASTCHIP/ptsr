@@ -22,10 +22,25 @@ const wrong = '00000000';
 const marker = 'QA-INTERACTIVE-SHELL-READY';
 const filename = 'qa-interactive-proof.txt';
 
+// ssh2 1.17 can drop leading zero bytes in a generated Ed25519 public key.
+// Retry only disposable fixture generation, never a connection or authentication.
+function freshHost() {
+  for (let attempt = 0; attempt < 8; ++attempt) {
+    const pair = utils.generateKeyPairSync('ed25519');
+    const pub = utils.parseKey(pair.public);
+    const priv = utils.parseKey(pair.private);
+    if (pub instanceof Error || priv instanceof Error) continue;
+    const identity = pub.getPublicSSH();
+    assert.ok(identity.equals(priv.getPublicSSH()), 'fixture host key mismatch');
+    return { private: pair.private, identity };
+  }
+  throw new Error('could not generate a parseable fixture host key');
+}
+
 function start(scenario = 'legacy') {
-  const host = utils.generateKeyPairSync('ed25519');
+  const host = freshHost();
   const fp = 'SHA256:' + createHash('sha256')
-    .update(utils.parseKey(host.public).getPublicSSH()).digest('base64').replace(/=+$/, '');
+    .update(host.identity).digest('base64').replace(/=+$/, '');
   const events = [];
   const sockets = new Set();
   let connections = 0;

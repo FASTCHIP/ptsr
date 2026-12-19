@@ -21,7 +21,7 @@ def run(a,r):
             for theme in ['dark','black-green','light','dark']:
                 f=footer(w);w.command('click','Тема',f);sm.until(lambda:settings()['theme']==theme);assert settings()==dict(base,theme=theme);c=measure(w,theme);bounds.append([f['w'],f['h']]);r['steps'].append({'theme':theme,'dominant_rgb':c,'scale':125,'weight':'bold'});
                 if theme=='black-green':
-                    w.capture(out/'black-green.png');r['text_before_restart']=ui.ink(w,'Сессии пользователя',out/'font-before.png')
+                    w.capture(out/'black-green.png', language='ru', anchors=[('Text', ui.RU[6])], validate=ui.black_frame);r['text_before_restart']=ui.ink(w,'Сессии пользователя',out/'font-before.png')
             assert len(set(colors.values()))==3 and colors['black-green']==(0,0,0) and all(b==bounds[0] for b in bounds)
         with sm.Window(a.exe,h,env) as w:
             r['restart_image']=ui.owned_image_path(w,a.exe);w.choose(lambda n:n=='Настройки');footer(w);measure(w,'dark');assert settings()==dict(base,theme='dark');w.click('Настройки');ui.pick(w,'Тема','Чёрно-зелёная');w.click('Сохранить');sm.until(lambda:settings()['theme']=='black-green');assert settings()==dict(base,theme='black-green');measure(w,'black-green');r['text_after_restart']=ui.ink(w,'Сессии пользователя',out/'font-after.png');assert r['text_before_restart']==r['text_after_restart'];r['restart_and_settings']=True

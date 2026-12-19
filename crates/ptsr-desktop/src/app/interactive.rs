@@ -48,7 +48,12 @@ impl PtsrApp {
                         ui.label(format!("{} {}", t("Логин:", "Login:"), target.username));
                         ui.separator();
                         ui.strong(t("Непроверенный текст сервера", "Unverified server text"));
-                        let height = (ui.available_height() - 34.0).max(44.0);
+                        let footer = if prompt.first_expired().is_some() {
+                            60.0
+                        } else {
+                            34.0
+                        };
+                        let height = (ui.available_height() - footer).max(44.0);
                         ScrollArea::vertical().max_height(height).show(ui, |ui| {
                             if !prompt.title.is_empty() {
                                 ui.label(server_text(&prompt.title));
@@ -70,8 +75,30 @@ impl PtsrApp {
                             }
                         });
                         ui.separator();
+                        let expired = prompt.first_expired();
+                        if let Some(index) = expired {
+                            crate::forms::warning(
+                                ui,
+                                &format!(
+                                    "{} {}.",
+                                    t(
+                                        "После простоя повторите ответ №",
+                                        "Idle timeout. Re-enter answer"
+                                    ),
+                                    index + 1
+                                ),
+                            );
+                        }
                         ui.horizontal(|ui| {
-                            let send = ui.button(t("Отправить ответы", "Send answers"));
+                            // Re-entry enables a new button, never a press from before expiry.
+                            let send = ui
+                                .push_id(("send", prompt.generation), |ui| {
+                                    ui.add_enabled(
+                                        expired.is_none(),
+                                        Button::new(t("Отправить ответы", "Send answers")),
+                                    )
+                                })
+                                .inner;
                             let cancel = ui.button(t("Отмена", "Cancel"));
                             if first && prompt.fields.is_empty() {
                                 send.request_focus();

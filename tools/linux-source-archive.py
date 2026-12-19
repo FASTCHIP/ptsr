@@ -14,12 +14,19 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = 'ptsr-src/'  # packaging/linux/ptsr.spec: %setup -n ptsr-src
+# Independently reviewed artwork. Update the corresponding digest when replacing
+# the 256x256 launcher or the 6x4 session atlas, not when rebuilding an archive.
+ARTWORK = {
+    'crates/ptsr-desktop/assets/ptsr.png':
+        '8b197acab5c94dcc1899a16495cf5fa95abdbb658d20ec5146a09da367bef1a7',
+    'crates/ptsr-desktop/assets/session-icons.png':
+        'fbc1260a0f3a32a0b64e2a86cd6ed36e0a2b0f41f00812581ce0581d664411b8',
+}
 REQUIRED = (
     'Cargo.toml', 'Cargo.lock', 'LICENSE', 'PREVIEW_BUILD', 'packaging/linux/ptsr.desktop',
     'crates/ptsr-app/build.rs', 'crates/ptsr-app/ptsr.rc',
     'crates/ptsr-app/src/main.rs', 'crates/ptsr-rdp/src/main.rs',
-    'crates/ptsr-desktop/assets/ptsr.ico', 'crates/ptsr-desktop/assets/ptsr.png',
-    'crates/ptsr-desktop/assets/session-icons.png',
+    'crates/ptsr-desktop/assets/ptsr.ico', *ARTWORK,
     'crates/ptsr-desktop/assets/fonts/Cantarell-VF.otf',
     'crates/ptsr-desktop/assets/fonts/LICENSE-OFL-1.1.txt',
     'crates/ptsr-desktop/assets/fonts/SOURCE.md',
@@ -61,13 +68,24 @@ def files():
         if package['package']['name'] != name or package.get('lib', {}).get('path', 'src/lib.rs') != 'src/lib.rs':
             raise ValueError(f'unexpected library in {path}')
         selected.update((cargo, crate / 'src/lib.rs'))
-        selected.update(sources(crate / 'src'))
+        rust = sources(crate / 'src')
+        if name == 'virtual-file-transfer':
+            # Keep the prepared source intact; omit only this pinned cfg(test) module in Source0.
+            stream = checked(crate / 'src/windows/stream.rs')
+            if (path != '.cargo-vendor/virtual-file-transfer-0.1.0'
+                    or package['package']['version'] != '0.1.0'
+                    or '\n#[cfg(test)]\nmod tests;' not in stream.read_text(encoding='utf8')):
+                raise ValueError('review stream test modules before packaging')
+            tests = crate / 'src/windows/stream/tests'
+            selected.update(src for src in rust if src.parent != tests)
+        else:
+            selected.update(rust)
         for extra in ('build.rs', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'PTSR-PATCH.md'):
             if (crate / extra).exists():
                 selected.add(crate / extra)
         if name == 'eframe':
             selected.add(crate / 'data/icon.png')
-    return sorted(checked(path) for path in selected)
+    return sorted((checked(path) for path in selected), key=lambda p: p.relative_to(ROOT).as_posix())
 
 
 def contents():
@@ -75,7 +93,11 @@ def contents():
     for path in files():
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f'missing or empty input: {path}')
-        result[PREFIX + path.relative_to(ROOT).as_posix()] = path.read_bytes()
+        name = path.relative_to(ROOT).as_posix()
+        data = path.read_bytes()
+        if name in ARTWORK and hashlib.sha256(data).hexdigest() != ARTWORK[name]:
+            raise ValueError(f'unexpected artwork: {name}')
+        result[PREFIX + name] = data
     return result
 
 

@@ -696,8 +696,8 @@ impl Editor {
             ui.label(format!(
                 "{} {} → {}",
                 t(
-                    "Следующая запись перекодирует файл:",
-                    "The next write transcodes the file:"
+                    "Перекодировка при записи на сервер:",
+                    "Conversion when saving to the server:"
                 ),
                 encoding_name(self.opened_encoding),
                 encoding_name(self.encoding)
@@ -706,8 +706,8 @@ impl Editor {
         let body_id = egui::Id::new(("sftp-document-body", self.pane, self.doc));
         self.search_ui(ui, l, body_id, writing, native);
         ui.small(t(
-            "Ctrl+S записывает файл на сервер; локальная копия — отдельной кнопкой.",
-            "Ctrl+S writes the file to the server; a local copy has its own button.",
+            "Ctrl+S — запись на сервер в выбранной кодировке. Локальная копия — UTF-8 без шифрования PTSR.",
+            "Ctrl+S saves to the server in the selected encoding. Local copies use UTF-8 without PTSR encryption.",
         ));
         ui.small(t("В Windows черновик шифруется для вашей учётной записи в editor-recovery. Восстановление: ptsr --recover-draft <файл.dpapi> <новый файл>. Без защиты запись не начинается.","Before upload, Windows encrypts the draft in editor-recovery for this user. Restore with ptsr --recover-draft <draft.dpapi> <new file>. It is kept on failure."));
         if let Some(p) = &self.recovery {
@@ -1044,6 +1044,11 @@ impl Editor {
                             })
                             .layouter(&mut layouter);
                         let out = ui.add_enabled_ui(enabled, |ui| edit.show(ui)).inner;
+                        // A restored embedded document has no native viewport to focus.
+                        if !native && self.raise && out.response.response.enabled() {
+                            out.response.response.request_focus();
+                            self.raise = false;
+                        }
                         if let Some(cursor) = reveal {
                             let rect = out
                                 .galley

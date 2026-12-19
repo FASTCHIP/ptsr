@@ -206,7 +206,7 @@ fn desktop_input_after_the_server_resizes_reaches_the_peer() {
     assert_eq!(desktop.size(), (640, 480));
 }
 
-/// Pumps the session until a frame carries `rgba` in its top-left pixel, and
+/// Pumps the session until the whole frame has been repainted in `rgba` and
 /// returns that frame's size. Fails loudly on close instead of timing out.
 fn wait_for_colour(desktop: &mut Desktop, screen: &Screen, rgba: [u8; 4], secs: u64) -> (u16, u16) {
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -217,7 +217,17 @@ fn wait_for_colour(desktop: &mut Desktop, screen: &Screen, rgba: [u8; 4], secs: 
             Step::Updated => {
                 let frame = screen.take().unwrap();
                 assert_eq!((frame.width, frame.height), desktop.size());
-                if frame.rgba[..4] == rgba {
+                assert_eq!(
+                    frame.rgba.len(),
+                    4 * usize::from(frame.width) * usize::from(frame.height)
+                );
+                if frame
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == rgba)
+                {
                     return (frame.width, frame.height);
                 }
             }
@@ -323,8 +333,9 @@ fn desktop_logs_in_again_after_the_link_ends() {
     let secret = field();
     assert!(port > 1024);
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let screen = Screen::default();
     for round in 0..2 {
+        // Each login owns a fresh surface, even when both first tiles are identical.
+        let screen = Screen::default();
         let socket = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(5)).unwrap();
         let trusted = peer::inspect(socket, "localhost".into(), Some(pin.clone()))
             .unwrap()

@@ -15,6 +15,15 @@ pub(crate) struct Prompt {
     pub title: String,
     pub instructions: String,
     pub fields: Vec<(String, Secret)>,
+    pub generation: u64,
+}
+
+impl Prompt {
+    pub fn first_expired(&self) -> Option<usize> {
+        self.fields
+            .iter()
+            .position(|(_, field)| field.needs_reentry())
+    }
 }
 
 impl Tab {
@@ -75,6 +84,7 @@ impl Workspace {
         }
         login.last_round = Some(round);
         login.prompt = Some(Prompt {
+            generation: 0,
             round,
             title,
             instructions,
@@ -107,10 +117,26 @@ impl Workspace {
         self.interactive_for(pane, round)?.prompt.as_mut()
     }
 
+    pub fn expire_interactive(&mut self, ctx: &eframe::egui::Context, minutes: u8) {
+        for tab in &mut self.tabs {
+            let Some(prompt) = tab
+                .interactive_login()
+                .and_then(|login| login.prompt.as_mut())
+            else {
+                continue;
+            };
+            for (_, field) in &mut prompt.fields {
+                if field.expire_idle(ctx, Some(minutes)) {
+                    prompt.generation += 1;
+                }
+            }
+        }
+    }
+
     pub fn answer_interactive(&mut self, pane: PaneId, round: u64) {
         if let Some(mut prompt) = self
             .interactive_for(pane, round)
-            .and_then(|l| l.prompt.take())
+            .and_then(|l| l.prompt.take_if(|prompt| prompt.first_expired().is_none()))
         {
             let answers = prompt
                 .fields

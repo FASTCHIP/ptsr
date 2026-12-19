@@ -11,14 +11,65 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 mod plan;
+mod rdp;
+mod ssh;
 
 #[derive(Default)]
 pub(crate) struct Secret {
     value: Zeroizing<String>,
     reveal_until: Option<f64>,
     focus_pending: bool,
+    last_edit: Option<f64>,
+    expired_at: Option<f64>,
 }
 impl Secret {
+    /// True only on the pass that discarded an idle entry.
+    pub(crate) fn expire_idle(&mut self, ctx: &egui::Context, minutes: Option<u8>) -> bool {
+        let (Some(minutes), Some(last)) = (minutes, self.last_edit) else {
+            return false;
+        };
+        let now = ctx.input(|i| i.time);
+        let end = last + f64::from(minutes) * 60.0;
+        if now < end {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(end - now));
+            return false;
+        }
+        // Drop the Zeroizing buffer and the reveal deadline together.
+        *self = Self {
+            expired_at: Some(now),
+            ..Default::default()
+        };
+        ctx.request_repaint();
+        true
+    }
+
+    pub(crate) fn needs_reentry(&self) -> bool {
+        self.expired_at.is_some() && self.empty()
+    }
+
+    fn draft_save(&self, ui: &mut egui::Ui, lang: Language, valid: bool) -> bool {
+        let blocked = self.needs_reentry();
+        if blocked {
+            warning(
+                ui,
+                lang.text(
+                    "После простоя введите пароль заново.",
+                    "Idle timeout. Re-enter the password.",
+                ),
+            );
+        }
+        self.submit(ui, valid, lang.text("Сохранить", "Save"))
+    }
+
+    pub(crate) fn submit(&self, ui: &mut egui::Ui, valid: bool, label: &str) -> bool {
+        // A press that began before expiry must never submit a replacement.
+        ui.push_id(self.expired_at.map(f64::to_bits), |ui| {
+            ui.add_enabled(valid && !self.needs_reentry(), Button::new(label))
+                .clicked()
+        })
+        .inner
+    }
+
     fn reveal_control(&mut self, ui: &mut egui::Ui, lang: Language) -> bool {
         // Use the frame's monotonic clock, not a count of repaints. A click
         // on a stale checked box must not start another interval on resume.
@@ -31,7 +82,10 @@ impl Secret {
         let mut shown = self.reveal_until.is_some();
         let label = lang.text("Показать на 10 с", "Show for 10 s");
         if ui
-            .add_enabled(!expired, egui::Checkbox::new(&mut shown, label))
+            .add_enabled(
+                !expired && !self.needs_reentry(),
+                egui::Checkbox::new(&mut shown, label),
+            )
             .changed()
         {
             self.reveal_until = shown.then_some(now + 10.0);
@@ -108,7 +162,13 @@ impl Secret {
                 response.request_focus();
             }
             let focus = response.has_focus();
+            let now = ui.input(|i| i.time);
             let mut handle = |ev: &egui::Event| {
+                // Discard queued input on the first frame back, even on a second layout pass.
+                if self.expired_at == Some(now) {
+                    return matches!(ev, egui::Event::Text(_) | egui::Event::Paste(_));
+                }
+                let before = self.value.len();
                 match ev {
                     egui::Event::Text(s) | egui::Event::Paste(s) => self.edit(s),
                     egui::Event::Key {
@@ -117,6 +177,9 @@ impl Secret {
                         ..
                     } => self.backspace(),
                     _ => return false,
+                }
+                if before != self.value.len() {
+                    self.last_edit = (!self.empty()).then_some(now);
                 }
                 true
             };
@@ -353,7 +416,7 @@ pub(crate) struct ProfileForm {
     original_gateway: Option<Box<ptsr_model::GatewayRef>>,
     mode: PasswordMode,
     account: Option<String>,
-    password: Secret,
+    password: Box<Secret>,
 }
 impl ProfileForm {
     /// Tests only: count the grant page's system dialog as running, so the page
@@ -438,7 +501,7 @@ impl ProfileForm {
             original,
             mode: PasswordMode::Keep,
             account: None,
-            password: Secret::default(),
+            password: Box::default(),
         }
     }
     /// Applies what a `.rdp` file said, key by key. Only keys the file really
@@ -518,8 +581,8 @@ impl ProfileForm {
     ) -> Option<Command> {
         let t = |a, b| lang.text(a, b);
         let rdp = self.draft.protocol == Protocol::Rdp;
+        ui.set_width((ui.ctx().content_rect().width() - 32.).clamp(180., 608.));
         if rdp {
-            ui.set_width((ui.ctx().content_rect().width() - 32.).clamp(180., 608.));
             ui.horizontal_wrapped(|ui| {
                 for (page, name, width) in [
                     (RdpPage::General, t("Общие", "General"), 78.),
@@ -556,116 +619,89 @@ impl ProfileForm {
             ui.separator();
         }
         let page_id = self.rdp_page as u8;
-        let mut body = |ui: &mut egui::Ui| {
+        let opening = self.focus_name;
+        let body = |ui: &mut egui::Ui| {
             if !rdp || self.rdp_page == RdpPage::General {
-                egui::Grid::new("session-fields")
-                    .num_columns(2)
-                    .spacing([14.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(t("Протокол", "Protocol"));
-                        let prior = self.draft.protocol;
-                        ComboBox::from_id_salt("session-protocol")
-                            .selected_text(protocol_name(prior))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.draft.protocol, Protocol::Ssh, "SSH");
-                                ui.selectable_value(
-                                    &mut self.draft.protocol,
-                                    Protocol::Telnet,
-                                    "Telnet",
-                                );
-                                ui.selectable_value(&mut self.draft.protocol, Protocol::Rdp, "RDP");
-                            });
-                        if prior != self.draft.protocol {
-                            // A user-chosen port survives a protocol switch; only a
-                            // foreign default (or an empty field) is replaced.
-                            let typed = self.port.trim().parse::<u16>().ok();
-                            self.port = plan::autofill_port(typed, self.draft.protocol).to_string();
-                            self.draft.gateway = None;
-                            self.draft.resolution = Default::default();
-                            self.draft.rdp_options = Default::default();
-                            self.rdp_page = RdpPage::General;
-                            self.draft.username.clear();
-                            self.mode = PasswordMode::Clear;
-                            self.password = Secret::default();
-                            self.account = None;
-                        }
-                        ui.end_row();
-                        let name = field(
-                            ui,
-                            t("Имя в списке подключений", "Connection display name"),
-                            &mut self.draft.name,
-                        );
-                        if ui.is_visible() && name.enabled() && std::mem::take(&mut self.focus_name)
-                        {
-                            name.request_focus();
-                        }
-                        ui.label(t("Пиктограмма", "Session icon"));
-                        crate::session_icons::picker(
-                            ui,
-                            lang,
-                            self.draft.protocol,
-                            &mut self.draft.icon,
-                        );
-                        ui.end_row();
-                        field(ui, t("Папка", "Folder"), &mut self.draft.folder);
-                        field(ui, t("Метки", "Tags"), &mut self.tags_text).on_hover_text(t(
-                            "Через запятую или пробел, до 16 меток. Фильтр в списке: #метка",
-                            "Comma or space separated, up to 16 tags. Sidebar filter: #tag",
-                        ));
-                        field(
-                            ui,
-                            t("Удалённый хост *", "Remote host *"),
-                            &mut self.draft.host,
-                        );
-                        field(ui, t("Порт *", "Port *"), &mut self.port);
-                        if !plan::shows(self.draft.protocol, plan::FormField::Username) {
-                            return;
-                        }
+                let column = ((ui.available_width() - 24.) / 2.).clamp(100., 190.);
+                let field_width = (ui.available_width() - column - 24.).max(100.);
+                let grid = |id| {
+                    egui::Grid::new(id)
+                        .num_columns(2)
+                        .min_col_width(column)
+                        .max_col_width(field_width)
+                        .spacing([12., 5.])
+                };
+                ui.strong(t("Профиль", "Profile"));
+                grid("session-profile").show(ui, |ui| {
+                    ui.label(t("Протокол", "Protocol"));
+                    let prior = self.draft.protocol;
+                    ComboBox::from_id_salt("session-protocol")
+                        .selected_text(protocol_name(prior))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.draft.protocol, Protocol::Ssh, "SSH");
+                            ui.selectable_value(
+                                &mut self.draft.protocol,
+                                Protocol::Telnet,
+                                "Telnet",
+                            );
+                            ui.selectable_value(&mut self.draft.protocol, Protocol::Rdp, "RDP");
+                        });
+                    if prior != self.draft.protocol {
+                        // A user-chosen port survives a protocol switch; only a
+                        // foreign default (or an empty field) is replaced.
+                        let typed = self.port.trim().parse::<u16>().ok();
+                        self.port = plan::autofill_port(typed, self.draft.protocol).to_string();
+                        self.draft.gateway = None;
+                        self.draft.resolution = Default::default();
+                        self.draft.rdp_options = Default::default();
+                        self.rdp_page = RdpPage::General;
+                        self.draft.username.clear();
+                        self.mode = PasswordMode::Clear;
+                        *self.password = Secret::default();
+                        self.account = None;
+                    }
+                    ui.end_row();
+                    let name = field(
+                        ui,
+                        t("Имя в списке подключений", "Connection display name"),
+                        &mut self.draft.name,
+                    );
+                    if ui.is_visible() && name.enabled() && std::mem::take(&mut self.focus_name) {
+                        name.request_focus();
+                    }
+                    ui.label(t("Пиктограмма", "Session icon"));
+                    crate::session_icons::picker(
+                        ui,
+                        lang,
+                        self.draft.protocol,
+                        &mut self.draft.icon,
+                    );
+                    ui.end_row();
+                    field(ui, t("Папка", "Folder"), &mut self.draft.folder);
+                    field(ui, t("Метки", "Tags"), &mut self.tags_text).on_hover_text(t(
+                        "Через запятую или пробел, до 16 меток. Фильтр в списке: #метка",
+                        "Comma or space separated, up to 16 tags. Sidebar filter: #tag",
+                    ));
+                });
+                ui.strong(t("Адрес сервера", "Server address"));
+                grid("session-endpoint").show(ui, |ui| {
+                    field(
+                        ui,
+                        t("Удалённый хост *", "Remote host *"),
+                        &mut self.draft.host,
+                    );
+                    field(ui, t("Порт *", "Port *"), &mut self.port);
+                });
+                if plan::shows(self.draft.protocol, plan::FormField::Username) {
+                    ui.strong(t("Вход", "Sign-in"));
+                    grid("session-login").show(ui, |ui| {
                         field(
                             ui,
                             t("Пользователь *", "Username *"),
                             &mut self.draft.username,
                         );
                         if plan::shows(self.draft.protocol, plan::FormField::SshGateway) {
-                            ui.label(t("SSH-шлюз", "SSH gateway"));
-                            let direct = t("Напрямую", "Direct");
-                            let label = gateway_label;
-                            let current = self
-                                .draft
-                                .gateway
-                                .as_ref()
-                                .map(|g| {
-                                    profiles
-                                        .iter()
-                                        .find(|p| p.id == g.id)
-                                        .map(label)
-                                        .unwrap_or_else(|| {
-                                            format!("{}@{}:{}", g.username, g.host, g.port)
-                                        })
-                                })
-                                .unwrap_or_else(|| direct.into());
-                            ComboBox::from_id_salt("ssh-gateway")
-                                .selected_text(current)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.draft.gateway, None, direct);
-                                    for p in profiles.iter().filter(|p| {
-                                        p.protocol == Protocol::Ssh
-                                            && eligible_gateway(p, self.draft.id.as_deref())
-                                    }) {
-                                        ui.selectable_value(
-                                            &mut self.draft.gateway,
-                                            Some(ptsr_model::GatewayRef::from_profile(p)),
-                                            label(p),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-                            ui.label("");
-                            ui.small(t(
-                                "Для шлюза нужен профиль с сохранённым паролем.",
-                                "The gateway needs a profile with a saved password.",
-                            ));
-                            ui.end_row();
+                            self.ssh_gateway_ui(ui, lang, profiles);
                         }
                         ui.label(t("Пароль", "Password"));
                         let prior = self.mode;
@@ -686,7 +722,7 @@ impl ProfileForm {
                                 }
                             });
                         if prior != self.mode {
-                            self.password = Secret::default();
+                            *self.password = Secret::default();
                             self.account = None;
                         }
                         ui.end_row();
@@ -728,499 +764,30 @@ impl ProfileForm {
                             _ => {}
                         }
                     });
+                }
                 if self.draft.protocol == Protocol::Rdp {
                     ui.small(match self.mode {
               PasswordMode::Keep if self.had_password => t("В профиле есть пароль. Если адрес и пользователь не изменятся, он будет использован после проверки сертификата.","A password is saved. It will be used after certificate verification if the endpoint and user stay unchanged."),
               PasswordMode::Keep|PasswordMode::Clear => t("Для подключения будет запрошен разовый пароль после проверки сертификата.","A one-time password will be requested after certificate verification."),
               PasswordMode::Type|PasswordMode::Book =>t("После сохранения этот пароль будет использован при следующем подключении, только после проверки сертификата.","After saving, this password will be used on the next connection, only after certificate verification.")});
                 }
-            } else if self.rdp_page == RdpPage::Display {
-                ui.checkbox(
-                    &mut self.draft.rdp_options.dual_monitor,
-                    t(
-                        "Запросить два виртуальных монитора рядом",
-                        "Request two virtual monitors side by side",
-                    ),
-                );
-                if self.draft.rdp_options.dual_monitor {
-                    ui.strong(t(
-                        "Запрос: 2 × (1024 × 768), фиксированный размер 2048 × 768",
-                        "Request: 2 × (1024 × 768), fixed desktop 2048 × 768",
-                    ));
-                    ui.small(t(
-                        "Без поддержки на сервере возможен один широкий экран.",
-                        "The server may provide one wide display instead.",
-                    ));
-                } else {
-                    ui.strong(t(
-                        "Разрешение удалённого рабочего стола",
-                        "Remote desktop resolution",
-                    ));
-                    egui::ComboBox::from_id_salt("rdp-resolution")
-                        .selected_text(self.draft.resolution.label())
-                        .show_ui(ui, |ui| {
-                            for r in ptsr_model::rdp::Resolution::ALL {
-                                ui.selectable_value(&mut self.draft.resolution, r, r.label());
-                            }
-                        });
-                }
-                use ptsr_model::rdp::Depth::*;
-                ui.label(t("Глубина цвета", "Color depth"));
-                ui.horizontal(|ui| {
-                    for (d, label) in [
-                        (Auto, t("Авто", "Auto")),
-                        (Bpp16, "16 bpp"),
-                        (Bpp24, "24 bpp"),
-                        (Bpp32, "32 bpp"),
-                    ] {
-                        ui.selectable_value(&mut self.draft.rdp_options.depth, d, label);
-                    }
-                });
-                ui.small(t("Запрашивается у сервера при следующем входе. Масштаб открытой вкладки не меняется.","Requested from the server at the next login. Does not change the zoom of the open tab."));
-            } else if self.rdp_page == RdpPage::Experience {
-                let o = &mut self.draft.rdp_options;
-                use ptsr_model::rdp::LinkProfile;
-                ui.strong(t("Канал при следующем входе", "Connection on next login"));
-                ui.horizontal_wrapped(|ui| {
-                    for (mode, label) in [
-                        (LinkProfile::Manual, t("Вручную", "Manual")),
-                        (LinkProfile::Low, t("Экономный", "Low bandwidth")),
-                        (LinkProfile::Lan, t("Локальная сеть", "LAN")),
-                    ] {
-                        ui.selectable_value(&mut o.link, mode, label);
-                    }
-                });
-                let mut preview = o.effective();
-                let manual = o.link == LinkProfile::Manual;
-                ui.add_enabled_ui(manual, |ui| {
-                    let o = if manual { &mut *o } else { &mut preview };
-                    for (flag, ru, en) in [
-                        (&mut o.wallpaper, "Фон рабочего стола", "Desktop background"),
-                        (
-                            &mut o.dragging,
-                            "Содержимое окна при перетаскивании",
-                            "Window contents while dragging",
-                        ),
-                        (&mut o.animations, "Анимация меню", "Menu animations"),
-                        (&mut o.styles, "Визуальные стили", "Visual styles"),
-                        (&mut o.smoothing, "Сглаживание шрифтов", "Font smoothing"),
-                        (
-                            &mut o.composition,
-                            "Композиция рабочего стола",
-                            "Desktop composition",
-                        ),
-                    ] {
-                        ui.checkbox(flag, t(ru, en));
-                    }
-                });
-                ui.small(t(
-                    "Сервер может ограничить эффекты своей политикой.",
-                    "Server policy may restrict effects.",
-                ));
-                ui.separator();
-                ui.strong(t("Обмен текстом", "Text sharing"));
-                ui.checkbox(
-                    &mut o.clipboard.to_remote,
-                    t(
-                        "Из системного буфера в сеанс",
-                        "System clipboard to session",
-                    ),
-                );
-                ui.checkbox(
-                    &mut o.clipboard.to_local,
-                    t("Из сеанса в системный буфер", "Session to system clipboard"),
-                );
-                use ptsr_model::rdp::clipboard::Caution;
-                let note = match o.clipboard.caution() {
-                    Some(Caution::NotAdvertised) => t("Канал выключен", "Channel off"),
-                    Some(Caution::LocalPasteBlocked) => t("Только в сеанс", "To session only"),
-                    Some(Caution::RemotePasteBlocked) => t("Только из сеанса", "From session only"),
-                    None => t("Оба направления", "Both directions"),
-                };
-                ui.small(note);
-                ui.small(t(
-                    "В выбранных направлениях текст до 256 КиБ передаётся автоматически, без запроса. Входящий текст заменяет содержимое системного буфера.",
-                    "Text up to 256 KiB transfers automatically in the selected directions without asking. Incoming text replaces the system clipboard contents.",
-                ));
-                ui.small(t(
-                    "Текущий сеанс не изменится. При переподключении действуют новые запреты. Чтобы расширить доступ, войдите вручную.",
-                    "The current session is unchanged. Reconnecting applies new restrictions. To allow more access, sign in manually.",
-                ));
-            } else if self.rdp_page == RdpPage::Share {
-                ui.strong(t("Доступ к файлу или папке", "File or folder access"));
-                let drive_name = ptsr_model::rdp::RDP_SHARE_DOS_NAME;
-                ui.label(t(
-                    "Текущий сеанс не изменится. Автоподключение только ограничивает доступ. Чтобы дать больше прав или сменить файл или папку, войдите вручную.",
-                    "The current session is unchanged. Automatic retries can only restrict access. To grant more access or switch files or folders, sign in manually.",
-                ));
-                match self.draft.id.clone() {
-                    None => {
-                        ui.small(t(
-                            "Сначала сохраните профиль: согласие привязано к его идентификатору.",
-                            "Save the profile first: the grant belongs to its identifier.",
-                        ));
-                    }
-                    Some(id) => {
-                        // A grant can change under this page: another window
-                        // revokes the folder or picks another one, and the next
-                        // read comes back different. That is named instead of
-                        // quietly swapping what is on screen, so nobody believes
-                        // the folder they chose is still shared. The answer to
-                        // this page's own write is not somebody else's change.
-                        let read_refused = self.share.refused == Some(ShareDispatch::Read);
-                        let answered = share.describes(&id);
-                        let known = !read_refused && answered && !share.unknown();
-                        let mut changed: Option<(&'static str, &'static str)> = None;
-                        if known {
-                            if self.share.written.as_deref() == Some(id.as_str()) {
-                                self.share.written = None;
-                            } else if let Some((_, before, access)) = self
-                                .share
-                                .shown
-                                .as_ref()
-                                .filter(|(profile, _, _)| profile == &id)
-                                && (before.as_ref() != share.root() || *access != share.access)
-                            {
-                                changed = Some(match (before.is_some(), share.root()) {
-                                    (true, None) => (
-                                        "Согласие отозвано в другом окне: папка больше не передаётся.",
-                                        "The grant was revoked in another window: the folder is no longer shared.",
-                                    ),
-                                    (true, Some(_)) => (
-                                        "Согласие изменено в другом окне: показана папка, которую хранит хранилище.",
-                                        "The grant was changed in another window: the folder shown is the one the store holds.",
-                                    ),
-                                    _ => (
-                                        "Папка выдана в другом окне: показана та, что записана в согласии.",
-                                        "The folder was granted in another window: the one shown is the granted folder.",
-                                    ),
-                                });
-                            }
-                            self.share.shown =
-                                Some((id.clone(), share.root().cloned(), share.access));
-                        }
-                        if self.share.refused == Some(ShareDispatch::Write) {
-                            warning(
-                                ui,
-                                t(
-                                    "Изменение не отправлено. Повторите действие.",
-                                    "Change not sent. Try again.",
-                                ),
-                            );
-                        }
-                        if read_refused {
-                            warning(
-                                ui,
-                                t(
-                                    "Запрос папки не отправлен. Нажмите «Обновить».",
-                                    "Folder request not sent. Click Refresh.",
-                                ),
-                            );
-                            if let Some(root) = share.root().filter(|_| answered) {
-                                ui.label(t("Последняя известная папка:", "Last known folder:"));
-                                ui.monospace(root.display().to_string());
-                            }
-                        } else if !answered {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(t("Чтение согласия…", "Reading the grant…"));
-                            });
-                        } else if !known {
-                            ui.label(t("Статус папки неизвестен.", "Folder status unknown."));
-                            if let Some(root) = share.root() {
-                                ui.label(t("Последняя известная папка:", "Last known folder:"));
-                                ui.monospace(root.display().to_string());
-                            }
-                            if let Some(error) = share.error() {
-                                warning(ui, error);
-                            }
-                        } else {
-                            match share.root() {
-                                Some(root) => {
-                                    if share.access == Some(DriveAccess::ReadOnlyFolder) {
-                                        ui.strong(t(
-                                            "Разрешена папка, только чтение",
-                                            "Folder shared, read only",
-                                        ));
-                                    } else if share.access == Some(DriveAccess::WritableFolder) {
-                                        ui.strong(t(
-                                            "Разрешена папка, чтение и запись",
-                                            "Folder shared, read and write",
-                                        ));
-                                    } else if share.access == Some(DriveAccess::SingleFile) {
-                                        ui.strong(t(
-                                            "Разрешён один файл, только чтение",
-                                            "One file shared, read only",
-                                        ));
-                                    }
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!("{} {drive_name}", t("Диск", "Drive")));
-                                        ui.monospace(root.display().to_string());
-                                    });
-                                }
-                                None => {
-                                    ui.label(t(
-                                        "Диск не передаётся: папка не выбрана.",
-                                        "No disk is shared: no folder is chosen.",
-                                    ));
-                                }
-                            }
-                            if let Some(error) = share.error() {
-                                ui.small(t("Без изменений.", "Unchanged."));
-                                warning(ui, error);
-                            }
-                            // Said out loud, not implied: the folder changed
-                            // while this page was open.
-                            if let Some((ru, en)) = changed {
-                                ui.small(t(ru, en));
-                            }
-                            // What the last session measured, never what the folder
-                            // setting suggests: a grant and a confirmed channel are
-                            // two different facts.
-                            match drive.outcome(&id, share.root()) {
-                                Some(crate::state::DriveOutcome::Attached) => {
-                                    let status = t(
-                                        "Последний сеанс: сервер подтвердил канал диска, ресурс был доступен как диск",
-                                        "Last session: the server confirmed the drive channel. The share was available as drive",
-                                    );
-                                    ui.small(format!("{status} {drive_name}."));
-                                }
-                                Some(crate::state::DriveOutcome::Unconfirmed(state)) => warning(
-                                    ui,
-                                    &format!(
-                                        "{} [{state}]",
-                                        t(
-                                            "Последний сеанс: сервер не подтвердил канал диска, ресурс остался недоступным.",
-                                            "Last session: the server did not confirm the drive channel, so the share stayed unavailable.",
-                                        )
-                                    ),
-                                ),
-                                // Whether the channel was measured is only shown
-                                // together with a folder the page can point at:
-                                // after a revoke there is nothing to promise, and
-                                // the line above already says no disk is shared.
-                                None if share.root().is_some() => {
-                                    ui.small(t(
-                                        "Состояние канала появится после первого сеанса с этим разрешением.",
-                                        "The channel state appears after the first session with this grant.",
-                                    ));
-                                }
-                                None => {}
-                            }
-                        }
-                        let folder = DriveAccess::WritableFolder;
-                        let file = DriveAccess::SingleFile;
-                        let read_only = DriveAccess::ReadOnlyFolder;
-                        if self.share.choosing == folder {
-                            ui.horizontal_wrapped(|ui| {
-                                for (mode, label) in [
-                                    (file, t("Один файл (только чтение)", "One file (read only)")),
-                                    (read_only, t("Папка (только чтение)", "Folder (read only)")),
-                                ] {
-                                    if ui
-                                        .add_enabled(
-                                            known && !self.share.pick.waiting(),
-                                            Button::new(label),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.share.choosing = mode;
-                                        self.share.pick = if mode == file {
-                                            Default::default()
-                                        } else {
-                                            crate::picker::Selection::folder()
-                                        };
-                                    }
-                                }
-                            });
-                        }
-                        let mode = self.share.choosing;
-                        ui.label(match mode {
-                            DriveAccess::SingleFile => t("Сервер сможет только читать этот файл, без доступа к папке.", "The server can only read this file, not its folder."),
-                            DriveAccess::ReadOnlyFolder => t("Сервер сможет просматривать папку и читать файлы, но не изменять их.", "The server can list the folder and read files but cannot change them."),
-                            DriveAccess::WritableFolder => t("Папка (чтение и запись)", "Folder (read and write)"),
-                        });
-                        ui.add_enabled_ui(known, |ui| {
-                            self.share.pick.ui(ui, lang, None, known);
-                        });
-                        let path = self.share.pick.path().filter(|_| known);
-                        // The normal folder picker grants write access. Never promote
-                        // a read-only grant on picker return or while typing a path.
-                        let confirm = mode != folder
-                            || matches!(
-                                share.access,
-                                Some(DriveAccess::ReadOnlyFolder | DriveAccess::SingleFile)
-                            );
-                        if confirm {
-                            let label = match mode {
-                                DriveAccess::SingleFile => t("Разрешить чтение", "Allow reading"),
-                                DriveAccess::ReadOnlyFolder => {
-                                    t("Разрешить только чтение", "Allow read-only access")
-                                }
-                                DriveAccess::WritableFolder => {
-                                    t("Разрешить чтение и запись", "Allow reading and writing")
-                                }
-                            };
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(path.is_some(), Button::new(label)).clicked()
-                                    && let Some(root) = path
-                                {
-                                    self.share.written = Some(id.clone());
-                                    self.pending = Some(Box::new(match mode {
-                                        DriveAccess::SingleFile => Command::SetRdpFile {
-                                            request: 0,
-                                            profile: id.clone(),
-                                            path: root,
-                                        },
-                                        DriveAccess::ReadOnlyFolder => {
-                                            Command::SetRdpReadOnlyFolder {
-                                                request: 0,
-                                                profile: id.clone(),
-                                                root,
-                                            }
-                                        }
-                                        DriveAccess::WritableFolder => Command::SetRdpShare {
-                                            request: 0,
-                                            profile: id.clone(),
-                                            root,
-                                        },
-                                    }));
-                                } else if !ui
-                                    .button(if mode == file {
-                                        t("Отменить выбор файла", "Cancel file selection")
-                                    } else {
-                                        t("Отменить выбор папки", "Cancel folder selection")
-                                    })
-                                    .clicked()
-                                {
-                                    return;
-                                }
-                                self.share.pick = crate::picker::Selection::folder();
-                                self.share.choosing = folder;
-                            });
-                        } else if let Some(root) = path {
-                            self.share.pick = crate::picker::Selection::folder();
-                            if !same_folder(share.root().map(PathBuf::as_path), &root) {
-                                self.share.written = Some(id.clone());
-                                self.pending = Some(Box::new(Command::SetRdpShare {
-                                    request: 0,
-                                    profile: id.clone(),
-                                    root,
-                                }));
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            let has_folder = share.root().is_some();
-                            let dialog_running = self.share.pick.waiting();
-                            let refresh = refresh_offered(
-                                answered || read_refused,
-                                dialog_running,
-                                self.pending.is_some(),
-                            );
-                            if ui
-                                .add_enabled(
-                                    revoke_offered(
-                                        known,
-                                        has_folder,
-                                        dialog_running,
-                                        self.pending.is_some(),
-                                    ),
-                                    Button::new(t("Отозвать", "Revoke")),
-                                )
-                                .clicked()
-                            {
-                                self.share.written = Some(id.clone());
-                                self.share.pick = crate::picker::Selection::folder();
-                                self.share.choosing = folder;
-                                self.pending = Some(Box::new(Command::ClearRdpShare {
-                                    request: 0, // Assigned by Workspace on dispatch.
-                                    profile: id.clone(),
-                                }));
-                            }
-                            if ui
-                                .add_enabled(refresh, Button::new(t("Обновить", "Refresh")))
-                                .clicked()
-                            {
-                                self.share.pick = crate::picker::Selection::folder();
-                                self.share.choosing = folder;
-                                self.share.asked = None;
-                            }
-                        });
-                        // Said out loud instead of leaving a grey button without a
-                        // reason: the revoke is unavailable only while the system
-                        // dialog of this very page is running.
-                        if self.share.pick.waiting() && share.root().is_some() {
-                            ui.small(t(
-                                "Пока открыт системный диалог выбора, отзыв недоступен: сначала отмените или завершите выбор.",
-                                "The grant cannot be revoked while the system folder dialog is open: cancel or finish the choice first.",
-                            ));
-                        }
-                        // The same honesty for the only read on this page: a
-                        // refresh during a choice or a write would hide the
-                        // folder the person just picked. With an answer on
-                        // screen this is exactly the gate's negation.
-                        if known && (self.share.pick.waiting() || self.pending.is_some()) {
-                            ui.small(t(
-                                "«Обновить» недоступно, пока идёт выбор папки или не завершена запись согласия: повторное чтение скрыло бы выбранное.",
-                                "Refresh is unavailable while a folder is being chosen or the grant write has not finished: a second read would hide the folder you picked.",
-                            ));
-                        }
-                    }
-                }
-                ui.small(t(
-                    "Разрешение сохраняется в профиле до замены или отзыва и касается только выбранного файла или папки.",
-                    "The profile keeps this grant until replaced or revoked. It covers only the selected file or folder.",
-                ));
-            } else if self.rdp_page == RdpPage::Export {
-                if let Some(params) = self.import.ui(ui, lang) {
-                    self.apply_import(params);
-                }
-                ui.small(t(
-                    "Параметры оформления из файла переключают профиль канала на «Вручную».",
-                    "Importing visual effects switches the connection preset to Manual.",
-                ));
-                ui.separator();
-                self.export.ui(
-                    ui,
-                    lang,
-                    &self.draft.host,
-                    &self.port,
-                    &self.draft.username,
-                    (self.draft.resolution, self.draft.rdp_options),
-                );
             } else {
-                ui.strong(t("Проверка сервера", "Server verification"));
-                ui.radio_value(
-                    &mut self.draft.rdp_options.strict_name,
-                    false,
-                    t(
-                        "Предупреждать при несовпадении IP и разрешать доверие по отпечатку",
-                        "Warn on IP mismatch and allow fingerprint approval",
-                    ),
-                );
-                ui.radio_value(
-                    &mut self.draft.rdp_options.strict_name,
-                    true,
-                    t(
-                        "Требовать совпадения имени или IP",
-                        "Require a matching name or IP",
-                    ),
-                );
-                ui.label(t("При первом входе сверьте SHA-256 сертификата. Изменившийся сертификат блокирует подключение до отправки пароля.","Verify the certificate SHA-256 on first use. A changed certificate blocks the connection before credentials are sent."));
-                ui.small(t("Встроенный клиент: NLA / NTLM, сертификат RSA. Kerberos и перенаправление локальных устройств не поддерживаются.","Built-in client: NLA / NTLM and RSA certificate. Kerberos and local device redirection are not supported."));
+                self.rdp_options_ui(ui, lang, share, drive);
             }
         };
-        if rdp {
-            let height = (ui.ctx().content_rect().height() - 190.).clamp(72., 350.);
-            egui::ScrollArea::vertical()
-                .id_salt(("rdp-page", page_id))
-                .max_height(height)
-                .min_scrolled_height(height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| body(ui));
-        } else {
-            body(ui);
+        // Keep the actions reachable even when the fields need scrolling.
+        let chrome = if rdp { 190. } else { 116. };
+        let height = (ui.ctx().content_rect().height() - chrome).clamp(72., 440.);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("session-page", page_id))
+            .max_height(height)
+            .min_scrolled_height(if rdp { height } else { 72. })
+            .auto_shrink([false, !rdp]);
+        // A new form must not inherit the previous form's scroll position.
+        if opening {
+            scroll = scroll.vertical_scroll_offset(0.);
         }
+        scroll.show(ui, body);
         // A page command (the grant write) leaves through the same path as Save:
         // one command per frame, so a save and a grant write never interleave.
         if let Some(command) = self.pending.take() {
@@ -1263,10 +830,7 @@ impl ProfileForm {
                             .any(|a| Some(&a.id) == self.account.as_ref()),
                         _ => true,
                     }));
-        if ui
-            .add_enabled(valid, Button::new(t("Сохранить", "Save")))
-            .clicked()
-        {
+        if self.password.draft_save(ui, lang, valid) {
             let mut draft = self.draft.clone();
             draft.port = port.expect("validated port");
             // Stored tags can contain spaces or commas. Their display text is
@@ -1757,7 +1321,7 @@ impl AccountForm {
                 self.password.ui(ui, lang, true);
                 ui.end_row();
             });
-        if self.id.is_some() {
+        if self.id.is_some() && !self.password.needs_reentry() {
             ui.small(t(
                 "Пустой пароль оставит сохранённый без изменений.",
                 "Leave the password empty to keep the stored one.",
@@ -1766,10 +1330,7 @@ impl AccountForm {
         let valid = !self.name.trim().is_empty()
             && !self.username.trim().is_empty()
             && (self.id.is_some() || !self.password.empty());
-        if !ui
-            .add_enabled(valid, Button::new(t("Сохранить", "Save")))
-            .clicked()
-        {
+        if !self.password.draft_save(ui, lang, valid) {
             return None;
         }
         let name = self.name.trim().into();
@@ -1795,6 +1356,8 @@ impl AccountForm {
 /// already owns, and the path is stored, not opened.
 #[derive(Default)]
 pub(crate) struct KeysForm {
+    pub query: String,
+    pub removal: Option<ptsr_model::keys::KeyEntry>,
     pub label: String,
     /// Index into [`KEY_ALGORITHMS`].
     pub algorithm: usize,
@@ -1846,16 +1409,27 @@ pub(crate) struct TrustForm {
     pub confirm: Option<(String, u16, String)>,
 }
 
+pub(crate) type LivePanes<T> = std::collections::BTreeMap<ptsr_model::PaneId, T>;
+pub(crate) type TextPanes = LivePanes<(ptsr_model::rdp::clipboard::Policy, bool)>;
+
+pub(crate) enum StopTargets {
+    Drives(LivePanes<DriveAccess>),
+    Text(TextPanes),
+}
+
 /// Lives only as long as this instance of the security center.
 #[derive(Default)]
-pub(crate) enum DriveStop {
+pub(crate) enum LiveStop {
     #[default]
     Idle,
     Confirm {
-        targets: std::collections::BTreeMap<ptsr_model::PaneId, DriveAccess>,
+        targets: StopTargets,
         stale: bool,
     },
-    NotSent(usize),
+    NotSent {
+        text: bool,
+        count: usize,
+    },
 }
 
 pub(crate) enum Dialog {
@@ -1866,7 +1440,7 @@ pub(crate) enum Dialog {
     GroupEdit(GroupEditForm),
     Accounts,
     Account(AccountForm),
-    Settings(Settings),
+    Settings(SettingsForm),
     DeleteProfile(ProfileMeta),
     DeleteAccount(AccountMeta),
     Promote {
@@ -1890,6 +1464,18 @@ pub(crate) enum Dialog {
     },
     PrintOnce(ProfileMeta),
     SoundOnce(ProfileMeta),
+    ToneOnce(ProfileMeta),
+    DuplexOnce(ProfileMeta),
+    RdpRestricted(ProfileMeta),
+    RetryRestricted {
+        pane: ptsr_model::PaneId,
+        profile: ProfileMeta,
+    },
+    RestoredRestricted {
+        pane: ptsr_model::PaneId,
+        profile: ProfileMeta,
+    },
+    ReaderOnce(ProfileMeta),
     SavePrint {
         pane: ptsr_model::PaneId,
         selection: crate::picker::Selection,
@@ -1922,6 +1508,29 @@ pub(crate) enum Dialog {
         name: Option<String>,
         local: crate::picker::Selection,
     },
+    CheckPairs {
+        pane: u64,
+        comparison: u64,
+        dir: String,
+        local: String,
+        rows: Vec<(String, u64, bool)>,
+    },
+    DownloadSelection {
+        pane: u64,
+        comparison: u64,
+        dir: String,
+        folder: std::path::PathBuf,
+        rows: Vec<(String, bool)>,
+    },
+    /// A fixed comparison target, never an editable Save As suggestion.
+    ComparedDownload {
+        folder: bool,
+        pane: u64,
+        comparison: u64,
+        dir: String,
+        name: String,
+        local: std::path::PathBuf,
+    },
     /// Confirmed upload of the names a comparison reported as existing only
     /// locally. `rows` holds one name each with its checkbox; nothing is sent
     /// until the person presses the button, and only ticked names are sent.
@@ -1943,7 +1552,7 @@ pub(crate) enum Dialog {
     /// Pinned RDP certificates: list with masked fingerprints and a two-step
     /// revoke. The store refuses a stale row, so the window only proposes.
     Trust(TrustForm),
-    Security(DriveStop),
+    Security(LiveStop),
     Drafts,
     DraftDestination {
         name: String,
@@ -1955,7 +1564,50 @@ pub(crate) enum Dialog {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SettingsPage {
+    Appearance,
+    Terminal,
+    Ssh,
+    Protection,
+}
+
+pub(crate) struct SettingsForm {
+    draft: Settings,
+    page: SettingsPage,
+    opening: bool,
+}
+
 impl Dialog {
+    pub(crate) fn expire_draft(&mut self, ctx: &egui::Context, minutes: Option<u8>) {
+        let input = match self {
+            Self::Profile(form) => form.password.as_mut(),
+            Self::Account(form) => &mut form.password,
+            _ => return,
+        };
+        input.expire_idle(ctx, minutes);
+    }
+
+    pub(crate) fn settings(current: &Settings) -> Self {
+        Self::settings_on(current, SettingsPage::Appearance)
+    }
+
+    pub(crate) fn protection(current: &Settings) -> Self {
+        Self::settings_on(current, SettingsPage::Protection)
+    }
+
+    pub(crate) fn ssh_settings(current: &Settings) -> Self {
+        Self::settings_on(current, SettingsPage::Ssh)
+    }
+
+    fn settings_on(current: &Settings, page: SettingsPage) -> Self {
+        Self::Settings(SettingsForm {
+            draft: current.clone(),
+            page,
+            opening: true,
+        })
+    }
+
     pub(crate) fn delete_folder(book: &ptsr_model::Snapshot, path: &str) -> Self {
         Self::DeleteFolder {
             expected: ptsr_model::FolderDeletion::capture(book, path),
@@ -1973,6 +1625,16 @@ pub(crate) enum DialogAction {
     Close,
     Open(Dialog),
     Send(Command),
+    CheckPairs {
+        pane: u64,
+        comparison: u64,
+        names: Vec<String>,
+    },
+    DownloadSelection {
+        pane: u64,
+        comparison: u64,
+        names: Vec<String>,
+    },
     /// Send the names the person ticked in the synchronisation dialog. The
     /// workspace re-checks each one against the comparison it still holds, so
     /// the dialog only proposes.
@@ -2085,130 +1747,160 @@ fn weight_name(weight: UiFontWeight, lang: Language) -> &'static str {
         UiFontWeight::Bold => lang.text("Жирный", "Bold"),
     }
 }
-pub(crate) fn settings_ui(ui: &mut egui::Ui, form: &mut Settings, lang: Language) -> DialogAction {
+pub(crate) fn settings_ui(
+    ui: &mut egui::Ui,
+    editor: &mut SettingsForm,
+    lang: Language,
+) -> DialogAction {
+    use SettingsPage::{Appearance, Protection, Ssh, Terminal};
     let t = |a, b| lang.text(a, b);
-    // Keep the reset and Save outside the scrolling field list: at 150% on the
-    // 650x420 minimum window both must stay reachable without scrolling.
-    if ui
-        .button(t("Сбросить оформление", "Reset appearance"))
-        .on_hover_text(t(
-            "Вернуть масштаб 100% и обычную толщину шрифта",
-            "Return to 100% scale and regular weight",
-        ))
-        .clicked()
-    {
-        form.ui_scale_percent = 100;
-        form.ui_font_weight = UiFontWeight::Regular;
-    }
-    let room = (ui.ctx().content_rect().height() - 170.0).max(88.0);
-    egui::ScrollArea::vertical()
-        .id_salt("settings-fields-scroll")
+    let screen = ui.ctx().content_rect();
+    ui.set_width((screen.width() - 44.).clamp(350., 480.));
+    let previous = editor.page;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.;
+        for (page, name, width) in [
+            (Appearance, t("Оформление", "Appearance"), 94.),
+            (Terminal, t("Терминал", "Terminal"), 76.),
+            (Ssh, t("Параметры SSH", "SSH options"), 112.),
+            (Protection, t("Защита", "Security"), 68.),
+        ] {
+            if ui
+                .add_sized(
+                    [width, 26.],
+                    Button::new(name).selected(editor.page == page),
+                )
+                .clicked()
+            {
+                editor.page = page;
+            }
+        }
+    });
+    ui.separator();
+    // Keep navigation and actions stationary even when a short page replaces a long one.
+    let room = (screen.height() - 150.).clamp(80., 240.);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(("settings-fields-scroll", editor.page))
         .max_height(room)
+        .min_scrolled_height(room)
+        .auto_shrink([false, false]);
+    if editor.opening || previous != editor.page {
+        scroll = scroll.vertical_scroll_offset(0.);
+        editor.opening = false;
+    }
+    let form = &mut editor.draft;
+    scroll.show(ui, |ui| match editor.page {
+        Appearance => appearance_fields(ui, form, lang),
+        Terminal => terminal_fields(ui, form, lang),
+        Ssh => ssh_fields(ui, form, lang),
+        Protection => {
+            ui.label(t("Очищать несохранённый пароль после простоя", "Clear unsaved password after inactivity"));
+            ui.horizontal_wrapped(|ui| {
+                for (minutes, name) in [
+                    (None, t("Выкл.", "Off")),
+                    (Some(1), t("1 мин", "1 min")),
+                    (Some(5), t("5 мин", "5 min")),
+                ] {
+                    ui.selectable_value(&mut form.draft_idle_minutes, minutes, name);
+                }
+            });
+            ui.add_enabled_ui(form.draft_idle_minutes.is_some(), |ui| {
+                ui.checkbox(&mut form.time_login_prompts, t("Также в разовых запросах SSH и RDP", "Include one-time SSH and RDP prompts"));
+                ui.checkbox(&mut form.time_interactive, t("Каждый ответ интерактивного SSH отдельно", "Time each interactive SSH answer separately"));
+            });
+            ui.small(t("От последней правки пароля в форме подключения или учётной записи. Для разового входа — пароля или фразы ключа SSH. Сохранённые пароли не меняются.", "From the last password edit in session or account forms. For one-time sign-in, this includes passwords and SSH key passphrases. Stored passwords are unchanged."));
+        }
+    });
+    ui.separator();
+    ui.horizontal(|ui| {
+        let save = ui.button(t("Сохранить", "Save")).clicked();
+        if ui
+            .button(t("Сбросить оформление", "Reset appearance"))
+            .on_hover_text(t(
+                "Вернуть масштаб 100% и обычную толщину шрифта",
+                "Return to 100% scale and regular weight",
+            ))
+            .clicked()
+        {
+            form.ui_scale_percent = 100;
+            form.ui_font_weight = UiFontWeight::Regular;
+            editor.page = Appearance;
+            editor.opening = true;
+        }
+        if save {
+            DialogAction::Settings(form.clone())
+        } else {
+            DialogAction::Stay
+        }
+    })
+    .inner
+}
+
+fn appearance_fields(ui: &mut egui::Ui, form: &mut Settings, lang: Language) {
+    let t = |a, b| lang.text(a, b);
+    // Keep the three layouts directly selectable even in a short modal.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t("Интерфейс", "Interface"));
+        for style in ptsr_model::Interface::ALL {
+            ui.selectable_value(&mut form.interface, style, style.name());
+        }
+    });
+    egui::Grid::new("settings-fields")
+        .max_col_width((ui.available_width() - 150.).max(120.))
+        .num_columns(2)
+        .spacing([14.0, 8.0])
         .show(ui, |ui| {
-            egui::Grid::new("settings-fields")
-                .num_columns(2)
-                .spacing([14.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label(t("Язык интерфейса", "Interface language"));
-                    ComboBox::from_id_salt("settings-language")
-                        .selected_text(form.language.text("Русский", "English"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut form.language, Language::Ru, "Русский");
-                            ui.selectable_value(&mut form.language, Language::En, "English");
-                        });
-                    ui.end_row();
-                    ui.label(t("Тема", "Theme"));
-                    ComboBox::from_id_salt("settings-theme")
-                        .selected_text(theme_name(form.theme, lang))
-                        .show_ui(ui, |ui| {
-                            for theme in [Theme::Light, Theme::Dark, Theme::BlackGreen] {
-                                ui.selectable_value(
-                                    &mut form.theme,
-                                    theme,
-                                    theme_name(theme, lang),
-                                );
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(t("Масштаб интерфейса", "Interface scale"));
-                    ComboBox::from_id_salt("settings-scale")
-                        .selected_text(format!("{}%", form.ui_scale_percent))
-                        .show_ui(ui, |ui| {
-                            for percent in UI_SCALE_PERCENTAGES {
-                                ui.selectable_value(
-                                    &mut form.ui_scale_percent,
-                                    percent,
-                                    format!("{percent}%"),
-                                );
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(t("Толщина шрифта", "Font weight"));
-                    ComboBox::from_id_salt("settings-weight")
-                        .selected_text(weight_name(form.ui_font_weight, lang))
-                        .show_ui(ui, |ui| {
-                            for weight in [
-                                UiFontWeight::Light,
-                                UiFontWeight::Regular,
-                                UiFontWeight::Bold,
-                            ] {
-                                ui.selectable_value(
-                                    &mut form.ui_font_weight,
-                                    weight,
-                                    weight_name(weight, lang),
-                                );
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(t("Размер шрифта терминала", "Terminal font size"));
-                    ComboBox::from_id_salt("settings-size")
-                        .selected_text(form.font_size.to_string())
-                        .show_ui(ui, |ui| {
-                            for n in [12, 14, 16, 18, 20, 24] {
-                                ui.selectable_value(&mut form.font_size, n, n.to_string());
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(t(
-                        "Строк истории новых вкладок",
-                        "Scrollback lines in new tabs",
-                    ));
-                    ComboBox::from_id_salt("settings-history")
-                        .selected_text(form.history.to_string())
-                        .show_ui(ui, |ui| {
-                            for n in [1000, 5000, 10000, 50000] {
-                                ui.selectable_value(&mut form.history, n, n.to_string());
-                            }
-                        });
-                    ui.end_row();
-                    ui.checkbox(
-                        &mut form.copy_on_select,
-                        t(
-                            "Копировать выделение SSH при отпускании мыши",
-                            "Copy SSH selection on mouse release",
-                        ),
-                    );
-                    ui.end_row();
-                    ui.checkbox(
-                        &mut form.confirm_all_ssh_pastes,
-                        t(
-                            "Всегда подтверждать вставку в SSH",
-                            "Always confirm SSH paste",
-                        ),
-                    )
-                    .on_hover_text(t(
-                        "Переносы строк и табуляция всегда требуют подтверждения.",
-                        "Line breaks and tabs always require confirmation.",
-                    ));
-                    ui.end_row();
-                    ui.checkbox(&mut form.ssh_metrics, t("Метрики SSH", "SSH host metrics"));
-                    ui.end_row();
-                    ui.label(t("Ширина боковой панели", "Sidebar width"));
-                    ui.add(egui::DragValue::new(&mut form.sidebar_width).range(180..=900));
-                    ui.end_row();
+            ui.label(t("Язык интерфейса", "Interface language"));
+            ComboBox::from_id_salt("settings-language")
+                .selected_text(form.language.text("Русский", "English"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut form.language, Language::Ru, "Русский");
+                    ui.selectable_value(&mut form.language, Language::En, "English");
                 });
+            ui.end_row();
+            ui.label(t("Тема", "Theme"));
+            ComboBox::from_id_salt("settings-theme")
+                .selected_text(theme_name(form.theme, lang))
+                .show_ui(ui, |ui| {
+                    for theme in [Theme::Light, Theme::Dark, Theme::BlackGreen] {
+                        ui.selectable_value(&mut form.theme, theme, theme_name(theme, lang));
+                    }
+                });
+            ui.end_row();
+            ui.label(t("Масштаб интерфейса", "Interface scale"));
+            ComboBox::from_id_salt("settings-scale")
+                .selected_text(format!("{}%", form.ui_scale_percent))
+                .show_ui(ui, |ui| {
+                    for percent in UI_SCALE_PERCENTAGES {
+                        ui.selectable_value(
+                            &mut form.ui_scale_percent,
+                            percent,
+                            format!("{percent}%"),
+                        );
+                    }
+                });
+            ui.end_row();
+            ui.label(t("Толщина шрифта", "Font weight"));
+            ComboBox::from_id_salt("settings-weight")
+                .selected_text(weight_name(form.ui_font_weight, lang))
+                .show_ui(ui, |ui| {
+                    for weight in [
+                        UiFontWeight::Light,
+                        UiFontWeight::Regular,
+                        UiFontWeight::Bold,
+                    ] {
+                        ui.selectable_value(
+                            &mut form.ui_font_weight,
+                            weight,
+                            weight_name(weight, lang),
+                        );
+                    }
+                });
+            ui.end_row();
+            ui.label(t("Ширина боковой панели", "Sidebar width"));
+            ui.add(egui::DragValue::new(&mut form.sidebar_width).range(180..=900));
+            ui.end_row();
         });
-    let save = ui.button(t("Сохранить", "Save")).clicked();
     ui.small(t(
         "Масштаб и толщина шрифта не меняют размер шрифта терминала.",
         "Interface scale and font weight do not change the terminal font size.",
@@ -2217,11 +1909,48 @@ pub(crate) fn settings_ui(ui: &mut egui::Ui, form: &mut Settings, lang: Language
         "Параметры экрана RDP находятся в свойствах подключения.",
         "RDP display options are in connection properties.",
     ));
-    if save {
-        DialogAction::Settings(form.clone())
-    } else {
-        DialogAction::Stay
-    }
+}
+
+fn terminal_fields(ui: &mut egui::Ui, form: &mut Settings, lang: Language) {
+    let t = |a, b| lang.text(a, b);
+    ui.label(t("Размер шрифта терминала", "Terminal font size"));
+    ui.horizontal_wrapped(|ui| {
+        for n in [12, 14, 16, 18, 20, 24] {
+            ui.selectable_value(&mut form.font_size, n, n.to_string());
+        }
+    });
+    ui.label(t(
+        "Строк истории новых вкладок",
+        "Scrollback lines in new tabs",
+    ));
+    ui.horizontal_wrapped(|ui| {
+        for n in [1000, 5000, 10000, 50000] {
+            ui.selectable_value(&mut form.history, n, n.to_string());
+        }
+    });
+}
+
+fn ssh_fields(ui: &mut egui::Ui, form: &mut Settings, lang: Language) {
+    let t = |a, b| lang.text(a, b);
+    ui.checkbox(
+        &mut form.copy_on_select,
+        t(
+            "Копировать выделение SSH при отпускании мыши",
+            "Copy SSH selection on mouse release",
+        ),
+    );
+    ui.checkbox(
+        &mut form.confirm_all_ssh_pastes,
+        t(
+            "Всегда подтверждать вставку в SSH",
+            "Always confirm SSH paste",
+        ),
+    )
+    .on_hover_text(t(
+        "Переносы строк и табуляция всегда требуют подтверждения.",
+        "Line breaks and tabs always require confirmation.",
+    ));
+    ui.checkbox(&mut form.ssh_metrics, t("Метрики SSH", "SSH host metrics"));
 }
 /// `file_name` ignores trailing separators and `/.`. Require the actual
 /// spelling to end in that name, without lossy conversion of native paths.
@@ -2256,12 +1985,16 @@ pub(crate) fn valid_local_folder(path: &str) -> Option<PathBuf> {
     (p.is_absolute() && (root || p.file_name().is_some()) && !path.chars().any(char::is_control))
         .then_some(p)
 }
-pub(crate) fn warning(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).color(if ui.visuals().dark_mode {
+pub(crate) fn warning_color(dark: bool) -> Color32 {
+    if dark {
         Color32::LIGHT_RED
     } else {
         Color32::from_rgb(160, 28, 28)
-    }));
+    }
+}
+
+pub(crate) fn warning(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).color(warning_color(ui.visuals().dark_mode)));
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 Name:           ptsr
-Version:        0.1.0~alpha.1
-Release:        1%{?dist}
+Version:        0.1.0~alpha.2
+Release:        2%{?dist}
 Summary:        PTSR — Personal Terminal for Sessions and Resources
 License:        MIT AND OFL-1.1
 ExclusiveArch:  x86_64

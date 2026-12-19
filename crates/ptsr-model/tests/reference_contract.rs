@@ -34,8 +34,9 @@ fn defaults_match_reference_settings_and_theme() {
     assert!(s.ssh_metrics);
     assert!(s.copy_on_select);
     assert_eq!(Theme::Light.palette().accent, 0x0451a5);
-    assert_eq!(Theme::Dark.palette().accent, 0x3b8eea);
-    assert_eq!(Theme::Dark.palette().panel, 0x1e1e1e);
+    assert_eq!(s.interface, ptsr_model::Interface::Graphite);
+    assert_eq!(Theme::Dark.palette().accent, 0x2ce4cc);
+    assert_eq!(Theme::Dark.palette().panel, 0x18212d);
     s.history = 12345;
     assert!(!s.valid());
     assert_eq!(

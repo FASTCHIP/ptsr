@@ -815,6 +815,7 @@ impl Store {
         Ok(MetadataExport {
             format: EXPORT_FORMAT.into(),
             folders: self.db.folders.clone(),
+            folder_tags: self.db.folder_tags.clone(),
             sessions: self
                 .db
                 .profiles
@@ -826,13 +827,25 @@ impl Store {
 
     /// Import metadata only. Existing rows are not changed and pins are not considered or written.
     pub fn import_metadata(&mut self, data: MetadataExport) -> Result<usize> {
-        if data.format != EXPORT_FORMAT {
-            return Err(Error::InvalidInput("import format"));
-        }
-        if data.sessions.len() > MAX_ROWS || data.folders.len() > MAX_ROWS {
-            return Err(Error::Limit);
-        }
+        self.import_counted(data).map(|(sessions, _)| sessions)
+    }
+
+    pub(crate) fn import_counted(&mut self, data: MetadataExport) -> Result<(usize, usize)> {
+        data.validate_source()?;
         let mut next = self.db.clone();
+        let mut folders = data.folders;
+        if !data.folder_tags.is_empty() {
+            // Profiles selected in this same operation do not count as local.
+            let local = folder_set(&self.db);
+            for (path, tags) in data.folder_tags {
+                if local.contains(path.as_str()) {
+                    // Do not turn an inferred local parent into a tagged record.
+                    folders.remove(&path);
+                } else {
+                    next.folder_tags.insert(path, tags);
+                }
+            }
+        }
         let mut known: HashSet<_> = next
             .profiles
             .iter()
@@ -856,12 +869,14 @@ impl Store {
                 count += 1;
             }
         }
-        next.folders.extend(data.folders);
-        if count == 0 && next.folders == self.db.folders {
-            return self.check_unchanged().map(|()| 0);
+        next.folders.extend(folders);
+        let folders_added = next.folders.len() - self.db.folders.len();
+        if count == 0 && folders_added == 0 {
+            self.check_unchanged()?;
+        } else {
+            self.commit(next)?;
         }
-        self.commit(next)?;
-        Ok(count)
+        Ok((count, folders_added))
     }
 
     fn pin_for(&self, host: &str, port: u16) -> Option<&Pin> {

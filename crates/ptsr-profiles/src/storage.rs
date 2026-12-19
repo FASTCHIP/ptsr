@@ -92,38 +92,26 @@ impl Write for Bounded {
     }
 }
 
+pub(crate) fn encode_bounded(data: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = Bounded::default();
+    serde_json::to_writer(&mut bytes, data).map_err(|_| Error::Limit)?;
+    Ok(bytes.0)
+}
+
 pub(crate) fn replace<T: Serialize>(
     root: &Path,
     file: impl AsRef<Path>,
     data: &T,
     exists: bool,
 ) -> Result<Vec<u8>> {
-    let mut bytes = Bounded::default();
-    serde_json::to_writer(&mut bytes, data).map_err(|_| Error::Limit)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".ptsr-")
-        .tempfile_in(root)?;
-    temp.write_all(&bytes.0)?;
-    temp.as_file().sync_all()?;
-    let target = root.join(file);
-    // Never truncate the active database. An uncommitted temp is removed by RAII.
-    let committed = if exists {
-        temp.persist(&target)
-    } else {
-        temp.persist_noclobber(&target)
-    }
-    .map_err(|e| e.error)?;
-    drop(committed);
-    // The replace already committed; don't leave stale cached state if a later sync fails.
-    // The same-dir rename is atomic on the supported local filesystems. Power-loss durability
-    // of the rename itself is filesystem-dependent; try an additional directory sync on Unix.
-    #[cfg(unix)]
-    let _ = File::open(root).and_then(|dir| dir.sync_all());
-    Ok(bytes.0)
+    let bytes = encode_bounded(data)?;
+    replace_bytes(root, file, &bytes, exists)?;
+    Ok(bytes)
 }
 
-/// Atomically replaces a small text file inside `root` without JSON framing, so the
-/// record stays readable. Same temp-file rename as `replace`; never truncates in place.
+/// Commit bounded bytes in the same directory. Never truncate in place; an
+/// uncommitted temp is removed by RAII. After commit, directory sync is best
+/// effort: a late error must not leave the store's cached state behind the disk.
 pub(crate) fn replace_bytes(
     root: &Path,
     file: impl AsRef<Path>,

@@ -223,6 +223,16 @@ struct Route {
     gate: Gate,
     task: JoinHandle<()>,
 }
+struct TestReader(Arc<AtomicBool>);
+
+impl ReaderSource for TestReader {
+    fn name(&mut self) -> &str {
+        // This lookup precedes encoding and delivery. It proves only a list request.
+        self.0.store(true, Ordering::Relaxed);
+        "PTSR"
+    }
+}
+
 struct PrintOnce(Option<std::sync::mpsc::SyncSender<Vec<u8>>>);
 
 impl PrintSink for PrintOnce {
@@ -230,6 +240,49 @@ impl PrintSink for PrintOnce {
         self.0
             .take()
             .is_some_and(|tx| tx.try_send(job.to_vec()).is_ok())
+    }
+}
+
+/// Three negotiated mono blocks (at most 3 × 1024 samples). No device or file.
+struct TestTone {
+    blocks: u8,
+    samples: usize,
+    progress: mpsc::SyncSender<usize>,
+    next: Option<std::time::Instant>,
+}
+
+impl TestTone {
+    fn new(progress: mpsc::SyncSender<usize>) -> Self {
+        Self {
+            next: None,
+            blocks: 0,
+            samples: 0,
+            progress,
+        }
+    }
+}
+
+impl PcmSource for TestTone {
+    fn poll(&mut self, mono: &mut [i16]) -> SourceState {
+        if self.blocks >= 3 || !(1..=1024).contains(&mono.len()) {
+            return SourceState::End;
+        }
+        let now = std::time::Instant::now();
+        if self.next.is_some_and(|due| now < due) {
+            return SourceState::Empty;
+        }
+        self.next = Some(now + Duration::from_secs_f64(mono.len() as f64 / 16_000.0));
+        // 500 Hz triangle. Each block has a distinct amplitude and retains phase.
+        let gain = 64 * (1 + i16::from(self.blocks));
+        for sample in mono {
+            let phase = (self.samples % 32) as i16;
+            *sample = (8 - (phase - 16).abs()) * gain;
+            self.samples += 1;
+        }
+        self.blocks += 1;
+        // A local handoff is not an acknowledgement from the server.
+        let _ = self.progress.try_send(self.samples);
+        SourceState::Ready
     }
 }
 
@@ -255,6 +308,7 @@ impl PcmSink for SoundCheck {
 
 enum Requested {
     RdpOnce(ProfileMeta, LoginGrant),
+    RdpRestricted(ProfileMeta),
     Local,
     Saved(String),
     Confirmed(ProfileMeta),
@@ -266,15 +320,19 @@ impl Requested {
         self,
         profiles: Vec<ProfileMeta>,
     ) -> Result<(Option<ProfileMeta>, Option<LoginGrant>)> {
+        fn exact_rdp(profiles: Vec<ProfileMeta>, target: ProfileMeta) -> Result<ProfileMeta> {
+            profiles
+                .into_iter()
+                .find(|p| p.protocol == Protocol::Rdp && p == &target)
+                .context("Назначение RDP изменилось / RDP destination changed")
+        }
         let mut grant = None;
         let profile = match self {
             Self::RdpOnce(target, once) => {
                 grant = Some(once);
-                profiles
-                    .into_iter()
-                    .find(|p| p.protocol == Protocol::Rdp && p == &target)
-                    .context("Назначение RDP изменилось / RDP destination changed")?
+                exact_rdp(profiles, target)?
             }
+            Self::RdpRestricted(target) => exact_rdp(profiles, target)?,
             Self::Local => return Ok((None, None)),
             Self::Saved(id) => profiles
                 .into_iter()
@@ -288,10 +346,50 @@ impl Requested {
         Ok((Some(profile), grant))
     }
 }
+// Restoration allocates the first MAX_PANES IDs before any connection. The
+// user can open these in any order, even after creating a new tab. Keep each
+// claim for the controller lifetime, including failed and retired routes.
+struct OpeningIds {
+    highest: PaneId,
+    unused: [bool; MAX_PANES],
+}
+impl OpeningIds {
+    fn new(restoring: bool) -> Self {
+        Self {
+            highest: 0,
+            unused: [restoring; MAX_PANES],
+        }
+    }
+    fn claim(&mut self, id: PaneId) -> bool {
+        let reserved = id
+            .checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| self.unused.get_mut(i))
+            .is_some_and(std::mem::take);
+        if !reserved && id <= self.highest {
+            return false;
+        }
+        self.highest = self.highest.max(id);
+        true
+    }
+}
+
+#[test]
+fn initial_slots_open_once_in_either_order() {
+    let mut ids = OpeningIds::new(true);
+    assert!(!ids.claim(0));
+    assert!(ids.claim(2));
+    assert!(ids.claim(100));
+    assert!(ids.claim(1));
+    assert!(!ids.claim(1) && !ids.claim(2) && !ids.claim(99) && !ids.claim(100));
+    let mut fresh = OpeningIds::new(false);
+    assert!(fresh.claim(2) && !fresh.claim(1));
+}
+
 struct Controller {
     importer: interchange::Importer,
     panes: HashMap<PaneId, Route>,
-    highest: PaneId,
+    ids: OpeningIds,
     bus: Bus,
     store: SharedStore,
     forwards: Option<String>,
@@ -310,10 +408,14 @@ fn drive(
     let mut app = Controller {
         rdp_setup,
         forwards,
+        ids: OpeningIds::new(
+            layout
+                .as_deref()
+                .is_some_and(|s| s.lines().nth(1).is_some()),
+        ),
         layout,
         importer: interchange::Importer::default(),
         panes: HashMap::new(),
-        highest: 0,
         bus,
         store,
     };
@@ -465,7 +567,7 @@ impl Controller {
         })
     }
     fn files(&self, id: PaneId, op: FileOp) -> Result<()> {
-        let err = op.error(
+        let err = op.refused(
             id,
             "Файловая панель недоступна или занята / File pane unavailable or busy".into(),
         );
@@ -482,10 +584,6 @@ impl Controller {
         cols: u16,
         rows: u16,
     ) -> Result<()> {
-        if id <= self.highest {
-            bail!("Повторный идентификатор вкладки / Duplicate tab ID");
-        }
-        self.highest = id;
         let size = TerminalSize::new(cols, rows)?;
         if self.panes.len() >= MAX_PANES {
             bail!("Слишком много вкладок / Too many tabs");
@@ -498,16 +596,15 @@ impl Controller {
             Requested::Agent(_) => SshLogin::Agent,
             _ => SshLogin::Standard,
         };
+        let restricted = matches!(profile, Requested::RdpRestricted(_));
         let (meta, explicit) = profile.resolve(snap.profiles)?;
-        if login != SshLogin::Standard
-            && !meta.as_ref().is_some_and(|p| p.protocol == Protocol::Ssh)
-        {
+        let ssh = meta.as_ref().is_some_and(|p| p.protocol == Protocol::Ssh);
+        if login != SshLogin::Standard && !ssh {
             bail!(lang.text(
                 "Этот способ входа доступен только для SSH.",
                 "This login method is only available for SSH."
             ));
         }
-        let ssh = meta.as_ref().is_some_and(|p| p.protocol == Protocol::Ssh);
         let graphical = meta.as_ref().is_some_and(|p| p.protocol == Protocol::Rdp);
         if graphical && self.panes.values().filter(|r| r.graphical).count() >= 4 {
             bail!(lang.text(
@@ -540,8 +637,13 @@ impl Controller {
             .and_then(|(pane, expected, grant)| {
                 (pane == id && meta.as_ref() == Some(&expected)).then_some(grant)
             });
-        let grant = explicit.or(grant);
-        let stops = Arc::new(rdp::Stops::default());
+        // Bind both denials before spawning the worker. They outlive the first
+        // transport and must also exclude any one-shot device from setup.
+        let grant = if restricted { None } else { explicit.or(grant) };
+        let stops = Arc::new(rdp::Stops {
+            drive: AtomicBool::new(restricted),
+            text: AtomicBool::new(restricted),
+        });
         let worker_stops = stops.clone();
         let task = rt.spawn(async move {
             let end = match meta {
@@ -606,7 +708,7 @@ impl Controller {
         cols: u16,
         rows: u16,
     ) -> Result<()> {
-        if id <= self.highest {
+        if !self.ids.claim(id) {
             return Err(anyhow!(
                 "Повторный идентификатор вкладки / Duplicate tab ID"
             ));
@@ -818,6 +920,12 @@ impl Controller {
                 cols,
                 rows,
             } => self.opening(rt, pane, Requested::Confirmed(target), cols, rows),
+            Command::ConnectRdpRestricted {
+                pane,
+                target,
+                cols,
+                rows,
+            } => self.opening(rt, pane, Requested::RdpRestricted(target), cols, rows),
             Command::ConnectPrintOnce {
                 pane,
                 target,
@@ -826,6 +934,40 @@ impl Controller {
                 job,
             } => {
                 let grant = LoginGrant::Printer(Box::new(PrintOnce(Some(job))));
+                self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
+            }
+            Command::ConnectReaderOnce {
+                pane,
+                target,
+                cols,
+                rows,
+                requested,
+            } => {
+                let grant = LoginGrant::Reader(Box::new(TestReader(requested)));
+                self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
+            }
+            Command::ConnectToneOnce {
+                pane,
+                target,
+                cols,
+                rows,
+                progress,
+            } => {
+                let grant = LoginGrant::Audio(Audio::Input(Box::new(TestTone::new(progress))));
+                self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
+            }
+            Command::ConnectDuplexOnce {
+                pane,
+                target,
+                cols,
+                rows,
+                progress,
+                feed,
+            } => {
+                let grant = LoginGrant::Audio(Audio::Duplex {
+                    source: Box::new(TestTone::new(progress)),
+                    sink: Box::new(SoundCheck(feed)),
+                });
                 self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
             }
             Command::ConnectSoundOnce {
@@ -1017,7 +1159,51 @@ impl Controller {
                 dir,
                 name,
                 local,
-            } => self.files(pane, FileOp::Download { dir, name, local }),
+            } => self.files(
+                pane,
+                FileOp::Download {
+                    dir,
+                    name,
+                    local,
+                    complete: None,
+                },
+            ),
+            Command::ExportFile {
+                pane,
+                dir,
+                name,
+                local,
+                complete,
+            } => self.files(
+                pane,
+                FileOp::Download {
+                    dir,
+                    name,
+                    local,
+                    complete: Some(complete),
+                },
+            ),
+            Command::DownloadFolder {
+                pane,
+                dir,
+                name,
+                local,
+            } => self.files(pane, FileOp::DownloadFolder { dir, name, local }),
+            Command::DownloadSelection {
+                pane,
+                request,
+                dir,
+                folder,
+                names,
+            } => self.files(
+                pane,
+                FileOp::DownloadSelection {
+                    request,
+                    dir,
+                    folder,
+                    names,
+                },
+            ),
             Command::PauseTransfer {
                 pane,
                 transfer,
@@ -1047,6 +1233,11 @@ impl Controller {
                     requested,
                 },
             ),
+            Command::CheckPair {
+                pane,
+                request,
+                pair,
+            } => self.files(pane, FileOp::CheckPair { request, pair }),
             Command::CompareDirs {
                 pane,
                 request,

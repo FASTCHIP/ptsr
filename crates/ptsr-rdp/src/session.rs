@@ -94,7 +94,7 @@ pub enum ClipboardSend {
     Queued,
     /// Политика или размер текста не позволили предложение.
     Refused(ptsr_model::rdp::clipboard::Refusal),
-    /// Канала нет: политика выключена или сеанс закрыт.
+    /// Канал недоступен или не удалось отправить объявление.
     Unavailable,
 }
 
@@ -525,7 +525,14 @@ impl Desktop {
             .process_svc_processor_messages(SvcProcessorMessages::<Cliprdr>::new(messages))
         {
             Ok(bytes) => bytes,
-            Err(_) => return ClipboardSend::Unavailable,
+            Err(_) => {
+                // offer уже заменил текст. Не отдаём необъявленную копию
+                // по запоздалому запросу к предыдущему списку форматов.
+                if let Some(channel) = self.clipboard_channel() {
+                    channel.withdraw();
+                }
+                return ClipboardSend::Unavailable;
+            }
         };
         match self.wire.send(&bytes) {
             Ok(()) => ClipboardSend::Sent,

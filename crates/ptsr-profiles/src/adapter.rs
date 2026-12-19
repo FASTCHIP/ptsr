@@ -1,6 +1,6 @@
 //! File-picker boundary for metadata interchange. No default paths, registry reads or transport.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
     path::Path,
@@ -17,6 +17,7 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportFormat {
     NativeJson,
+    LocalProtected,
     MobaBookmarks,
     PuttyReg,
 }
@@ -81,6 +82,7 @@ impl ImportRow {
 pub struct ImportPreview {
     rows: Vec<ImportRow>,
     folders: BTreeSet<String>,
+    folder_tags: BTreeMap<String, Vec<String>>,
     skipped: usize,
 }
 
@@ -91,6 +93,11 @@ impl ImportPreview {
 
     pub fn source_folders(&self) -> &BTreeSet<String> {
         &self.folders
+    }
+
+    /// Own tags only, keyed by the exact declared path, not display order.
+    pub fn folder_tags(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.folder_tags
     }
 
     pub fn skipped(&self) -> usize {
@@ -122,6 +129,14 @@ fn selected_path(path: &Path) -> Result<()> {
     let name = path.file_name().and_then(|s| s.to_str());
     if !path.is_absolute()
         || name.is_none_or(|name| {
+            // file_name() normalizes trailing separators and `/.`; never export to a different path.
+            if !path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_bytes())
+            {
+                return true;
+            }
             let name = name.trim_end_matches(['.', ' ']);
             ["profiles-v1.json", "ssh-pins-v1.json", "profiles.lock"]
                 .iter()
@@ -172,24 +187,83 @@ fn read_selected(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 /// The result retains no raw import content, IDs, options or credentials.
 pub fn preview_import_file(path: &Path, format: ImportFormat) -> Result<ImportPreview> {
     let bytes = read_selected(path)?;
-    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     match format {
         ImportFormat::NativeJson => {
-            let data: MetadataExport = decode_json(json)?;
-            if data.format != EXPORT_FORMAT {
-                return Err(Error::InvalidInput("import format"));
-            }
-            let mut out = ImportPreview::default();
-            for folder in data.folders {
-                out.add_folder(&folder)?;
-            }
-            for row in data.sessions {
-                out.push(row)?;
-            }
-            Ok(out)
+            native_preview(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
         }
+        ImportFormat::LocalProtected => protected::preview(&bytes),
         ImportFormat::MobaBookmarks => moba(&text_file(&bytes, true)?),
         ImportFormat::PuttyReg => putty(&text_file(&bytes, false)?),
+    }
+}
+
+fn native_preview(json: &[u8]) -> Result<ImportPreview> {
+    let data: MetadataExport = decode_json(json)?;
+    data.validate_source()?;
+    let mut out = ImportPreview {
+        folder_tags: data.folder_tags,
+        ..Default::default()
+    };
+    for folder in data.folders {
+        out.add_folder(&folder)?;
+    }
+    for row in data.sessions {
+        out.push(row)?;
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+mod protected {
+    use super::*;
+    use windows_dpapi::{Scope, decrypt_data, encrypt_data};
+
+    // Versioned binary envelope: magic, exact LE blob length, user-bound DPAPI blob.
+    const MAGIC: &[u8; 8] = b"PTSRLOC1";
+    const BINDING: &[u8] = b"PTSR.LocalMetadata.v1";
+    const INVALID: &str = "Неверная защищённая копия / Invalid protected copy";
+
+    pub(super) fn encode(data: &MetadataExport) -> Result<Vec<u8>> {
+        let json = Zeroizing::new(crate::storage::encode_bounded(data)?);
+        let blob =
+            encrypt_data(&json, Scope::User, Some(BINDING)).map_err(|_| Error::VaultUnavailable)?;
+        if blob.is_empty() || blob.len() > MAX_FILE as usize - 12 {
+            return Err(Error::Limit);
+        }
+        let mut bytes = Vec::with_capacity(12 + blob.len());
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&blob);
+        Ok(bytes)
+    }
+
+    pub(super) fn preview(bytes: &[u8]) -> Result<ImportPreview> {
+        let (size, blob) = bytes
+            .strip_prefix(MAGIC)
+            .and_then(|rest| rest.split_first_chunk::<4>())
+            .ok_or(Error::InvalidInput(INVALID))?;
+        if blob.is_empty() || u32::from_le_bytes(*size) as usize != blob.len() {
+            return Err(Error::InvalidInput(INVALID));
+        }
+        let json = Zeroizing::new(
+            decrypt_data(blob, Scope::User, Some(BINDING))
+                .map_err(|_| Error::InvalidInput(INVALID))?,
+        );
+        if json.len() as u64 > MAX_FILE {
+            return Err(Error::Limit);
+        }
+        native_preview(&json)
+    }
+}
+
+#[cfg(not(windows))]
+mod protected {
+    use super::*;
+    pub(super) fn encode(_: &MetadataExport) -> Result<Vec<u8>> {
+        Err(Error::VaultUnavailable)
+    }
+    pub(super) fn preview(_: &[u8]) -> Result<ImportPreview> {
+        Err(Error::VaultUnavailable)
     }
 }
 
@@ -202,6 +276,48 @@ impl Store {
         selected: &[usize],
         include_source_folders: bool,
     ) -> Result<usize> {
+        let folders = if include_source_folders {
+            preview.folders.clone()
+        } else {
+            BTreeSet::new()
+        };
+        self.import_selection(preview, selected, folders)
+            .map(|(sessions, _)| sessions)
+    }
+
+    /// Use the same sorted order as `source_folders()`. Counts are new sessions and
+    /// new explicit folder records, not the parents inferred for display.
+    pub fn apply_selected_import(
+        &mut self,
+        preview: &ImportPreview,
+        selected: &[usize],
+        selected_folders: &[usize],
+    ) -> Result<(usize, usize)> {
+        if selected_folders.len() > MAX_ROWS {
+            return Err(Error::Limit);
+        }
+        let mut mask = vec![false; preview.folders.len()];
+        for &i in selected_folders {
+            *mask
+                .get_mut(i)
+                .ok_or(Error::InvalidInput("folder selection"))? = true;
+        }
+        let folders = preview
+            .folders
+            .iter()
+            .zip(mask)
+            .filter_map(|(path, checked)| checked.then_some(path))
+            .cloned()
+            .collect();
+        self.import_selection(preview, selected, folders)
+    }
+
+    fn import_selection(
+        &mut self,
+        preview: &ImportPreview,
+        selected: &[usize],
+        folders: BTreeSet<String>,
+    ) -> Result<(usize, usize)> {
         if selected.len() > MAX_ROWS || selected.iter().any(|&i| i >= preview.rows.len()) {
             return Err(Error::InvalidInput("import selection"));
         }
@@ -211,15 +327,26 @@ impl Store {
             .filter(|&&i| seen.insert(i))
             .map(|&i| preview.rows[i].fields())
             .collect::<Result<_>>()?;
-        self.import_metadata(MetadataExport {
+        self.import_counted(MetadataExport {
             format: EXPORT_FORMAT.into(),
-            folders: if include_source_folders {
-                preview.folders.clone()
-            } else {
-                BTreeSet::new()
-            },
+            folder_tags: preview
+                .folder_tags
+                .iter()
+                .filter(|(path, _)| folders.contains(*path))
+                .map(|(path, tags)| (path.clone(), tags.clone()))
+                .collect(),
+            folders,
             sessions,
         })
+    }
+
+    /// A local Windows user copy, never a portable or unprotected fallback.
+    pub fn export_protected_file(&self, path: &Path) -> Result<()> {
+        selected_path(path)?;
+        let root = path.parent().ok_or(Error::InvalidInput("export path"))?;
+        let file = path.file_name().ok_or(Error::InvalidInput("export path"))?;
+        let bytes = protected::encode(&self.export_metadata()?)?;
+        crate::storage::replace_bytes(root, file, &bytes, false)
     }
 
     /// Write portable metadata to the explicitly selected new file. Never overwrite an existing file.

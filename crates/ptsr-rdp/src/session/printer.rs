@@ -35,27 +35,27 @@ pub(super) fn announce() -> DeviceAnnounce {
     }
 }
 
+// Only a live job owns the sink. Dropping it releases a waiting desktop
+// receiver even when the RDP connection stays open after a failed write.
 enum Job {
-    Available,
-    Open(Vec<u8>),
+    Available(Box<dyn PrintSink>),
+    Open(Box<dyn PrintSink>, Vec<u8>),
     Spent,
 }
 pub(super) struct Printer {
-    sink: Box<dyn PrintSink>,
     confirmed: bool,
     job: Job,
 }
 impl Printer {
     pub(super) fn new(sink: Box<dyn PrintSink>) -> Self {
         Self {
-            sink,
             confirmed: false,
-            job: Job::Available,
+            job: Job::Available(sink),
         }
     }
     pub(super) fn confirm(&mut self, accepted: bool) {
         self.confirmed = accepted;
-        if !accepted && matches!(self.job, Job::Open(_)) {
+        if !accepted && matches!(self.job, Job::Open(..)) {
             self.job = Job::Spent;
         }
     }
@@ -71,7 +71,7 @@ impl Printer {
             return error(STATUS_INVALID_HANDLE);
         }
         if major == rdpdr::IRP_CREATE {
-            if file != 0 || minor != 0 || !matches!(self.job, Job::Available) {
+            if file != 0 || minor != 0 || !matches!(self.job, Job::Available(_)) {
                 return error(STATUS_INVALID_HANDLE);
             }
             if body.len() > 34
@@ -80,7 +80,9 @@ impl Printer {
             {
                 return error(STATUS_INVALID_PARAMETER);
             }
-            self.job = Job::Open(Vec::new());
+            if let Job::Available(sink) = std::mem::replace(&mut self.job, Job::Spent) {
+                self.job = Job::Open(sink, Vec::new());
+            }
             let mut out = FILE.to_le_bytes().to_vec();
             out.push(0);
             return (STATUS_SUCCESS, out);
@@ -89,7 +91,7 @@ impl Printer {
             return error(STATUS_INVALID_HANDLE);
         }
         // Consume on every failed write/close: a later CLOSE must never commit a prefix.
-        let Job::Open(mut job) = std::mem::replace(&mut self.job, Job::Spent) else {
+        let Job::Open(mut sink, mut job) = std::mem::replace(&mut self.job, Job::Spent) else {
             return error(STATUS_INVALID_HANDLE);
         };
         if minor != 0 {
@@ -100,7 +102,7 @@ impl Printer {
                 return error(STATUS_INVALID_PARAMETER);
             }
             return (
-                if self.sink.accept(&job) {
+                if sink.accept(&job) {
                     STATUS_SUCCESS
                 } else {
                     STATUS_UNSUCCESSFUL
@@ -121,7 +123,7 @@ impl Printer {
             return error(STATUS_QUOTA_EXCEEDED);
         }
         job.extend_from_slice(data);
-        self.job = Job::Open(job);
+        self.job = Job::Open(sink, job);
         // FreeRDP's server callback checks Length bytes after the padding.
         let mut out = header[..4].to_vec();
         out.push(0);
@@ -193,6 +195,59 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
     #[test]
+    fn spent_job_disconnects_the_receiver_without_ending_the_session() {
+        use std::sync::mpsc::{SyncSender, TryRecvError, sync_channel};
+
+        struct Sink(SyncSender<Vec<u8>>);
+        impl PrintSink for Sink {
+            fn accept(&mut self, job: &[u8]) -> bool {
+                self.0.try_send(job.to_vec()).is_ok()
+            }
+        }
+        for case in 0..4 {
+            let (tx, rx) = sync_channel(1);
+            let mut p = Printer::new(Box::new(Sink(tx)));
+            p.confirm(false);
+            p.confirm(true);
+            assert_eq!(
+                p.service(rdpdr::IRP_CREATE, 0, 0, &[0; 32]).0,
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                p.service(rdpdr::IRP_WRITE, 0, FILE, &write(0, 5)).0,
+                STATUS_SUCCESS
+            );
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+            match case {
+                0 => assert_eq!(
+                    p.service(rdpdr::IRP_WRITE, 0, FILE, &write(4, 10)),
+                    (STATUS_INVALID_PARAMETER, vec![0; 5])
+                ),
+                1 => assert_eq!(
+                    p.service(rdpdr::IRP_CLOSE, 0, FILE, &[0; 31]).0,
+                    STATUS_INVALID_PARAMETER
+                ),
+                2 => {
+                    p.confirm(false);
+                    p.confirm(true);
+                }
+                _ => {
+                    assert_eq!(
+                        p.service(rdpdr::IRP_CLOSE, 0, FILE, &[0; 32]).0,
+                        STATUS_SUCCESS
+                    );
+                    assert_eq!(rx.try_recv(), Ok(vec![0; 5]));
+                }
+            }
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+            assert_eq!(
+                p.service(rdpdr::IRP_CLOSE, 0, FILE, &[0; 32]),
+                (STATUS_INVALID_HANDLE, vec![0; 5])
+            );
+        }
+    }
+
+    #[test]
     fn printer_limit_once_only_on_close() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut p = Printer::new(Box::new(Counter(calls.clone())));
@@ -203,6 +258,45 @@ mod tests {
         assert_eq!(p.service(rdpdr::IRP_CLOSE, 0, FILE, &[0; 32]).0, 0);
         assert_eq!(
             p.service(rdpdr::IRP_CLOSE, 0, FILE, &[0; 32]).0,
+            STATUS_INVALID_HANDLE
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn team11_rejected_job_is_never_replayed() {
+        struct Rejecting(Arc<AtomicUsize>);
+        impl PrintSink for Rejecting {
+            fn accept(&mut self, job: &[u8]) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(job.len(), 5 + 7);
+                assert_eq!(&job[..5], &[0xA1, 0xB2, 0xC3, 0xD4, 0xE5]);
+                assert_eq!(&job[5..], &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+                false
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut p = Printer::new(Box::new(Rejecting(calls.clone())));
+        p.confirm(true);
+        assert_eq!(p.service(rdpdr::IRP_CREATE, 0, 0, &[0; 32]).0, 0);
+        let mut first = write(0, 5);
+        first[32..].copy_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4, 0xE5]);
+        let mut second = write(5, 7);
+        second[32..].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        assert_eq!(p.service(rdpdr::IRP_WRITE, 0, FILE, &first).0, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(p.service(rdpdr::IRP_WRITE, 0, FILE, &second).0, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            p.service(rdpdr::IRP_CLOSE, 0, FILE, &[0; 32]).0,
+            STATUS_UNSUCCESSFUL
+        );
+        assert_eq!(
+            p.service(rdpdr::IRP_CLOSE, 0, FILE, &[0; 32]).0,
+            STATUS_INVALID_HANDLE
+        );
+        assert_eq!(
+            p.service(rdpdr::IRP_CREATE, 0, 0, &[0; 32]).0,
             STATUS_INVALID_HANDLE
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);

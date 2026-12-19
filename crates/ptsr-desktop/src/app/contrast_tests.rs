@@ -43,9 +43,54 @@ fn black_green_control_edges_and_text_have_contrast() {
 }
 
 #[test]
+fn controls_have_legible_text_and_distinct_focus_edges() {
+    for theme in [Theme::Light, Theme::Dark, Theme::BlackGreen] {
+        let p = theme.palette();
+        let v = visual(theme, p).visuals;
+        let w = v.widgets;
+        for state in [w.inactive, w.hovered, w.active, w.open] {
+            let bg = state.weak_bg_fill;
+            assert!(
+                contrast(state.bg_stroke.color, bg) >= 3.0,
+                "{theme:?} edge {bg:?}"
+            );
+            for fg in [rgb(p.text), rgb(p.muted)] {
+                assert!(contrast(fg, bg) >= 4.5, "{theme:?} {fg:?} on {bg:?}");
+            }
+        }
+        assert!(w.active.bg_stroke.width > w.hovered.bg_stroke.width);
+        assert_ne!(w.hovered.bg_stroke, w.inactive.bg_stroke);
+        assert!(contrast(rgb(p.accent), rgb(p.tab_active)) >= 3.0);
+    }
+}
+
+#[test]
+fn editor_error_is_legible_on_window_and_panel() {
+    for theme in [Theme::Light, Theme::Dark, Theme::BlackGreen] {
+        let v = visual(theme, theme.palette()).visuals;
+        for bg in [v.window_fill, v.panel_fill] {
+            assert!(
+                contrast(v.error_fg_color, bg) >= 4.5,
+                "{theme:?} error on {bg:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn black_green_tabs_paint_selection_independently_of_pointer_and_focus() {
+    check_tabs(Theme::BlackGreen);
+}
+
+#[test]
+fn light_and_dark_tabs_keep_selection_when_focus_moves() {
+    check_tabs(Theme::Light);
+    check_tabs(Theme::Dark);
+}
+
+fn check_tabs(theme: Theme) {
     let ctx = Context::default();
-    let p = Theme::BlackGreen.palette();
+    let p = theme.palette();
     let frame = |events: Vec<Event>, focus: bool| {
         let mut rects = [Rect::NOTHING; 3];
         let out = ctx.run_ui(
@@ -55,14 +100,14 @@ fn black_green_tabs_paint_selection_independently_of_pointer_and_focus() {
                 ..Default::default()
             },
             |ui| {
-                ui.set_style(visual(Theme::BlackGreen, p));
+                ui.set_style(visual(theme, p));
                 ui.horizontal(|ui| {
-                    let home = tab_button(ui, "Home", true, Theme::BlackGreen);
+                    let home = tab_button(ui, "Home", true, theme);
                     rects[0] = home.rect;
                     if focus {
                         home.request_focus();
                     }
-                    rects[1] = tab_button(ui, "SSH", false, Theme::BlackGreen).rect;
+                    rects[1] = tab_button(ui, "SSH", false, theme).rect;
                     rects[2] = ui.button("Settings").rect;
                 });
             },
@@ -76,7 +121,7 @@ fn black_green_tabs_paint_selection_independently_of_pointer_and_focus() {
     let has_edge = |out: &FullOutput, rect: Rect, stroke: Stroke| {
         out.shapes.iter().any(|s|matches!(&s.shape,Shape::Rect(a) if a.rect.contains(rect.center()) && a.rect.width()<rect.width()+10. && a.stroke==stroke))
     };
-    let widgets = visual(Theme::BlackGreen, p).visuals.widgets;
+    let widgets = visual(theme, p).visuals.widgets;
     let (rest, _) = frame(vec![], false);
     assert!(marker(&rest, r[0]) && !marker(&rest, r[1]));
     assert!(has_edge(&rest, r[1], widgets.inactive.bg_stroke));

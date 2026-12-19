@@ -349,7 +349,7 @@ fn decode(success: bool, stdout: Vec<u8>, folder: bool) -> Result {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = stdout;
+        let _ = (stdout, folder);
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
@@ -584,10 +584,7 @@ mod tests {
                     command
                 };
                 #[cfg(not(windows))]
-                let mut command = {
-                    let mut command = std::process::Command::new("true");
-                    command
-                };
+                let mut command = std::process::Command::new("true");
                 command
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())

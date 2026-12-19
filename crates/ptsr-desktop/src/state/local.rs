@@ -402,7 +402,22 @@ mod tests {
         let result = scan(&dir, 3).unwrap();
         assert_eq!(result.entries.len(), 3);
         assert!(result.truncated);
-        assert_eq!(names(&result), ["f0.bin", "f1.bin", "f2.bin"]);
+        assert_eq!(result.skipped, 0);
+        // read_dir chooses the subset before scan sorts it.
+        let all = ["f0.bin", "f1.bin", "f2.bin", "f3.bin", "f4.bin"];
+        let shown = names(&result);
+        assert!(shown.iter().all(|name| all.contains(name)));
+        assert!(shown.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let exact = scan(&dir, all.len()).unwrap();
+        assert_eq!(names(&exact), all);
+        assert!(!exact.truncated);
+        assert_eq!(exact.skipped, 0);
+
+        let empty = scan(&dir, 0).unwrap();
+        assert!(empty.entries.is_empty());
+        assert!(empty.truncated);
+        assert_eq!(empty.skipped, 0);
     }
 
     #[test]

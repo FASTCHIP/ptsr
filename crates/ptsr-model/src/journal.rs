@@ -24,13 +24,13 @@ use std::path::Path;
 
 /// First line of every journal file. Changing it invalidates old readers.
 const HEADER: &[u8] = b"ptsr-journal;1\n";
-
 /// Writer for a separate, content-free session journal file.
 ///
 /// Obtain one with [`SessionJournal::open`]; `None` means the user did not
 /// consent or the limit is zero, and nothing was created on disk. Every record
-/// method is best effort: a broken journal must never break the session, so
-/// write errors are swallowed. Reading tools can therefore trust complete
+/// method is best effort: a write or flush error silently closes the journal
+/// without counting the failed record or retrying. A broken journal must never
+/// break the session. Reading tools can therefore trust complete lines only.
 /// lines only.
 pub struct SessionJournal {
     file: Option<File>,
@@ -107,19 +107,27 @@ impl SessionJournal {
     }
 
     fn record(&mut self, line: &str) {
-        write_line(self.file.as_mut(), line);
+        let Some(mut file) = self.file.take() else {
+            return;
+        };
+
+        if write_line(&mut file, line).is_err() {
+            return;
+        }
+
         self.entries = self.entries.saturating_add(1);
+
         if self.entries >= self.limit && !self.stopped {
             self.stopped = true;
-            write_line(self.file.as_mut(), "X limit");
-            self.close();
+            let _ = write_line(&mut file, "X limit");
+            return;
         }
+
+        self.file = Some(file);
     }
 
     fn close(&mut self) {
-        if let Some(mut file) = self.file.take() {
-            let _ = file.flush();
-        }
+        self.file = None;
     }
 }
 
@@ -129,12 +137,10 @@ impl Drop for SessionJournal {
     }
 }
 
-fn write_line(file: Option<&mut File>, line: &str) {
-    if let Some(file) = file {
-        let _ = file.write_all(line.as_bytes());
-        let _ = file.write_all(b"\n");
-        let _ = file.flush();
-    }
+fn write_line(file: &mut File, line: &str) -> io::Result<()> {
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.flush()
 }
 
 fn normalize_reason(reason: &str) -> &'static str {
@@ -283,5 +289,36 @@ mod tests {
         journal.input(9);
         journal.stop("user");
         assert_eq!(read(&path), "ptsr-journal;1\nS\nX disconnect\n");
+    }
+    #[test]
+    fn write_failure_closes_journal_without_counting_failed_record() {
+        let dir = TempDir::new();
+        let path = dir.path().join("read-only.journal");
+        fs::write(&path, super::HEADER).expect("create synthetic journal");
+
+        let file = std::fs::File::open(&path).expect("open read-only handle");
+        let mut journal = SessionJournal {
+            file: Some(file),
+            entries: 1,
+            limit: 3,
+            stopped: false,
+        };
+
+        journal.output(42);
+
+        assert!(!journal.is_open());
+        assert_eq!(journal.entries(), 1);
+
+        journal.started();
+        journal.input(7);
+        journal.output(9);
+        journal.stop("user");
+
+        assert!(!journal.is_open());
+        assert_eq!(journal.entries(), 1);
+        assert_eq!(
+            fs::read(&path).expect("read synthetic journal"),
+            super::HEADER
+        );
     }
 }

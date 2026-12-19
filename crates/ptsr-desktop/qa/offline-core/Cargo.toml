@@ -1,9 +1,13 @@
-# Independent, renderer-free build of the exact production state and VT modules.
+# Renderer-free subset: pure state modules and the terminal callback, not the UI.
+# From the repository root, require BOTH suites on the same checkout:
+# cargo test --offline --locked --manifest-path crates/ptsr-desktop/qa/offline-core/Cargo.toml --lib
+# cargo test --offline --locked -p ptsr-desktop --lib
 [workspace]
 [package]
 name = "ptsr-desktop-offline-core"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.94"
 publish = false
 
 [lib]

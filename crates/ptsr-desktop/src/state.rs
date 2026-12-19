@@ -12,8 +12,12 @@ use std::{
 };
 
 pub(crate) enum RdpOnce {
+    NoDriveOrText,
     Print,
     Sound,
+    Tone,
+    Duplex,
+    Reader,
 }
 
 mod forwards;
@@ -50,110 +54,11 @@ struct SessionStart {
     since: Option<Instant>,
 }
 
-pub(crate) struct Tab {
-    pub id: PaneId,
-    pub title: String,
-    pub protocol: Option<Protocol>,
-    pub stage: Stage,
-    pub message: String,
-    pub content: Content,
-    pub sftp: Sftp,
-    pub mux: mux::Panel,
-    pub metrics: Option<ptsr_model::MetricsState>,
-    /// Changes when SSH retires a transport but reuses this pane for a retry.
-    pub ssh_generation: u64,
-    /// Content-free session journal; `Some` only after explicit consent.
-    pub journal: Option<ptsr_model::SessionJournal>,
-    /// This pane's terminal appearance: the saved settings as a base plus the
-    /// deviations the user set for this session only.
-    pub style: ptsr_terminal::style::SessionStyle,
-    interactive: Option<interactive::Login>,
-}
-
-/// Saved settings are the base appearance of every new session. A value the
-/// interface no longer offers is replaced by the default size, never clamped,
-/// so a session never renders a font the user cannot choose.
-fn base_appearance(settings: &Settings) -> ptsr_terminal::style::Appearance {
-    use ptsr_terminal::style::{Appearance, FONT_SIZES, Theme};
-    let theme = match settings.theme {
-        ptsr_model::Theme::Light => Theme::Light,
-        ptsr_model::Theme::Dark => Theme::Dark,
-        ptsr_model::Theme::BlackGreen => Theme::BlackGreen,
-    };
-    let font_size = if FONT_SIZES.contains(&settings.font_size) {
-        settings.font_size
-    } else {
-        Appearance::default().font_size
-    };
-    Appearance {
-        font_size,
-        theme,
-        copy_on_select: settings.copy_on_select,
-        ..Appearance::default()
-    }
-}
-
-pub(crate) enum Content {
-    Terminal(Box<crate::vt::Terminal>),
-    Desktop(crate::rdp_view::Desktop),
-    /// A pane restored from a saved layout: it holds no session and renders a
-    /// placeholder plus an explicit Connect button until the user asks for one.
-    Empty,
-}
-
-impl Tab {
-    /// The appearance a new or restored pane starts from. Restored panes hold no
-    /// session, so they take the current settings as their base.
-    fn new_style(settings: &Settings) -> ptsr_terminal::style::SessionStyle {
-        ptsr_terminal::style::SessionStyle::new(base_appearance(settings))
-    }
-    pub fn term_mut(&mut self) -> Option<&mut crate::vt::Terminal> {
-        match &mut self.content {
-            Content::Terminal(term) => Some(term),
-            Content::Desktop(_) | Content::Empty => None,
-        }
-    }
-    pub fn is_searching(&self) -> bool {
-        matches!(&self.content, Content::Terminal(term) if term.find.is_some())
-    }
-
-    /// Starts a content-free journal for this pane.
-    ///
-    /// A file is created only when the user consented and `limit_entries` is
-    /// non-zero; otherwise `Open(None)` leaves the pane without a journal.
-    /// Returns `Ok(false)` when the pane is already recording.
-    pub fn start_journal(
-        &mut self,
-        path: &std::path::Path,
-        consent: bool,
-        limit_entries: usize,
-    ) -> std::io::Result<bool> {
-        if self.journal.is_some() {
-            return Ok(false);
-        }
-        self.journal = ptsr_model::SessionJournal::open(path, consent, limit_entries)?;
-        Ok(self.journal.is_some())
-    }
-
-    /// Closes the journal, if any, with a normalized reason.
-    pub fn stop_journal(&mut self, reason: &str) {
-        if let Some(journal) = self.journal.as_mut() {
-            journal.stop(reason);
-            self.journal = None;
-        }
-    }
-
-    pub fn connected_ssh(&self) -> bool {
-        self.stage == Stage::Connected && self.protocol == Some(Protocol::Ssh)
-    }
-    pub fn can_authenticate(&self) -> bool {
-        matches!(self.protocol, Some(Protocol::Ssh | Protocol::Rdp))
-            && matches!(self.stage, Stage::Connecting | Stage::Authenticating)
-    }
-    pub fn ended(&self) -> bool {
-        matches!(self.stage, Stage::Closed | Stage::Failed)
-    }
-}
+mod events;
+mod tab;
+#[cfg(test)]
+use tab::base_appearance;
+pub(crate) use tab::{Content, Tab};
 
 #[derive(Default)]
 pub(crate) struct Sftp {
@@ -186,6 +91,9 @@ pub(crate) struct Sftp {
     /// Request id of a comparison in flight; the button stays disabled and a
     /// second request would only duplicate a read of both folders.
     pub compare_pending: Option<u64>,
+    /// Pending admission, not a transfer. Never retry without a fresh click.
+    pub selection_pending: Option<u64>,
+    pub selection_retry: Option<(u64, Vec<String>)>,
     /// Request id of a confirmed synchronisation in flight. A count of rows
     /// that is older than the request it belongs to never reaches the pane.
     pub sync_pending: Option<u64>,
@@ -208,11 +116,77 @@ pub(crate) struct CompareView {
     /// UTF-8: counted so the row list is never silently short.
     pub skipped: usize,
     pub lines: Vec<ptsr_model::compare::Line>,
+    /// One explicitly confirmed run, discarded with this comparison.
+    pub bytes: ByteChecks,
     /// The checkbox state; it only filters what is drawn, never the counts.
     pub only_conflicts: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ByteCheck {
+    Waiting,
+    Pending(u64),
+    Finished(Option<bool>),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ByteChecks {
+    pub rows: Vec<(String, u64, ByteCheck)>,
+    pub batch: bool,
+    pub stopped: bool,
+}
+impl ByteChecks {
+    pub const MAX_PAIRS: usize = 64;
+    pub const MAX_BYTES: u128 = 1 << 30;
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut totals = (0, 0, 0);
+        for (_, _, state) in &self.rows {
+            match state {
+                ByteCheck::Finished(Some(true)) => totals.0 += 1,
+                ByteCheck::Finished(Some(false)) => totals.1 += 1,
+                ByteCheck::Finished(None) => totals.2 += 1,
+                _ => {}
+            }
+        }
+        totals
+    }
+    pub fn finished(&self) -> usize {
+        let (a, b, c) = self.counts();
+        a + b + c
+    }
+    /// No cancellation opcode: retire the in-flight ID and never issue the tail.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+        for (_, _, state) in &mut self.rows {
+            if !matches!(state, ByteCheck::Finished(_)) {
+                *state = ByteCheck::Finished(None);
+            }
+        }
+    }
+}
 impl CompareView {
+    pub fn pair_choices(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.visible().filter_map(|line| {
+            let length = line.pair_length()?;
+            local_child(std::path::Path::new(&self.local), &line.name)?;
+            Some((line.name.as_str(), length))
+        })
+    }
+    pub fn download_choices(&self) -> impl Iterator<Item = &str> {
+        self.visible()
+            .filter(|line| {
+                line.downloadable()
+                    && local_child(std::path::Path::new(&self.local), &line.name).is_some()
+            })
+            .map(|line| line.name.as_str())
+    }
+    pub fn checking(&self) -> bool {
+        self.bytes
+            .rows
+            .iter()
+            .any(|(_, _, s)| matches!(s, ByteCheck::Pending(_)))
+    }
+
     pub fn count(&self, verdict: ptsr_model::compare::Verdict) -> usize {
         self.lines.iter().filter(|l| l.verdict == verdict).count()
     }
@@ -243,6 +217,8 @@ pub(crate) struct TransferRow {
     /// Last byte count the lane reported for this row; `None` until the
     /// transport has announced a size.
     pub progress: Option<TransferProgress>,
+    /// Bound to this transfer id, not a possibly duplicated basename.
+    download_folder: Option<std::path::PathBuf>,
 }
 
 /// Bytes and rate of one running transfer, as reported by the transport.
@@ -267,6 +243,12 @@ impl Sftp {
         self.invalidate_comparison();
     }
 
+    pub fn downloading(&self, folder: &std::path::Path, name: &str) -> bool {
+        self.transfers.iter().any(|row| {
+            row.state.active() && row.download_folder.as_deref() == Some(folder) && row.name == name
+        })
+    }
+
     /// `path` still names the previous directory during navigation and after
     /// a failed read. Never use it as the current listing in those states.
     pub fn listing_ready(&self) -> bool {
@@ -282,6 +264,7 @@ impl Sftp {
         }
         self.listing_ready()
             && self.compare_pending.is_none()
+            && self.selection_pending.is_none()
             && (self.sync_pending.is_none()
                 || self.sync_target.as_ref().is_some_and(|(target, _)| {
                     target.starts_with('/')
@@ -297,6 +280,7 @@ impl Sftp {
         let view = self.compare.as_ref()?;
         (self.listing_ready()
             && self.compare_pending.is_none()
+            && self.selection_pending.is_none()
             && self.sync_pending.is_none()
             && view.request == request
             && view.path == self.path)
@@ -308,6 +292,7 @@ impl Sftp {
     pub fn invalidate_comparison(&mut self) {
         self.compare = None;
         self.compare_pending = None;
+        self.selection_retry = None;
     }
 
     /// Forgets everything the server owned and keeps the local folder: the
@@ -388,6 +373,7 @@ impl Sftp {
                 name,
                 state,
                 progress: None,
+                download_folder: None,
             });
         }
         const MAX_ROWS: usize = 16;
@@ -587,7 +573,7 @@ pub(crate) enum DraftList {
 }
 
 pub(crate) struct Workspace {
-    tx: CommandSink,
+    tx: std::sync::Arc<CommandSink>,
     rx: Receiver<Event>,
     pub editors: Vec<crate::editor::Editor>,
     pub exchange: crate::exchange::Exchange,
@@ -660,7 +646,7 @@ const JOURNAL_LIMIT: usize = 4096;
 impl Workspace {
     pub fn new(tx: impl Into<CommandSink>, rx: Receiver<Event>) -> Self {
         Self {
-            tx: tx.into(),
+            tx: std::sync::Arc::new(tx.into()),
             rx,
             editors: Vec::new(),
             exchange: crate::exchange::Exchange::default(),
@@ -727,11 +713,11 @@ impl Workspace {
             return Err("Журнал доступен только для активного SSH-терминала".into());
         }
         std::fs::create_dir_all(&dir).map_err(|e| format!("Каталог журнала: {e}"))?;
-        let secs = std::time::SystemTime::now()
+        let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = dir.join(format!("pane-{pane}-{secs}.journal"));
+        let path = dir.join(format!("pane-{pane}-{stamp}.journal"));
         let Some(tab) = self.tab_mut(pane) else {
             return Ok(());
         };
@@ -739,6 +725,14 @@ impl Workspace {
             Ok(true) => {
                 if let Some(journal) = tab.journal.as_mut() {
                     journal.started();
+                    if !journal.is_open() {
+                        return Err(self
+                            .snapshot
+                            .settings
+                            .language
+                            .text("Не удалось начать журнал", "Could not start journal")
+                            .into());
+                    }
                 }
                 Ok(())
             }
@@ -757,7 +751,7 @@ impl Workspace {
 
     /// Whether `pane` is recording right now.
     pub fn recording(&self, pane: PaneId) -> bool {
-        self.tab(pane).is_some_and(|tab| tab.journal.is_some())
+        self.tab(pane).is_some_and(Tab::recording)
     }
     fn id(&mut self) -> u64 {
         self.next_id = self
@@ -765,6 +759,10 @@ impl Workspace {
             .checked_add(1)
             .expect("PTSR ID space exhausted");
         self.next_id
+    }
+    #[cfg(windows)]
+    pub(crate) fn export_sender(&self) -> std::sync::Weak<CommandSink> {
+        std::sync::Arc::downgrade(&self.tx)
     }
     pub fn send(&mut self, command: Command) -> bool {
         let Some(command) = self.route_mux_input(command) else {
@@ -800,11 +798,17 @@ impl Workspace {
             | Command::AnswerKeyFile { pane, .. } => Some(*pane),
             _ => None,
         };
+        let cancel = match &command {
+            Command::Interchange(Operation::Cancel { request }) => Some(*request),
+            _ => None,
+        };
+        let apply = match &command {
+            Command::Interchange(Operation::Apply { request, .. }) => Some(*request),
+            _ => None,
+        };
         let request = match &command {
             Command::Interchange(
-                Operation::Preview { request, .. }
-                | Operation::Apply { request, .. }
-                | Operation::Export { request, .. },
+                Operation::Preview { request, .. } | Operation::Export { request, .. },
             ) => Some(*request),
             _ => None,
         };
@@ -815,6 +819,12 @@ impl Workspace {
         };
         match self.tx.send(command) {
             Ok(()) => {
+                if let Some(id) = cancel {
+                    self.exchange.cancel_admitted(id);
+                }
+                if let Some(id) = apply {
+                    self.exchange.apply_submission(id, None);
+                }
                 if let Some((pane, len)) = input
                     && let Some(tab) = self.tab_mut(pane)
                 {
@@ -830,13 +840,18 @@ impl Workspace {
                 return true;
             }
             Err(SubmitError::Disconnected) => self.backend_closed(),
+            // CancelPending already shows the retry action inside the modal.
+            Err(SubmitError::Busy) if cancel.is_some() => return false,
             Err(SubmitError::Busy) => {
-                self.notice = lang
-                    .text(
-                        "Служба занята. Повторите действие.",
-                        "Backend busy. Try again.",
-                    )
-                    .into();
+                let message = lang.text(
+                    "Служба занята. Повторите действие.",
+                    "Backend busy. Try again.",
+                );
+                if let Some(id) = apply {
+                    self.exchange.apply_submission(id, Some(message));
+                    return false;
+                }
+                self.notice = message.into();
                 if let Some(request) = request {
                     // This operation never reached the backend; don't leave a modal waiting.
                     self.exchange.receive(ResultEvent::Rejected {
@@ -901,9 +916,7 @@ impl Workspace {
                 tab.stage = Stage::Failed;
                 tab.stop_journal("disconnect");
                 tab.sftp.reset_remote();
-                if let Content::Desktop(view) = &mut tab.content {
-                    *view = Default::default();
-                }
+                tab.reset_finished_desktop();
                 let pane = tab.id;
                 self.finish_session(pane);
             }
@@ -1147,6 +1160,12 @@ impl Workspace {
         })
     }
     pub fn reconnect_rdp(&mut self, pane: PaneId) {
+        self.retry_rdp(pane, None);
+    }
+    pub fn confirm_restricted_retry(&mut self, pane: PaneId, approved: &ProfileMeta) {
+        self.retry_rdp(pane, Some(approved));
+    }
+    fn retry_rdp(&mut self, pane: PaneId, approved: Option<&ProfileMeta>) {
         if self.offline
             || self.active != Some(pane)
             || !self
@@ -1166,6 +1185,7 @@ impl Workspace {
             .profiles
             .iter()
             .find(|p| p.same_destination(target))
+            .filter(|p| approved.is_none_or(|shown| shown == target && shown == *p))
             .cloned()
         else {
             self.notice = self
@@ -1182,7 +1202,18 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|t| t.id == pane) else {
             return;
         };
-        let Some(replacement) = self.queue_tab(Some(&profile), SshLogin::Standard, None) else {
+        let Content::Desktop(view) = &self.tabs[index].content else {
+            return;
+        };
+        // Only print_controls can distinguish an empty receiver from one
+        // that is disconnected and drained. Never replace either a queued
+        // or a collected job, even on a previously confirmed retry.
+        if view.print.is_some() {
+            return;
+        }
+        // Manual retries may tighten the pane policy, never relax it.
+        let mode = (approved.is_some() || view.no_drive_or_text).then_some(RdpOnce::NoDriveOrText);
+        let Some(replacement) = self.queue_tab(Some(&profile), SshLogin::Standard, mode) else {
             return;
         };
         // Replace in place only after queue acceptance. Reconnecting a closed
@@ -1243,9 +1274,56 @@ impl Workspace {
         let (cols, rows) = self.geometry;
         let mut print = None;
         let mut sound = None;
+        let mut tone = None;
+        let mut reader_requested = std::sync::Weak::new();
+        let no_drive_or_text = matches!(once, Some(RdpOnce::NoDriveOrText));
         let command = if let Some(once) = once {
             let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
             match once {
+                RdpOnce::NoDriveOrText => Command::ConnectRdpRestricted {
+                    pane,
+                    target,
+                    cols,
+                    rows,
+                },
+                RdpOnce::Reader => {
+                    let requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    reader_requested = std::sync::Arc::downgrade(&requested);
+                    Command::ConnectReaderOnce {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        requested,
+                    }
+                }
+                RdpOnce::Tone | RdpOnce::Duplex => {
+                    let (progress, updates) = std::sync::mpsc::sync_channel(3);
+                    tone = Some(Box::new(crate::rdp_view::ToneProgress {
+                        updates,
+                        samples: 0,
+                    }));
+                    if matches!(once, RdpOnce::Duplex) {
+                        let feed = ptsr_model::rdp::SoundFeed::default();
+                        sound = Some(feed.meter());
+                        Command::ConnectDuplexOnce {
+                            pane,
+                            target,
+                            cols,
+                            rows,
+                            progress,
+                            feed,
+                        }
+                    } else {
+                        Command::ConnectToneOnce {
+                            pane,
+                            target,
+                            cols,
+                            rows,
+                            progress,
+                        }
+                    }
+                }
                 RdpOnce::Print => {
                     let (job, rx) = std::sync::mpsc::sync_channel(1);
                     print = Some(crate::rdp_view::PrintJob::Waiting(rx));
@@ -1285,7 +1363,10 @@ impl Workspace {
                 let mut desktop = crate::rdp_view::Desktop::default();
                 desktop.print = print;
                 desktop.sound = sound;
-                Content::Desktop(desktop)
+                desktop.tone = tone;
+                desktop.no_drive_or_text = no_drive_or_text;
+                desktop.reader_requested = reader_requested;
+                Content::Desktop(Box::new(desktop))
             } else {
                 Content::Terminal(Box::new(crate::vt::Terminal::new(
                     cols,
@@ -1703,6 +1784,150 @@ impl Workspace {
         }
         true
     }
+    pub fn download_selection(
+        &mut self,
+        pane: PaneId,
+        comparison: u64,
+        names: Vec<String>,
+    ) -> bool {
+        let Some(tab) = self
+            .tab(pane)
+            .filter(|tab| self.active == Some(pane) && tab.connected_ssh())
+        else {
+            return false;
+        };
+        let Some(view) = tab.sftp.sync_offer(comparison) else {
+            return false;
+        };
+        let Some(folder) = tab.sftp.local.folder.as_ref() else {
+            return false;
+        };
+        if names.is_empty()
+            || names.len() > ptsr_model::MAX_ACTIVE_TRANSFERS
+            || folder.as_os_str() != std::ffi::OsStr::new(&view.local)
+            || !names.iter().all(|name| {
+                !tab.sftp.downloading(folder, name)
+                    && view.download_choices().any(|choice| choice == name)
+            })
+        {
+            return false;
+        }
+        let dir = view.path.clone();
+        let folder = folder.clone();
+        let request = self.id();
+        if !self.send(Command::DownloadSelection {
+            pane,
+            request,
+            dir,
+            folder,
+            names: names.clone(),
+        }) {
+            return false;
+        }
+        let message = self
+            .snapshot
+            .settings
+            .language
+            .text("Ожидаем ответа очереди…", "Waiting for the queue…");
+        if let Some(tab) = self.tab_mut(pane) {
+            tab.sftp.selection_pending = Some(request);
+            tab.sftp.selection_retry = Some((comparison, names));
+            tab.sftp.message = message.into();
+        }
+        true
+    }
+    pub fn check_pair(&mut self, pane: PaneId, comparison: u64, name: String) {
+        self.start_checks(pane, comparison, vec![name], false);
+    }
+    pub fn check_selection(&mut self, pane: PaneId, comparison: u64, names: Vec<String>) -> bool {
+        self.active == Some(pane) && self.start_checks(pane, comparison, names, true)
+    }
+    fn start_checks(
+        &mut self,
+        pane: PaneId,
+        comparison: u64,
+        names: Vec<String>,
+        batch: bool,
+    ) -> bool {
+        if names.is_empty() || names.len() > ByteChecks::MAX_PAIRS {
+            return false;
+        }
+        let Some(view) = self
+            .tab(pane)
+            .and_then(|t| t.sftp.sync_offer(comparison))
+            .filter(|v| !v.checking())
+        else {
+            return false;
+        };
+        let count = names.len();
+        let mut selected: std::collections::HashSet<_> = names.into_iter().collect();
+        let mut checks = ByteChecks {
+            batch,
+            ..Default::default()
+        };
+        let mut total = 0u128;
+        for (name, len) in view.pair_choices() {
+            if selected.remove(name) {
+                total += u128::from(len);
+                checks.rows.push((name.to_owned(), len, ByteCheck::Waiting));
+            }
+        }
+        if count != checks.rows.len() || (batch && total > ByteChecks::MAX_BYTES) {
+            return false;
+        }
+        self.send_next_check(pane, comparison, checks)
+    }
+    // Advance only on explicit consent or the matching completion, never on a frame tick.
+    fn send_next_check(&mut self, pane: PaneId, comparison: u64, mut checks: ByteChecks) -> bool {
+        let Some(tab) = self.tab(pane).filter(|tab| tab.connected_ssh()) else {
+            return false;
+        };
+        let Some(view) = tab.sftp.sync_offer(comparison) else {
+            return false;
+        };
+        let Some(local) = tab
+            .sftp
+            .local
+            .folder
+            .as_ref()
+            .filter(|p| p.as_os_str() == std::ffi::OsStr::new(&view.local))
+        else {
+            return false;
+        };
+        let Some((name, length, state)) = checks
+            .rows
+            .iter_mut()
+            .find(|row| row.2 == ByteCheck::Waiting)
+        else {
+            return false;
+        };
+        if !view
+            .pair_choices()
+            .any(|(n, len)| n == name && len == *length)
+        {
+            return false;
+        }
+        let pair = ptsr_model::compare::Pair {
+            path: view.path.clone(),
+            local: local.clone(),
+            name: name.clone(),
+            length: *length,
+        };
+        let request = self.id();
+        if !self.send(Command::CheckPair {
+            pane,
+            request,
+            pair,
+        }) {
+            return false;
+        }
+        *state = ByteCheck::Pending(request);
+        if let Some(view) = self.tab_mut(pane).and_then(|t| t.sftp.compare.as_mut()) {
+            view.bytes = checks;
+        }
+        true
+    }
+
     /// Sends the names the person confirmed after a comparison. Only a pane
     /// that is connected, has a finished comparison for the folder it shows
     /// and no synchronisation in flight may start one, and only names the
@@ -1783,720 +2008,6 @@ impl Workspace {
         }) {
             self.editors
                 .push(crate::editor::Editor::new(pane, doc, path));
-        }
-    }
-    pub fn event(&mut self, event: Event) {
-        match event {
-            Event::Mux { pane, epoch, reply } => self.mux_event(pane, epoch, reply),
-            Event::Editor { pane, doc, reply } => {
-                if let Some(ed) = self
-                    .editors
-                    .iter_mut()
-                    .find(|e| e.pane == pane && e.doc == doc)
-                {
-                    ed.receive(reply, self.snapshot.settings.language);
-                }
-            }
-            Event::Interchange(result) => self.exchange.receive(result),
-            Event::Layout(text) => {
-                if !self.restored {
-                    if !text.is_empty() && layout::decode(&text).is_none() {
-                        self.restored = true;
-                        self.notice = self
-                            .snapshot
-                            .settings
-                            .language
-                            .text(
-                                "Неизвестный формат раскладки. Автосохранение раскладки отключено.",
-                                "Unknown layout format. Layout autosave is disabled.",
-                            )
-                            .into();
-                        return;
-                    }
-                    self.layout_ready = true;
-                    self.layout_saved.clone_from(&text);
-                    self.restore_layout(&text);
-                }
-            }
-            Event::LayoutSaved(saved) => {
-                // The controller replies in order. Never clear a newer edit here.
-                if let Some(record) = self.layout_pending.take().filter(|_| saved) {
-                    self.layout_saved = record;
-                }
-            }
-            // Never install a proposed rule list before the store replies.
-            Event::Forwards(text) => {
-                self.forwards_pending = false;
-                self.forwards = SavedForwards::load(&text);
-            }
-            Event::ForwardsUnavailable => {
-                self.forwards_pending = false;
-                self.forwards = SavedForwards::unavailable();
-            }
-            // The saved key descriptions arrive once at startup, empty included.
-            Event::Keys(text) => self.keys = SavedKeys::load(text.as_deref()),
-            Event::SecurityOverview { request, overview } => {
-                if matches!(self.security, SecurityState::Loading(id) if id == request) {
-                    self.security = overview.map_or(SecurityState::Unavailable, |data| {
-                        // Freeze the book behind the counts, not a later selection at Confirm.
-                        let targets: Vec<_> = self.snapshot.sharing_rdp_text().cloned().collect();
-                        let stale = data.to_remote
-                            != targets
-                                .iter()
-                                .filter(|p| p.rdp_options.clipboard.to_remote)
-                                .count()
-                            || data.to_local
-                                != targets
-                                    .iter()
-                                    .filter(|p| p.rdp_options.clipboard.to_local)
-                                    .count();
-                        SecurityState::Ready {
-                            data,
-                            targets,
-                            confirming: None,
-                            stale,
-                        }
-                    });
-                }
-            }
-            Event::RdpDrivesRevoked { request, saved } => {
-                if matches!(self.security, SecurityState::Saving(id) if id == request) {
-                    self.security = if saved {
-                        SecurityState::Revoked(SecurityChange::Drives)
-                    } else {
-                        SecurityState::Refused
-                    };
-                }
-            }
-            Event::RdpTextRevoked { request, saved } => {
-                if matches!(self.security, SecurityState::Saving(id) if id == request) {
-                    self.security = if saved {
-                        SecurityState::Revoked(SecurityChange::Text)
-                    } else {
-                        SecurityState::Refused
-                    };
-                }
-            }
-            Event::Drafts(rows) => {
-                self.drafts = rows.map_or(DraftList::Unavailable, DraftList::Ready);
-            }
-            Event::DraftRecovered(saved) => {
-                let lang = self.snapshot.settings.language;
-                self.notice = if saved {
-                    lang.text(
-                        "Черновик сохранён в новом файле.",
-                        "Draft saved to a new file.",
-                    )
-                } else {
-                    lang.text(
-                        "Черновик не сохранён. Проверьте копию и выберите новое имя файла.",
-                        "Draft not saved. Check the copy and choose a new file name.",
-                    )
-                }
-                .into();
-            }
-            // Pinned certificates arrive when the security window asks and again
-            // after every revoke attempt, so the list is always the store's own.
-            Event::SshPins { rows, revoked } => {
-                self.ssh_pins_pending = false;
-                self.ssh_pins = PinnedCerts::ssh(rows);
-                self.ssh_revoked = revoked;
-            }
-            Event::RdpPinsTooLarge => {
-                self.pins_pending = false;
-                self.pins = PinnedCerts::oversized();
-            }
-            Event::RdpPins(text) => {
-                self.pins_pending = false;
-                self.pins = PinnedCerts::load(text.as_deref());
-            }
-            // The folder grant arrives only as the store's own answer; a write
-            // that was refused comes back with the unchanged value and a reason.
-            Event::RdpShare {
-                request,
-                profile,
-                root,
-                error,
-            } => {
-                self.share.accept(request, profile, root, error);
-            }
-            Event::RdpFileShare {
-                request,
-                profile,
-                path,
-                error,
-            } => {
-                if self.share.accept(request, profile, Some(path), error) {
-                    self.share.access = Some(ptsr_model::rdp::DriveAccess::SingleFile);
-                }
-            }
-            Event::RdpReadOnlyFolder {
-                request,
-                profile,
-                root,
-                error,
-            } => {
-                if self.share.accept(request, profile, Some(root), error) {
-                    self.share.access = Some(ptsr_model::rdp::DriveAccess::ReadOnlyFolder);
-                }
-            }
-            Event::RdpShareUnavailable {
-                request,
-                profile,
-                error,
-            } => {
-                self.share.unavailable(request, &profile, error);
-            }
-            Event::Snapshot(snapshot) => {
-                self.book_epoch = self.book_epoch.wrapping_add(1);
-                // Only seed Home on startup. A later book edit must not roll
-                // back newer durations or reorder tabs opened in this run.
-                if !self.ready {
-                    for (id, ms) in snapshot.recent.iter().rev() {
-                        history::push_recent(&mut self.recent, id, DURATION_LIMIT);
-                        self.durations.record(id, u128::from(*ms), DURATION_LIMIT);
-                    }
-                }
-                if let SecurityState::Ready { targets, stale, .. } = &mut self.security {
-                    *stale |= !snapshot.sharing_rdp_text().eq(targets.iter());
-                }
-                self.snapshot = snapshot;
-                self.ready = true;
-                // Deleted rows leave the multi-selection; a profile that vanished
-                // must never stay in a batch that is about to be saved.
-                let ids: std::collections::HashSet<&str> = self
-                    .snapshot
-                    .profiles
-                    .iter()
-                    .map(|p| p.id.as_str())
-                    .collect();
-                self.selection.retain(|id| ids.contains(id));
-                self.selected = self.selection.active().map(str::to_owned);
-                self.recent.retain(|id| ids.contains(id.as_str()));
-                // A live tab may outlast its profile. Never attach its duration
-                // to a new profile that happens to reuse the same ID.
-                self.sessions
-                    .retain(|_, start| ids.contains(start.profile.as_str()));
-                self.durations.retain(|id| ids.contains(id));
-            }
-            Event::Metrics { pane, state } => {
-                if let Some(tab) = self
-                    .tab_mut(pane)
-                    .filter(|tab| tab.connected_ssh() && tab.metrics.is_some())
-                {
-                    tab.metrics = Some(state);
-                }
-            }
-            Event::Notice(message) => self.notice = message,
-            Event::State {
-                pane,
-                stage,
-                message,
-            } => {
-                let mut reached_connected = false;
-                if let Some(tab) = self.tab_mut(pane).filter(|tab| {
-                    !tab.ended()
-                        && (tab.stage != Stage::Connected
-                            // RDP publishes Connecting after the old session exits.
-                            // SSH retires its transport via TransferChannelClosed.
-                            || (tab.protocol == Some(Protocol::Rdp) && stage == Stage::Connecting)
-                            || matches!(stage, Stage::Closed | Stage::Failed | Stage::Connected))
-                }) {
-                    if stage != Stage::Connected {
-                        tab.mux_reset();
-                    }
-                    // The next Connected may be rendered before its RdpScreen arrives.
-                    if stage == Stage::Connecting
-                        && let Content::Desktop(view) = &mut tab.content
-                    {
-                        if tab.stage == Stage::Connected {
-                            view.sound = None;
-                        }
-                        view.detach();
-                    }
-                    tab.stage = stage;
-                    tab.message = message;
-                    reached_connected = stage == Stage::Connected;
-                    if tab.ended() || tab.stage == Stage::Connected {
-                        tab.clear_interactive_prompt();
-                        self.challenges.retain(|c| c.pane() != pane);
-                    }
-                    if let Some(tab) = self.tab_mut(pane).filter(|tab| tab.ended()) {
-                        tab.stop_journal("disconnect");
-                        tab.sftp.reset_remote();
-                        tab.metrics = Some(ptsr_model::MetricsState::Ended);
-                        if let Content::Desktop(view) = &mut tab.content {
-                            *view = Default::default();
-                        }
-                        self.finish_session(pane);
-                    }
-                }
-                if reached_connected && let Some(session) = self.sessions.get_mut(&pane) {
-                    // Timing starts at the first real connection, not at the
-                    // request: a refused attempt teaches nothing about a session.
-                    session.since.get_or_insert_with(Instant::now);
-                }
-                if reached_connected {
-                    // Saved rules marked for auto-start ride this connection.
-                    // The transport runs one local tunnel and one SOCKS proxy
-                    // per pane, so the list yields at most one command each.
-                    for command in self.forwards.autostart(pane) {
-                        self.send(command);
-                    }
-                }
-            }
-            Event::Jump {
-                pane,
-                step,
-                gateway,
-                target,
-                fingerprint,
-            } => {
-                if self.tab(pane).is_some_and(Tab::can_authenticate)
-                    && !self.challenges.iter().any(|c| c.pane() == pane)
-                {
-                    self.challenges.push_back(Challenge::Jump {
-                        pane,
-                        step,
-                        gateway,
-                        target,
-                        fingerprint,
-                    });
-                }
-            }
-            Event::Trust {
-                name_mismatch,
-                pane,
-                host,
-                port,
-                fingerprint,
-            } => {
-                if self.tab(pane).is_some_and(Tab::can_authenticate)
-                    && !self
-                        .challenges
-                        .iter()
-                        .any(|c| matches!(c, Challenge::Trust { pane: p, .. } if *p == pane))
-                {
-                    self.challenges.push_back(Challenge::Trust {
-                        name_mismatch,
-                        pane,
-                        host,
-                        port,
-                        fingerprint,
-                    });
-                }
-            }
-            Event::Password { pane, label } => {
-                if self
-                    .tab(pane)
-                    .is_some_and(|tab| tab.can_authenticate() && tab.interactive.is_none())
-                    && !self.challenges.iter().any(|c| c.pane() == pane)
-                {
-                    self.challenges
-                        .push_back(Challenge::Password { pane, label });
-                }
-            }
-            Event::Interactive {
-                pane,
-                round,
-                title,
-                instructions,
-                fields,
-            } => {
-                self.receive_interactive(pane, round, title, instructions, fields);
-            }
-            Event::RdpScreen { pane, screen } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|tab| !tab.ended())
-                    && let Content::Desktop(view) = &mut tab.content
-                {
-                    view.attach(screen);
-                }
-            }
-            // A refused resize keeps the session alive: report it on the pane
-            // without touching `Stage`.
-            Event::RdpMessage { pane, message } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|tab| !tab.ended()) {
-                    tab.message = message;
-                }
-            }
-            Event::RdpTextAccess {
-                pane,
-                policy,
-                ready,
-            } => {
-                if let Some(tab) = self
-                    .tab_mut(pane)
-                    .filter(|tab| tab.stage == Stage::Connected)
-                    && let Content::Desktop(view) = &mut tab.content
-                {
-                    view.set_text_access(policy, ready);
-                }
-            }
-            Event::RdpDriveAccess { pane, access } => {
-                if let Some(tab) = self
-                    .tab_mut(pane)
-                    .filter(|tab| tab.stage == Stage::Connected)
-                    && let Content::Desktop(view) = &mut tab.content
-                {
-                    view.set_drive_access(access);
-                }
-            }
-            // The drive channel's own verdict, keyed by profile so the grant page
-            // can show it without asking the session again.
-            Event::RdpDrive {
-                profile,
-                folder,
-                state,
-            } => self.drive.record(profile, folder, state),
-            // Measured numbers of a live desktop: a later reading replaces an
-            // older one, and an absent value never becomes a zero.
-            Event::RdpMetrics { pane, reading } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|tab| !tab.ended())
-                    && let Content::Desktop(view) = &mut tab.content
-                {
-                    view.measure(reading);
-                }
-            }
-            Event::Bytes { pane, bytes } => {
-                if let Some(tab) = self
-                    .tab_mut(pane)
-                    .filter(|tab| tab.interactive.is_none() || tab.stage == Stage::Connected)
-                {
-                    let live = !tab.ended();
-                    if let Some(journal) = tab.journal.as_mut() {
-                        journal.output(bytes.len());
-                    }
-                    let answer = if let Some(shell) = tab.mux.shell.as_mut() {
-                        shell.process(&bytes)
-                    } else if let Some(term) = tab.term_mut() {
-                        term.process(&bytes)
-                    } else {
-                        return;
-                    };
-                    if live && !answer.is_empty() {
-                        // A primary VT query must never be redirected to the visible client.
-                        let _ = self.tx.send(Command::Input {
-                            pane,
-                            bytes: answer,
-                        });
-                    }
-                }
-            }
-            Event::Directory {
-                pane,
-                request,
-                path,
-                entries,
-            } => {
-                let lang = self.snapshot.settings.language;
-                if let Some(t) = self
-                    .tab_mut(pane)
-                    .filter(|t| t.connected_ssh() && t.sftp.waiting_branch(request))
-                {
-                    t.sftp.finish_branch(request, &path, entries, lang);
-                    return;
-                }
-                if let Some(tab) = self
-                    .tab_mut(pane)
-                    .filter(|t| t.connected_ssh() && t.sftp.pending == Some(request))
-                {
-                    tab.sftp.pending = None;
-                    tab.sftp.deadline = None;
-                    tab.sftp.address.clone_from(&path);
-                    tab.sftp.path = path;
-                    tab.sftp.entries = entries;
-                }
-            }
-            Event::DirectoryError {
-                pane,
-                request,
-                message,
-            } => {
-                let lang = self.snapshot.settings.language;
-                if let Some(t) = self
-                    .tab_mut(pane)
-                    .filter(|t| t.connected_ssh() && t.sftp.waiting_branch(request))
-                {
-                    t.sftp.branch_pending = None;
-                    t.sftp.message = if message.is_empty() {
-                        lang.text("Папка недоступна.", "Folder unavailable.").into()
-                    } else {
-                        message
-                    };
-                    return;
-                }
-                if let Some(tab) = self
-                    .tab_mut(pane)
-                    .filter(|t| t.connected_ssh() && t.sftp.pending == Some(request))
-                {
-                    tab.sftp.pending = None;
-                    tab.sftp.deadline = None;
-                    tab.sftp.list_error = if message.trim().is_empty() {
-                        lang.text("Не удалось открыть каталог.", "Could not open directory.")
-                            .into()
-                    } else {
-                        message
-                    };
-                }
-            }
-            Event::Compared {
-                pane,
-                request,
-                path,
-                local,
-                mut lines,
-                skipped,
-            } => {
-                let Some(tab) = self.tab_mut(pane) else {
-                    return;
-                };
-                // A result for a request the pane is not waiting for describes
-                // a folder it may have already left: dropping it is the only
-                // honest option, because its names are no longer shown.
-                if !tab.connected_ssh() || tab.sftp.compare_pending != Some(request) {
-                    return;
-                }
-                tab.sftp.compare_pending = None;
-                ptsr_model::compare::order(&mut lines);
-                let keep_filter = tab
-                    .sftp
-                    .compare
-                    .as_ref()
-                    .is_some_and(|c| c.only_conflicts && c.path == path && c.local == local);
-                tab.sftp.compare = Some(CompareView {
-                    request,
-                    path,
-                    local,
-                    skipped,
-                    lines,
-                    only_conflicts: keep_filter,
-                });
-            }
-            Event::CompareFailed {
-                pane,
-                request,
-                message,
-            } => {
-                let lang = self.snapshot.settings.language;
-                let Some(tab) = self.tab_mut(pane) else {
-                    return;
-                };
-                if tab.sftp.compare_pending != Some(request) {
-                    return;
-                }
-                tab.sftp.compare_pending = None;
-                // A failed refresh must not re-enable an earlier confirmation.
-                tab.sftp.compare = None;
-                tab.sftp.message = if message.trim().is_empty() {
-                    lang.text("Сравнение не удалось.", "The comparison failed.")
-                        .into()
-                } else {
-                    message
-                };
-            }
-            Event::TunnelStatus { pane, ports } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) {
-                    tab.sftp.tunnel_ports = ports;
-                }
-            }
-            Event::Synced {
-                pane,
-                request,
-                path,
-                report,
-                refused,
-            } => {
-                let lang = self.snapshot.settings.language;
-                let Some(tab) = self.tab_mut(pane) else {
-                    return;
-                };
-                // A count for a request this pane is not running describes a
-                // confirmation that is already over: it must not overwrite the
-                // answer of the run the person is actually waiting for.
-                if tab.sftp.sync_pending != Some(request) {
-                    return;
-                }
-                tab.sftp.sync_pending = None;
-                tab.sftp.sync_target = None;
-                let text = if refused.is_empty() {
-                    format!(
-                        "{}: {} {}, {} {}, {} {}",
-                        lang.text("Синхронизировано", "Synchronised"),
-                        report.files,
-                        lang.text("файлов", "files"),
-                        report.dirs,
-                        lang.text("папок", "folders"),
-                        report.bytes,
-                        lang.text("байт", "bytes")
-                    )
-                } else {
-                    // An empty file or directory still counts as a creation.
-                    let outcome = if report.files == 0 && report.dirs == 0 {
-                        lang.text("Не отправлено", "Not uploaded")
-                    } else {
-                        lang.text("Отправлено частично", "Partly uploaded")
-                    };
-                    let (name, reason) = (&refused[0].0, refused[0].1);
-                    format!(
-                        "{outcome}: {} {}, {} {}, {} {} · {} {} ({name}: {reason:?})",
-                        report.files,
-                        lang.text("файлов", "files"),
-                        report.dirs,
-                        lang.text("папок", "folders"),
-                        report.bytes,
-                        lang.text("байт", "bytes"),
-                        refused.len(),
-                        lang.text("отказов", "refused")
-                    )
-                };
-                // The listing would otherwise still show the folder as it was
-                // before the upload. A refresh replaces the comparison, because
-                // its snapshot is now out of date by definition.
-                if tab.sftp.listing_ready() && path == tab.sftp.path {
-                    self.refresh_dir(pane, path);
-                }
-                if let Some(tab) = self.tab_mut(pane) {
-                    tab.sftp.message = text;
-                }
-            }
-            Event::SyncFailed {
-                pane,
-                request,
-                message,
-            } => {
-                let lang = self.snapshot.settings.language;
-                let Some(tab) = self.tab_mut(pane) else {
-                    return;
-                };
-                if tab.sftp.sync_pending != Some(request) {
-                    return;
-                }
-                tab.sftp.sync_pending = None;
-                // A previous step (even just mkdir) may already have succeeded.
-                // Retire this snapshot, never replay the write or undo navigation.
-                if let Some((path, _)) = tab.sftp.sync_target.take()
-                    && tab.sftp.listing_ready()
-                    && tab.sftp.path == path
-                {
-                    self.refresh_dir(pane, path);
-                }
-                let Some(tab) = self.tab_mut(pane) else {
-                    return;
-                };
-                tab.sftp.message = if message.trim().is_empty() {
-                    lang.text("Синхронизация не удалась.", "The synchronisation failed.")
-                        .into()
-                } else {
-                    message
-                };
-            }
-            Event::SocksStatus { pane, port } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) {
-                    tab.sftp.socks_port = port;
-                }
-            }
-            Event::Transfer { pane, message } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) {
-                    tab.sftp.message = message;
-                }
-            }
-            #[cfg(windows)]
-            Event::DownloadTarget {
-                pane,
-                transfer,
-                local,
-            } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh())
-                    && let Some(export) = &mut tab.sftp.export
-                {
-                    export.bind(transfer, &local, &tab.sftp.transfers);
-                }
-            }
-            Event::TransferChannelClosed(pane) => {
-                if let Some(tab) = self.tab_mut(pane) {
-                    tab.sftp.retire_transfers();
-                    // The SSH worker retires the old transport before announcing
-                    // a retry. Only then may this pane accept login prompts again.
-                    if tab.connected_ssh() {
-                        // A retry reuses the pane, not the user's recording consent.
-                        tab.stop_journal("disconnect");
-                        tab.ssh_generation = tab.ssh_generation.wrapping_add(1);
-                        tab.metrics = None;
-                        tab.stage = Stage::Connecting;
-                        tab.message.clear();
-                        tab.mux_reset();
-                        // A new PTY can be connected before the next frame. Never
-                        // carry an unfinished paste or selection into that session.
-                        if let Some(term) = tab.term_mut() {
-                            term.mouse.deactivate();
-                        }
-                        let history = std::mem::take(&mut tab.sftp.transfers);
-                        tab.sftp.reset_remote();
-                        tab.sftp.transfers = history;
-                    }
-                }
-            }
-            Event::TransferUpdate {
-                pane,
-                transfer,
-                kind,
-                name,
-                state,
-            } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) {
-                    tab.sftp.apply_transfer(transfer, kind, name, state);
-                }
-            }
-            Event::TransferProgress {
-                pane,
-                transfer,
-                done,
-                total,
-                per_second,
-                eta_secs,
-            } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) {
-                    tab.sftp.apply_progress(
-                        transfer,
-                        TransferProgress {
-                            done,
-                            total,
-                            per_second,
-                            eta_secs,
-                        },
-                    );
-                }
-            }
-            Event::Deleted { pane, dir, name } => {
-                let lang = self.snapshot.settings.language;
-                let target = format!("{}/{}", dir.trim_end_matches('/'), name);
-                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) {
-                    tab.sftp.message = format!("{}: {name}", lang.text("Удалено", "Deleted"));
-                    if tab.sftp.selection.as_ref().is_some_and(|(d, n)| {
-                        (d == &dir && n.as_deref() == Some(name.as_str()))
-                            || (d == &target && n.is_none())
-                    }) {
-                        tab.sftp.selection = None;
-                    }
-                }
-                self.refresh_dir(pane, dir);
-            }
-            Event::ModeChanged {
-                pane,
-                dir,
-                name,
-                mode,
-            } => {
-                let lang = self.snapshot.settings.language;
-                let shown = ptsr_model::mode::symbolic(mode);
-                if let Some(tab) = self.tab_mut(pane).filter(|t| t.connected_ssh()) {
-                    tab.sftp.message = format!(
-                        "{} {shown} · {name} · {mode:03o}",
-                        lang.text("Права", "Mode")
-                    );
-                }
-                self.refresh_dir(pane, dir);
-            }
         }
     }
 }
@@ -2937,7 +2448,7 @@ mod tests {
         assert_eq!(ws.snapshot.settings.language, Language::Ru);
         assert_eq!(ws.snapshot.settings.sidebar_width, 280);
         assert_eq!(Theme::Light.palette().panel, 0xffffff);
-        assert_eq!(Theme::Dark.palette().panel, 0x1e1e1e);
+        assert_eq!(Theme::Dark.palette().panel, 0x18212d);
         assert_eq!(stage_name(Language::Ru, Stage::Failed), "Ошибка");
         assert_eq!(stage_name(Language::En, Stage::Failed), "Failed");
         ws.settings(Settings {
@@ -3226,6 +2737,36 @@ mod tests {
     }
 
     #[test]
+    fn book122_journal_limit_requires_a_fresh_start_and_never_resumes_on_traffic() {
+        let dir = journal_fixture("limit-fresh");
+        let (command_tx, commands) = channel();
+        let (_event_tx, event_rx) = channel();
+        let mut ws = Workspace::new(command_tx, event_rx);
+        ws.set_journal_dir(Some(dir.clone()));
+        let pane = connected_ssh_pane(&mut ws, &commands);
+        let path = dir.join("limited.journal");
+        let tab = ws.tab_mut(pane).unwrap();
+        assert!(tab.start_journal(&path, true, 1).unwrap());
+        for _ in 0..2 {
+            ws.event(Event::Bytes {
+                pane,
+                bytes: b"abc".to_vec(),
+            });
+            assert!(!ws.recording(pane));
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "ptsr-journal;1\nO 3\nX limit\n"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        ws.start_journal(pane).unwrap();
+        assert!(ws.recording(pane));
+        ws.stop_journal(pane, "user");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn consented_journal_records_counts_only_and_stops_once() {
         let dir = journal_fixture("consent");
         let (command_tx, commands) = channel();
@@ -3309,6 +2850,8 @@ mod tests {
             verdict,
             local_size: Some(1),
             remote_size: Some(2),
+            remote_file: true,
+            remote_dir: false,
         };
         // The lane answers in name order; the window shows verdict rank order.
         ws.event(Event::Compared {
@@ -3424,6 +2967,8 @@ mod tests {
                 verdict: ptsr_model::compare::Verdict::OnlyLocal,
                 local_size: Some(1),
                 remote_size: None,
+                remote_file: false,
+                remote_dir: false,
             }],
             skipped: 0,
         };
@@ -3487,6 +3032,8 @@ mod tests {
                 verdict: Verdict::OnlyLocal,
                 local_size: Some(1),
                 remote_size: None,
+                remote_file: false,
+                remote_dir: false,
             })
             .collect();
         lines[10].verdict = Verdict::Unverifiable;
@@ -3612,8 +3159,11 @@ mod tests {
                     verdict: ptsr_model::compare::Verdict::OnlyLocal,
                     local_size: None,
                     remote_size: None,
+                    remote_file: false,
+                    remote_dir: false,
                 }],
                 only_conflicts: false,
+                bytes: ByteChecks::default(),
             });
             assert!(ws.sync_local(pane, 42, vec!["folder".into()]));
             let Command::SyncLocal { request, .. } = commands.try_recv().unwrap() else {
@@ -3714,7 +3264,7 @@ mod tests {
             },
         ] {
             let (bounded, _receiver) = ptsr_model::command_queue::channel(1);
-            ws.tx = bounded.into();
+            ws.tx = std::sync::Arc::new(bounded.into());
             assert!(ws.send(Command::ListDir {
                 pane,
                 request: 77,
@@ -3737,6 +3287,7 @@ mod tests {
                 skipped: 0,
                 lines: vec![],
                 only_conflicts: false,
+                bytes: ByteChecks::default(),
             });
             remote.sync_pending = Some(42);
             remote.sync_target = Some((remote.path.clone(), 1));
@@ -3766,7 +3317,7 @@ mod tests {
             assert_eq!(remote.address, "/files");
             let retry = remote.address.clone();
             let (tx, commands) = channel();
-            ws.tx = tx.into();
+            ws.tx = std::sync::Arc::new(tx.into());
             ws.list(pane, retry);
             let Command::ListDir { request, path, .. } = commands.try_recv().unwrap() else {
                 panic!("expected retry")
@@ -3791,7 +3342,7 @@ mod tests {
         let mut ws = Workspace::new(tx, rx);
         let pane = connected_ssh_pane(&mut ws, &commands);
         let (bounded, _receiver) = ptsr_model::command_queue::channel(1);
-        ws.tx = bounded.into();
+        ws.tx = std::sync::Arc::new(bounded.into());
         assert!(ws.send(Command::ListDir {
             pane,
             request: 77,
@@ -3960,6 +3511,8 @@ mod tests {
             verdict,
             local_size: Some(1),
             remote_size: Some(2),
+            remote_file: true,
+            remote_dir: false,
         };
         ws.event(Event::Compared {
             pane,

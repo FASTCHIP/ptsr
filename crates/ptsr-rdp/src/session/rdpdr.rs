@@ -4278,4 +4278,35 @@ mod tests {
             "бит DIRECTORY_CONTROL объявлен"
         );
     }
+
+    #[test]
+    fn team11_single_file_restart_cannot_revive_old_handle() {
+        let t = Scratch::new();
+        let path = t.0.join("chosen.bin");
+        fs::write(&path, b"\x00A2\xff").unwrap();
+        fs::write(t.0.join("neighbor.bin"), b"denied").unwrap();
+
+        let mut d = Drive::single_file(path.canonicalize().unwrap(), "P:").unwrap();
+        let open =
+            |name| rdpdr::parse_file_open(&create_request(name, GENERIC_READ, FILE_OPEN)).unwrap();
+
+        let stale = d.create(&open("chosen.bin")).unwrap().0;
+        assert!(d.create(&open("neighbor.bin")).is_err());
+        assert_eq!(
+            d.read(stale, &read_body(4, 0)),
+            (STATUS_SUCCESS, b"\x00A2\xff".to_vec())
+        );
+
+        d.restart();
+
+        let fresh = d.create(&open("chosen.bin")).unwrap().0;
+        assert_eq!(
+            d.read(stale, &read_body(4, 0)),
+            (STATUS_INVALID_HANDLE, Vec::new())
+        );
+        assert_eq!(
+            d.read(fresh, &read_body(4, 0)),
+            (STATUS_SUCCESS, b"\x00A2\xff".to_vec())
+        );
+    }
 }

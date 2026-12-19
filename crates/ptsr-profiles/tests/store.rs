@@ -382,6 +382,11 @@ fn jump_credential_is_bound_to_route_and_export_refuses_before_writing() {
     let path = tmp.path().join("native.json");
     assert!(s.export_metadata_file(&path).is_err());
     assert!(!path.exists());
+    let backup = tmp.path().join("local.ptsr");
+    assert!(
+        matches!(s.export_protected_file(&backup), Err(Error::InvalidInput(reason)) if reason.contains("gateway"))
+    );
+    assert!(!backup.exists());
     drop(s);
     let path = tmp.path().join(DB);
     let mut db: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

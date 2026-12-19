@@ -26,30 +26,41 @@ def digest(path):
 
 
 def choose_format(w, menu, label):
-    w.click(menu)
+    w.profile_action(menu)
     w.choose(lambda name: name == 'File format')
-    matches = [r for r in w.command('list') if r['type'] == 'ControlType.ComboBox' and r['enabled']]
-    if len(matches) != 1:
-        raise RuntimeError('No unambiguous enabled format selector in the owned window')
-    w.command('click', matches[0]['name'], matches[0])
-    w.choose(lambda name: name == label)
-    w.click(label)
+    options = ('PTSR JSON', 'MobaXterm Bookmarks (.ini)', 'PuTTY (.reg)')
+    if menu != 'Import' or label not in options:
+        raise ValueError('unexpected QA format')
+    def opened():
+        rows = w.command('list')
+        return all(w._button(rows, option) for option in options)
+    w._activate('ComboBox', None, 'invoked')
+    qa.until(opened, 8)
+    w._activate('Button', label, 'toggled')
+    # AccessKit activation is not a pointer click; close the still-open list explicitly.
+    if not opened():
+        raise RuntimeError('format popup state changed unexpectedly')
+    w._activate('ComboBox', None, 'invoked')
+    def closed():
+        rows = w.command('list')
+        return (not any(r['type'] == 'ControlType.Button' and r['name'] in options for r in rows)
+                and w._control(rows, 'ComboBox', None))
+    qa.until(closed, 8)
 
 
 def preview(w, fmt, path, title):
     choose_format(w, 'Import', fmt)
     w.set_field('Absolute local path', str(path))
-    w.click('Preview file')
-    w.choose(lambda name: name == title)
-    return [r['name'] for r in w.command('list') if r['enabled']]
+    w.action_button('Preview file')
+    return [r['name'] for r in w.preview_rows(title) if r['enabled']]
 
 
 def apply(w, row, count):
-    w.click(row)
-    w.click('Import selected')
-    w.choose(lambda name: name == f'Added: {count}')
-    w.click('Done')
-    w.choose(lambda name: name == 'Import')
+    if row == 'Select all':
+        w.action_button(row)
+    else:
+        w.check_preview(row)
+    w.finish_import(count)
 
 
 def check(args, log, save):
@@ -105,11 +116,11 @@ def check(args, log, save):
             putty.write_bytes(b'\xff\xfe'+reg.encode('utf-16le'))
             input_hashes={p.name:digest(p) for p in (moba,putty)}
             with qa.Window(exe, home, env) as w:
-                w.choose(lambda n:n=='Язык: Русский');w.click('Язык: Русский');w.choose(lambda n:n=='Import')
+                w.switch_language()
                 before=digest(db)
                 names=preview(w,'MobaXterm Bookmarks (.ini)',moba,'Тест Moba')
                 assert 'Wrong' not in names and 'Unselected row' in names and all(forbidden not in s for s in names)
-                w.click('Тест Moba');w.click('Cancel');w.choose(lambda n:n=='Import')
+                w.check_preview('Тест Moba');w.action_button('Cancel');w.ready_main()
                 assert digest(db)==before;gate('cancel_selected_moba_preview_preserves_database')
                 preview(w,'MobaXterm Bookmarks (.ini)',moba,'Тест Moba');apply(w,'Тест Moba',1)
                 rows=profiles();assert set(rows)=={'QA Loopback','Тест Moba'}
@@ -121,7 +132,7 @@ def check(args, log, save):
                 assert rows['QA PuTTY']['password'] is None
                 assert rows['QA PuTTY']['fields']==dict(name='QA PuTTY',folder='',protocol='ssh',host='127.0.0.1',port=peer.port,username=r'QA\%USERNAME%')
                 gate('utf16le_putty_ssh_only_literal_username')
-                out=home/'native-export.json';w.click('Export');w.choose(lambda name:name=='PTSR JSON')
+                out=home/'native-export.json';w.profile_action('Export');w.choose(lambda name:name=='PTSR JSON')
                 w.set_field('Absolute local path',str(out));w.click('Save new file');w.choose(lambda n:n=='Metadata exported');w.click('Done')
                 meta=json.loads(out.read_text('utf-8'));assert set(meta)=={'format','folders','sessions'} and meta['format']=='ptsr-sessions-v1'
                 assert sorted(meta['sessions'],key=lambda r:r['name'])==sorted((r['fields'] for r in rows.values()),key=lambda r:r['name'])
@@ -130,7 +141,7 @@ def check(args, log, save):
                 unchanged=digest(db);preview(w,'PTSR JSON',out,'Тест Moba');apply(w,'Select all',0)
                 assert digest(db)==unchanged;gate('reimport_native_export_adds_no_rows')
             with qa.Window(exe,home,env) as again:
-                again.choose(lambda n:n=='Language: English');again.choose(lambda n:'QA PuTTY' in n)
+                again.ready_main();again.choose(lambda n:'QA PuTTY' in n)
                 assert set(profiles())=={'QA Loopback','Тест Moba','QA PuTTY'}
                 gate('restored_profile_after_process_restart')
             assert input_hashes=={p.name:digest(p) for p in (moba,putty)}

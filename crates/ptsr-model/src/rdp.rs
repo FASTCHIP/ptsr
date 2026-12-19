@@ -230,7 +230,57 @@ pub struct Screen(Arc<Mutex<Surface>>);
 #[derive(Default)]
 struct Surface {
     frame: Option<Frame>,
-    dirty: Option<[u16; 4]>,
+    dirty: Vec<Region>,
+}
+
+type Region = [u16; 4];
+const MAX_REGIONS: usize = 16;
+
+fn pixels([l, t, r, b]: Region) -> usize {
+    usize::from(r - l + 1) * usize::from(b - t + 1)
+}
+
+impl Surface {
+    // Merge cheap gaps, but don't send the whole screen for changes in opposite corners.
+    // Bound both the number of texture calls and their combined payload per drain.
+    fn mark(&mut self, mut area: Region, full: Region) {
+        let mut i = 0;
+        while i < self.dirty.len() {
+            let [l, t, r, b] = self.dirty[i];
+            let merged = [
+                l.min(area[0]),
+                t.min(area[1]),
+                r.max(area[2]),
+                b.max(area[3]),
+            ];
+            if merged == self.dirty[i] {
+                return;
+            }
+            // Up to 4 KiB of extra RGBA is cheaper than many tiny uploads.
+            if pixels(merged) <= pixels(area) + pixels(self.dirty[i]) + 1024 {
+                self.dirty.swap_remove(i);
+                area = merged;
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        if self.dirty.len() >= MAX_REGIONS
+            || (!self.dirty.is_empty()
+                && pixels(area) + self.dirty.iter().copied().map(pixels).sum::<usize>()
+                    >= pixels(full))
+        {
+            for [l, t, r, b] in self.dirty.drain(..) {
+                area = [
+                    l.min(area[0]),
+                    t.min(area[1]),
+                    r.max(area[2]),
+                    b.max(area[3]),
+                ];
+            }
+        }
+        self.dirty.push(area);
+    }
 }
 #[derive(Clone)]
 pub struct Frame {
@@ -257,7 +307,8 @@ impl Screen {
             height: h,
             rgba: rgba.into(),
         });
-        slot.dirty = Some([0, 0, w - 1, h - 1]);
+        slot.dirty.clear();
+        slot.dirty.push([0, 0, w - 1, h - 1]);
         true
     }
     /// Copy only changed decoder RGB, ignoring the unused high byte.
@@ -274,7 +325,7 @@ impl Screen {
             .is_none_or(|f| (f.width, f.height) != (w, h));
         if fresh {
             // Pending bounds belong to the old surface, which may have been larger.
-            slot.dirty = None;
+            slot.dirty.clear();
             slot.frame = Some(Frame {
                 width: w,
                 height: h,
@@ -306,62 +357,117 @@ impl Screen {
             }
         }
         if changed {
-            slot.dirty = Some(match slot.dirty {
-                None => bounds,
-                Some([x, y, z, q]) => [x.min(l), y.min(t), z.max(r), q.max(b)],
-            });
+            slot.mark(bounds, full);
         }
         Some(changed)
     }
     pub fn take(&self) -> Option<Frame> {
         let mut slot = self.0.lock().ok()?;
-        slot.dirty.take()?;
+        if slot.dirty.is_empty() {
+            return None;
+        }
+        slot.dirty.clear();
         slot.frame.clone()
     }
-    /// Return the desktop size, texture offset and tightly packed changed pixels.
-    pub fn take_damage(&self, texture: Option<(u16, u16)>) -> Option<Damage> {
-        let mut slot = self.0.lock().ok()?;
-        let [l, t, r, b] = slot.dirty.take()?;
-        let f = slot.frame.as_ref()?;
+    /// Drain all pending regions from the same frame before releasing the lock.
+    pub fn take_damage(&self, texture: Option<(u16, u16)>) -> Vec<Damage> {
+        let Ok(mut slot) = self.0.lock() else {
+            return Vec::new();
+        };
+        let Surface { frame, dirty } = &mut *slot;
+        let Some(f) = frame.as_ref() else {
+            return Vec::new();
+        };
+        if dirty.is_empty() {
+            return Vec::new();
+        }
         let size = (f.width, f.height);
-        if texture != Some(size) || [l, t, r, b] == [0, 0, f.width - 1, f.height - 1] {
-            return Some((size, [0, 0], f.clone()));
+        if texture != Some(size) || dirty.as_slice() == [[0, 0, f.width - 1, f.height - 1]] {
+            dirty.clear();
+            return vec![(size, [0, 0], f.clone())];
         }
-        let width = r - l + 1;
-        let height = b - t + 1;
-        let len = usize::from(width) * 4;
-        let mut buf = Vec::with_capacity(len * usize::from(height));
-        for y in t..=b {
-            let off = (usize::from(y) * usize::from(f.width) + usize::from(l)) * 4;
-            buf.extend_from_slice(&f.rgba[off..off + len]);
-        }
-        Some((
-            size,
-            [usize::from(l), usize::from(t)],
-            Frame {
-                width,
-                height,
-                rgba: buf.into(),
-            },
-        ))
+        dirty
+            .drain(..)
+            .map(|[l, t, r, b]| {
+                let width = r - l + 1;
+                let height = b - t + 1;
+                let len = usize::from(width) * 4;
+                let mut buf = Vec::with_capacity(len * usize::from(height));
+                for y in t..=b {
+                    let off = (usize::from(y) * usize::from(f.width) + usize::from(l)) * 4;
+                    buf.extend_from_slice(&f.rgba[off..off + len]);
+                }
+                (
+                    size,
+                    [usize::from(l), usize::from(t)],
+                    Frame {
+                        width,
+                        height,
+                        rgba: buf.into(),
+                    },
+                )
+            })
+            .collect()
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn rdp131_bounded_bursts_match_every_pixel_after_resize_and_full_drain() {
+        let screen = Screen::default();
+        let (w, h) = (512usize, 256usize);
+        let mut source = vec![255; w * h * 4];
+        let size = Some((w as u16, h as u16));
+        assert!(screen.update(512, 256, &source));
+        let mut receiver = screen.take().unwrap().rgba;
+        for batch in 1..=42 {
+            for k in 0..batch {
+                let x = (k * 181 + batch * 71) % w;
+                let y = (k * 73 + batch * 89) % h;
+                source[(y * w + x) * 4] ^= 127;
+                let (x, y) = (x as u16, y as u16);
+                assert_eq!(screen.paint(512, 256, &source, [x, y, x, y]), Some(true));
+            }
+            let changes = screen.take_damage(size);
+            assert!(!changes.is_empty() && changes.len() <= 16);
+            assert!(changes.iter().map(|d| d.2.rgba.len()).sum::<usize>() <= source.len());
+            for (dim, [x, y], f) in changes {
+                assert_eq!(Some(dim), size);
+                for (row, data) in f.rgba.chunks_exact(usize::from(f.width) * 4).enumerate() {
+                    let start = ((row + y) * w + x) * 4;
+                    receiver[start..start + data.len()].copy_from_slice(data);
+                }
+            }
+            assert!(receiver.as_ref() == source);
+            assert!(screen.take().is_none());
+        }
+        source[0] = 1;
+        source[4 * w * h - 4] = 2;
+        for r in [[0, 0, 0, 0], [511, 255, 511, 255]] {
+            assert_eq!(screen.paint(512, 256, &source, r), Some(true));
+        }
+        assert!(screen.take().unwrap().rgba.as_ref() == source);
+        assert!(screen.take_damage(size).is_empty());
+        screen.paint(256, 512, &source, [0, 0, 0, 0]).unwrap();
+        screen.paint(512, 256, &source, [0, 0, 0, 0]).unwrap();
+        let changes = screen.take_damage(size);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].2.rgba.as_ref() == source);
+    }
+    #[test]
     fn burst_merges_tiles_and_resize_forces_full_refresh() {
         let s = Screen::default();
         let mut src = [0; 48];
         let size = Some((4, 3));
         assert_eq!(s.paint(4, 3, &src, [2, 1, 2, 1]), Some(true));
-        assert_eq!(s.take_damage(None).unwrap().2.rgba.len(), 48);
+        assert_eq!(s.take_damage(None).pop().unwrap().2.rgba.len(), 48);
         src[20] = 55;
         src[44] = 87;
         for a in [[1, 1, 1, 1], [3, 2, 3, 2]] {
             assert_eq!(s.paint(4, 3, &src, a), Some(true));
         }
-        let (_, offset, f) = s.take_damage(size).unwrap();
+        let (_, offset, f) = s.take_damage(size).pop().unwrap();
         assert_eq!(offset, [1, 1]);
         assert_eq!((f.width, f.height), (3, 2));
         assert_eq!((f.rgba[0], f.rgba[20], f.rgba[23]), (55, 87, 255));
@@ -369,7 +475,7 @@ mod tests {
         src[47] = 18;
         assert_eq!(s.paint(4, 3, &src, [3, 2, 3, 2]), Some(false));
         assert_eq!(s.paint(3, 4, &src, [0, 0, 0, 0]), Some(true));
-        assert_eq!(s.take_damage(size).unwrap().2.rgba[44], 87);
+        assert_eq!(s.take_damage(size).pop().unwrap().2.rgba[44], 87);
     }
     #[test]
     fn only_latest_complete_frame_is_retained_and_no_debug_leak() {

@@ -28,13 +28,14 @@ pub enum CursorBlink {
     Off,
 }
 
-/// Mirror of the application theme; the caller translates it.
+/// Application themes plus an optional terminal-only classic palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Theme {
     #[default]
     Light,
     Dark,
     BlackGreen,
+    ClassicBlack,
 }
 
 /// A fully specified appearance for one or all sessions.
@@ -155,6 +156,19 @@ impl SessionStyle {
             .theme = Some(theme);
     }
 
+    pub fn theme_override(&self) -> Option<Theme> {
+        self.overrides.and_then(|options| options.theme)
+    }
+
+    pub fn follow_theme(&mut self) {
+        if let Some(options) = &mut self.overrides {
+            options.theme = None;
+            if *options == PartialAppearance::default() {
+                self.reset();
+            }
+        }
+    }
+
     pub fn set_copy_on_select(&mut self, value: bool) {
         self.overrides
             .get_or_insert_with(PartialAppearance::default)
@@ -163,10 +177,16 @@ impl SessionStyle {
 
     /// The effective appearance for rendering.
     pub fn resolved(&self) -> Appearance {
-        match self.overrides {
-            None => self.base,
-            Some(partial) => partial.apply(self.base),
-        }
+        self.resolved_with_copy(self.base.copy_on_select)
+    }
+
+    /// Inherit the current copy policy without rebasing the session's visual settings.
+    pub fn resolved_with_copy(&self, copy_on_select: bool) -> Appearance {
+        let base = Appearance {
+            copy_on_select,
+            ..self.base
+        };
+        self.overrides.map_or(base, |partial| partial.apply(base))
     }
 
     /// Drops every override; `resolved()` equals the base again.
@@ -188,6 +208,33 @@ pub fn colour_ok(value: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_copy_policy_only_replaces_the_inherited_value() {
+        let mut style = SessionStyle::new(Appearance::default());
+        style.set_font_size(20).unwrap();
+        style.set_cursor(CursorShape::Beam);
+        style.set_blink(CursorBlink::Off);
+        style.set_theme(Theme::Dark);
+        let original = style.resolved();
+        for copy_on_select in [false, true] {
+            assert_eq!(
+                style.resolved_with_copy(copy_on_select),
+                Appearance {
+                    copy_on_select,
+                    ..original
+                }
+            );
+            assert_eq!(style.resolved(), original);
+        }
+        for explicit in [false, true] {
+            style.set_copy_on_select(explicit);
+            assert_eq!(style.resolved_with_copy(!explicit).copy_on_select, explicit);
+        }
+        style.reset();
+        assert!(!style.resolved_with_copy(false).copy_on_select);
+        assert_eq!(style.resolved(), Appearance::default());
+    }
 
     #[test]
     fn default_appearance_is_valid() {

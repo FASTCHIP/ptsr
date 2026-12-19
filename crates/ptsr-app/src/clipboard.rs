@@ -20,6 +20,7 @@ pub(crate) trait Local {
 
 /// Удалённая сторона канала: то, что умеет предлагать и отдавать текст.
 pub(crate) trait Peer {
+    fn withdraw(&mut self);
     fn offer(&mut self, text: &str) -> Offered;
     fn take(&mut self) -> Option<String>;
 }
@@ -33,7 +34,7 @@ pub(crate) enum Offered {
     Queued,
     /// Политика или размер не позволили отправку.
     Refused(String),
-    /// Канала нет: направление выключено или сеанс закрыт.
+    /// Канал недоступен или не удалось отправить объявление.
     Unavailable,
 }
 
@@ -44,8 +45,10 @@ pub(crate) struct Bridge {
     last: Option<String>,
     /// Последний отказ: сообщение владельцу показывается один раз.
     refusal: Option<String>,
+    /// В панели одна строка состояния. До её чтения храним оба направления.
     notice: Option<String>,
-    /// Отказ записи в локальный буфер уже показан: повторять его незачем.
+    write_notice: bool,
+    /// Первый отказ записи уже зарегистрирован в этом сеансе.
     write_failed: bool,
     /// Текст, положенный в локальный буфер из сеанса: обратно его не предлагаем.
     echo: Option<String>,
@@ -59,6 +62,7 @@ impl Bridge {
             last: None,
             refusal: None,
             notice: None,
+            write_notice: false,
             write_failed: false,
             echo: None,
             next_read: None,
@@ -67,7 +71,12 @@ impl Bridge {
 
     /// Забирает сообщение для владельца, если оно есть. Один раз.
     pub(crate) fn take_notice(&mut self) -> Option<String> {
-        self.notice.take()
+        const WRITE: &str = "Не удалось записать текст из удалённого сеанса в буфер обмена.";
+        match (std::mem::take(&mut self.write_notice), self.notice.take()) {
+            (true, Some(send)) => Some(format!("{WRITE} {send}")),
+            (true, None) => Some(WRITE.to_owned()),
+            (false, send) => send,
+        }
     }
 
     /// Один шаг: принятое отдаём в буфер, локальное предлагаем удалённой стороне.
@@ -83,11 +92,13 @@ impl Bridge {
                 // Буфер отдаст этот текст при следующем чтении: помечаем его,
                 // чтобы не отправить эхо обратно в сеанс.
                 self.echo = Some(text);
+                self.last = None;
+                peer.withdraw();
             } else if !self.write_failed {
                 // Один отказ записи на сеанс: иначе каждое новое входящее сообщение
                 // повторяло бы одно и то же владельцу.
                 self.write_failed = true;
-                self.notify("Не удалось записать текст из удалённого сеанса в буфер обмена.");
+                self.write_notice = true;
             }
         }
         if !self.policy.to_remote {
@@ -100,7 +111,14 @@ impl Bridge {
         let Some(text) = local.read() else {
             return;
         };
-        if text.is_empty() || self.last.as_deref() == Some(text.as_str()) {
+        if text.is_empty() {
+            // В отличие от ошибки чтения, пустая строка прерывает повтор.
+            // Не отправляем её и сохраняем защиту от эха из сеанса.
+            self.last = None;
+            peer.withdraw();
+            return;
+        }
+        if self.last.as_deref() == Some(text.as_str()) {
             return;
         }
         if self.echo.as_deref() == Some(text.as_str()) {
@@ -111,6 +129,7 @@ impl Bridge {
         match peer.offer(&text) {
             Offered::Sent | Offered::Queued => {
                 self.last = Some(text);
+                self.echo = None;
                 self.refusal = None;
             }
             Offered::Refused(reason) => {
@@ -123,7 +142,11 @@ impl Bridge {
                     self.refusal = Some(reason);
                 }
             }
-            Offered::Unavailable => {}
+            Offered::Unavailable => {
+                // Замена могла снять прежнее предложение до ошибки объявления.
+                // Разрешаем повтор любой копии, не снимая защиту от эха.
+                self.last = None;
+            }
         }
     }
 
@@ -199,9 +222,14 @@ mod tests {
         offered: Vec<String>,
         answers: Vec<Offered>,
         incoming: Vec<String>,
+        withdrawals: usize,
     }
 
     impl Peer for FakePeer {
+        fn withdraw(&mut self) {
+            self.withdrawals += 1;
+        }
+
         fn offer(&mut self, text: &str) -> Offered {
             self.offered.push(text.to_owned());
             self.answers.pop().unwrap_or(Offered::Sent)
@@ -264,6 +292,81 @@ mod tests {
         bridge.pump(&mut peer, &mut local, at(2000));
         bridge.pump(&mut peer, &mut local, at(3000));
         assert_eq!(peer.offered, vec!["строка".to_owned()]);
+    }
+
+    #[test]
+    fn only_a_confirmed_replacement_withdraws_the_local_offer() {
+        let mut bridge = Bridge::new(both());
+        let mut peer = FakePeer::default();
+        let mut local = FakeLocal {
+            text: Some("L".into()),
+            ..FakeLocal::default()
+        };
+        let now = Instant::now();
+        bridge.pump(&mut peer, &mut local, now);
+        assert_eq!(peer.offered, ["L"]);
+        local.fails = true;
+        peer.incoming.push("R".into());
+        bridge.pump(&mut peer, &mut local, now);
+        assert_eq!(peer.withdrawals, 0);
+        assert!(local.writes.is_empty());
+        local.fails = false;
+        peer.incoming.push("R".into());
+        bridge.pump(&mut peer, &mut local, now);
+        assert_eq!(peer.withdrawals, 1);
+        assert_eq!(local.writes, ["R"]);
+        assert_eq!(local.reads, 1);
+        local.text = Some("R".into());
+        bridge.pump(&mut peer, &mut local, now + POLL);
+        assert_eq!(peer.offered, ["L"]);
+        local.text = Some("L".into());
+        bridge.pump(&mut peer, &mut local, now + POLL * 2);
+        assert_eq!(peer.offered, ["L", "L"]);
+        local.text = None;
+        bridge.pump(&mut peer, &mut local, now + POLL * 3);
+        assert_eq!(peer.withdrawals, 1);
+        local.text = Some(String::new());
+        bridge.pump(&mut peer, &mut local, now + POLL * 4);
+        assert_eq!(peer.withdrawals, 2);
+        assert_eq!(peer.offered, ["L", "L"]);
+    }
+
+    #[test]
+    fn only_observed_empty_text_allows_the_same_local_offer_again() {
+        let mut bridge = Bridge::new(both());
+        let mut local = FakeLocal::default();
+        let mut peer = FakePeer::default();
+        let mut now = Instant::now();
+        for (text, offers) in [
+            (Some("А"), 1),
+            (None, 1),
+            (Some("А"), 1),
+            (Some(""), 1),
+            (Some("А"), 2),
+            (Some("А"), 2),
+        ] {
+            local.text = text.map(str::to_owned);
+            bridge.pump(&mut peer, &mut local, now);
+            assert_eq!(peer.offered.len(), offers);
+            now += POLL;
+        }
+        assert_eq!(peer.offered, ["А", "А"]);
+    }
+
+    #[test]
+    fn empty_text_does_not_remove_remote_echo_protection() {
+        let mut bridge = Bridge::new(both());
+        let mut local = FakeLocal::default();
+        let mut peer = FakePeer::default();
+        peer.incoming.push("Б".to_owned());
+        let mut now = Instant::now();
+        for text in ["Б", "", "Б", "В"] {
+            local.text = Some(text.to_owned());
+            bridge.pump(&mut peer, &mut local, now);
+            now += POLL;
+        }
+        assert_eq!(local.writes, ["Б"]);
+        assert_eq!(peer.offered, ["В"]);
     }
 
     #[test]
@@ -364,6 +467,39 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_clipboard_failures_report_both_directions_once() {
+        let mut bridge = Bridge::new(both());
+        let mut local = FakeLocal {
+            text: Some("local-sample".into()),
+            fails: true,
+            ..FakeLocal::default()
+        };
+        let mut peer = FakePeer {
+            incoming: vec!["remote-sample".into(), "second".into()],
+            answers: vec![Offered::Refused("текст больше лимита".into())],
+            ..FakePeer::default()
+        };
+        bridge.pump(&mut peer, &mut local, at(0));
+        let note = bridge.take_notice().unwrap();
+        assert!(note.contains("записать"));
+        assert!(note.contains("текст больше лимита"), "missing send refusal");
+        assert!(!note.contains("sample"));
+        assert!(bridge.take_notice().is_none());
+        bridge.pump(&mut peer, &mut local, at(1000));
+        assert!(bridge.take_notice().is_none());
+        assert_eq!(peer.offered, ["local-sample"]);
+        assert!(local.writes.is_empty());
+
+        local.fails = false;
+        local.text = Some("retry".into());
+        peer.incoming.push("recovered".into());
+        bridge.pump(&mut peer, &mut local, at(2000));
+        assert_eq!(local.writes, ["recovered"]);
+        assert_eq!(peer.offered, ["local-sample", "retry"]);
+        assert!(bridge.take_notice().is_none());
+    }
+
+    #[test]
     fn a_failing_local_write_is_reported_once() {
         let mut bridge = Bridge::new(both());
         let mut local = FakeLocal {
@@ -412,6 +548,24 @@ mod tests {
         bridge.pump(&mut peer, &mut local, at(2000));
         assert_eq!(peer.offered, vec!["до готовности".to_owned()]);
         assert_eq!(bridge.take_notice(), None);
+    }
+
+    #[test]
+    fn unavailable_replacement_allows_the_previous_text_to_be_copied_again() {
+        for first in [Offered::Sent, Offered::Queued] {
+            let mut bridge = Bridge::new(both());
+            let mut local = FakeLocal::default();
+            let mut peer = FakePeer {
+                answers: vec![Offered::Unavailable, first],
+                ..FakePeer::default()
+            };
+            for (step, text) in ["A", "B", "A", "A"].into_iter().enumerate() {
+                local.text = Some(text.to_owned());
+                bridge.pump(&mut peer, &mut local, at(step as u64 * 1000));
+                assert_eq!(bridge.take_notice(), None);
+            }
+            assert_eq!(peer.offered, ["A", "B", "A"]);
+        }
     }
 
     #[test]
@@ -468,8 +622,21 @@ mod tests {
             peer.offered
         );
         // Новый текст пользователя по-прежнему уходит.
+        peer.answers.push(Offered::Queued);
         local.text = Some("своё".to_owned());
         bridge.pump(&mut peer, &mut local, at(2000));
         assert_eq!(peer.offered, vec!["своё".to_owned()]);
+        // После другого локального текста прежняя строка уже не эхо.
+        local.text = Some("из сеанса".into());
+        bridge.pump(&mut peer, &mut local, at(3000));
+        bridge.pump(&mut peer, &mut local, at(4000));
+        assert_eq!(peer.offered, ["своё", "из сеанса"]);
+        // И наоборот: новое удалённое содержимое сменило локальное.
+        peer.incoming.push("другое".into());
+        bridge.pump(&mut peer, &mut local, at(5000));
+        assert_eq!(local.text.as_deref(), Some("другое"));
+        local.text = Some("из сеанса".into());
+        bridge.pump(&mut peer, &mut local, at(6000));
+        assert_eq!(peer.offered, ["своё", "из сеанса", "из сеанса"]);
     }
 }

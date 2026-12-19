@@ -96,6 +96,10 @@ pub fn opening(c: &Command) -> Option<PaneId> {
         | Command::Connect { pane, .. }
         | Command::ConnectChecked { pane, .. }
         | Command::ConnectPrintOnce { pane, .. }
+        | Command::ConnectRdpRestricted { pane, .. }
+        | Command::ConnectReaderOnce { pane, .. }
+        | Command::ConnectToneOnce { pane, .. }
+        | Command::ConnectDuplexOnce { pane, .. }
         | Command::ConnectSoundOnce { pane, .. }
         | Command::ConnectAgent { pane, .. }
         | Command::ConnectInteractive { pane, .. } => Some(*pane),
@@ -128,6 +132,9 @@ fn target(c: &Command) -> Option<PaneId> {
         | Command::ForgetText { pane, .. }
         | Command::Upload { pane, .. }
         | Command::Download { pane, .. }
+        | Command::ExportFile { pane, .. }
+        | Command::DownloadFolder { pane, .. }
+        | Command::DownloadSelection { pane, .. }
         | Command::PauseTransfer { pane, .. }
         | Command::CancelTransfer { pane, .. }
         | Command::Delete { pane, .. } => Some(*pane),

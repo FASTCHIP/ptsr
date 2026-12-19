@@ -168,8 +168,8 @@ impl Store {
         Ok(self.draft_inventory()?.protected)
     }
 
-    /// The desktop submits the displayed name, not a row number or a path.
-    pub fn recover_draft(&self, name: &str, destination: &Path) -> Result<()> {
+    // Refuse ambiguous destinations before probing any parent directory.
+    fn recovery_parent(destination: &Path) -> Result<&Path> {
         if !ptsr_model::draft_destination(destination) {
             return Err(Error::InvalidInput("destination"));
         }
@@ -186,19 +186,30 @@ impl Store {
                 }
             }
         }
+        Ok(parent)
+    }
+
+    /// The desktop submits the displayed name, not a row number or a path.
+    pub fn recover_draft(&self, name: &str, destination: &Path) -> Result<()> {
+        let parent = Self::recovery_parent(destination)?;
         // Never place plaintext back into this profile or replace an existing file.
         if parent.canonicalize()?.starts_with(&self.root)
             || !matches!(fs::symlink_metadata(destination), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         {
             return Err(Error::InvalidInput("destination"));
         }
-        let source = Self::list_editor_copies(&self.root)?
-            .into_iter()
-            .find(|p| {
-                p.extension().is_some_and(|ext| ext == "dpapi")
-                    && p.file_name().and_then(|s| s.to_str()) == Some(name)
-            })
-            .ok_or(Error::NotFound)?;
+        // Keep only the selected path, but propagate even errors after the match.
+        let mut source = None;
+        Self::visit_editor_copies(&self.root, |p| {
+            if source.is_none()
+                && p.extension().is_some_and(|ext| ext == "dpapi")
+                && p.file_name().and_then(|s| s.to_str()) == Some(name)
+            {
+                source = Some(p);
+            }
+            Ok(())
+        })?;
+        let source = source.ok_or(Error::NotFound)?;
         Self::recover_editor_copy(&source, destination)
     }
 
@@ -226,6 +237,7 @@ impl Store {
         {
             return Err(Error::InvalidInput("draft paths"));
         }
+        let parent = Self::recovery_parent(destination)?;
         let meta = fs::symlink_metadata(source)?;
         if !meta.is_file() || storage::reparse(&meta) || meta.len() > (MAX + 8192) as u64 {
             return Err(Error::InvalidStore);
@@ -235,14 +247,71 @@ impl Store {
         if plain.len() > MAX {
             return Err(Error::Limit);
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(
-            destination
-                .parent()
-                .ok_or(Error::InvalidInput("destination"))?,
-        )?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(&plain)?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(destination).map_err(|e| e.error)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_destination_checked_before_opening_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("missing.dpapi");
+        let parent = tmp.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let invalid = parent.join("..").join("out.txt");
+        assert!(matches!(
+            Store::recover_editor_copy(&source, &invalid),
+            Err(Error::InvalidInput("destination"))
+        ));
+        let output = parent.join("out.txt");
+        assert!(Store::recover_editor_copy(&source, &output).is_err());
+        fs::write(&source, seal(b"draft").unwrap()).unwrap();
+        assert!(Store::recover_editor_copy(&source, &invalid).is_err());
+        assert!(!tmp.path().join("out.txt").exists());
+        Store::recover_editor_copy(&source, &output).unwrap();
+        assert_eq!(fs::read(output).unwrap(), b"draft");
+    }
+
+    #[test]
+    fn recover_draft_requires_the_exact_protected_name_after_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let destination = tmp.path().join("new.txt");
+        let store = Store::open(&profile).unwrap();
+        let dir = profile.join("editor-recovery");
+        let selected = dir.join("draft-A.dpapi");
+        let neighbor = dir.join("draft-AA.dpapi");
+        fs::rename(store.save_editor_recovery(b"neighbor").unwrap(), &neighbor).unwrap();
+        fs::rename(store.save_editor_recovery(b"selected").unwrap(), &selected).unwrap();
+        fs::write(dir.join("draft-A.txt"), b"legacy").unwrap();
+        drop(store);
+
+        let store = Store::open(&profile).unwrap();
+        for name in [
+            "draft-a.dpapi",
+            "draft-A.txt",
+            "draft-A",
+            "../draft-A.dpapi",
+        ] {
+            assert!(matches!(
+                store.recover_draft(name, &destination),
+                Err(Error::NotFound)
+            ));
+            assert!(!destination.exists());
+        }
+        store.recover_draft("draft-A.dpapi", &destination).unwrap();
+        assert!(store.recover_draft("draft-AA.dpapi", &destination).is_err());
+        assert_eq!(fs::read(destination).unwrap(), b"selected");
+        assert_eq!(
+            store.protected_drafts().unwrap(),
+            ["draft-A.dpapi", "draft-AA.dpapi"]
+        );
     }
 }

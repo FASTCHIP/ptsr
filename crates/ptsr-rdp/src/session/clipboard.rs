@@ -29,6 +29,11 @@ impl Cliprdr {
         self.inner.stop_text();
     }
 
+    /// Снять предложение локального текста, не отключая обмен.
+    pub fn withdraw(&mut self) {
+        self.inner.withdraw();
+    }
+
     pub fn channel(&self) -> &clipboard::Channel {
         &self.inner
     }
@@ -167,6 +172,38 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn withdrawing_local_text_preserves_the_pending_remote_reply() {
+        let mut handler = Cliprdr::new(both());
+        handler.offer("L").unwrap();
+        handler.process(&clipboard::monitor_ready()).unwrap();
+        let request = clipboard::format_data_request(clipboard::FORMAT_TEXT);
+        let check = |handler: &mut Cliprdr, expected: &[u8]| {
+            let out = handler.process(&request).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(bytes(&out[0]), expected);
+        };
+        check(&mut handler, &[5, 0, 1, 0, 2, 0, 0, 0, 76, 0]);
+        let list = clipboard::format_list(&[clipboard::FORMAT_TEXT]);
+        let replies = handler.process(&list).unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(bytes(&replies[1]), request);
+        assert!(handler.channel().awaiting_reply());
+        handler.withdraw();
+        handler.withdraw();
+        assert!(handler.announce().is_empty());
+        check(&mut handler, &[5, 0, 2, 0, 0, 0, 0, 0]);
+        assert!(handler.channel().awaiting_reply());
+        let response = clipboard::format_data_response(true, &[82, 0]);
+        handler.process(&response).unwrap();
+        assert_eq!(handler.take_incoming().as_deref(), Some("R"));
+        handler.process(&response).unwrap();
+        assert_eq!(handler.take_incoming(), None);
+        handler.offer("M").unwrap();
+        assert_eq!(handler.announce(), vec![list]);
+        check(&mut handler, &[5, 0, 1, 0, 2, 0, 0, 0, 77, 0]);
     }
 
     #[test]
@@ -515,5 +552,50 @@ mod tests {
         assert!(handler.process(&server).unwrap().is_empty());
         let mut off = Cliprdr::new(Policy::default());
         assert!(off.process(&server).unwrap().is_empty());
+    }
+
+    #[test]
+    fn team11_text_stays_revoked_on_repeated_monitor_ready() {
+        let mut handler = Cliprdr::new(both());
+        let ready = clipboard::monitor_ready();
+        let list = clipboard::format_list(&[clipboard::FORMAT_TEXT]);
+        let request = clipboard::format_data_request(clipboard::FORMAT_TEXT);
+        let reply = clipboard::format_data_response(true, &[82, 0]);
+
+        handler.offer("before-revoke").unwrap();
+        handler.process(&ready).unwrap();
+        assert!(!handler.announce().is_empty());
+        handler.process(&list).unwrap();
+        assert!(handler.channel().awaiting_reply());
+
+        handler.stop_text();
+        assert!(!handler.channel().awaiting_reply());
+
+        for fresh in ["after-ready-one", "after-ready-two"] {
+            handler.process(&ready).unwrap();
+            assert!(!handler.channel().awaiting_reply());
+            assert!(handler.announce().is_empty());
+
+            let old = handler.process(&request).unwrap();
+            assert_eq!(old.len(), 1);
+            assert_eq!(bytes(&old[0]), clipboard::format_data_response(false, &[]));
+
+            assert!(handler.offer(fresh).is_err());
+            assert!(handler.announce().is_empty());
+            let new = handler.process(&request).unwrap();
+            assert_eq!(new.len(), 1);
+            assert_eq!(bytes(&new[0]), clipboard::format_data_response(false, &[]));
+
+            handler.process(&reply).unwrap();
+            assert!(handler.take_incoming().is_none());
+
+            let rejected = handler.process(&list).unwrap();
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(bytes(&rejected[0]), clipboard::format_list_response(false));
+            assert!(!handler.channel().awaiting_reply());
+
+            handler.process(&reply).unwrap();
+            assert!(handler.take_incoming().is_none());
+        }
     }
 }

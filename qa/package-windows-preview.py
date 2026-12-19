@@ -59,21 +59,36 @@ def bundled_font_notices(members):
         members['notices/Cantarell/'+name]=(root/name).read_bytes()
     return {'name':'Cantarell','version':'0.311','license':'OFL-1.1','copyright':'Copyright 2019 The Cantarell Project Authors','font_sha256':expected,'notice':'notices/Cantarell/LICENSE-OFL-1.1.txt','source':'notices/Cantarell/SOURCE.md'}
 
+def publish_notice(disk, data):
+    """Publish complete bytes only, without replacing another writer's blob."""
+    with tempfile.TemporaryDirectory(dir=disk.parent) as tmp:
+        staged = Path(tmp) / 'notice'
+        staged.write_bytes(data)
+        try:
+            if os.name == 'nt':
+                # Windows rename fails if the destination already exists.
+                staged.rename(disk)
+            else:
+                # POSIX rename would overwrite an existing entry.
+                os.link(staged, disk)
+        except FileExistsError:
+            if disk.read_bytes() != data:
+                raise ValueError(f'conflicting cached notice: {disk.name}')
+
 def original_notices(args,rows,locks,members):
     pins=json.loads((ROOT/'qa/windows-notice-sources.json').read_text('utf-8')); cache_dir=args.cache;cache_dir.mkdir(parents=True,exist_ok=True)
     @functools.lru_cache(maxsize=256)
     def upstream(repo,revision,name,blob):
         assert re.fullmatch(r'[\w.-]+/[\w.-]+',repo) and re.fullmatch(r'[a-f0-9]{40}',revision) and re.fullmatch(r'[a-f0-9]{40}',blob) and '/' not in name
         src='https://raw.githubusercontent.com/'+repo+'/'+revision+'/'+name;disk=cache_dir/(blob+'.txt')
-        if disk.exists():b=disk.read_bytes()
+        cached = disk.exists()
+        if cached:b=disk.read_bytes()
         else:
             net=build_opener(ProxyHandler({}));with_timeout=net.open(Request(src,headers={'User-Agent':'PTSR pinned source notices'}),timeout=14)
             with with_timeout:b=with_timeout.read(1024*1024)
         assert b and hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()==blob,(repo,revision,name)
-        # Avoid concurrent cache truncation for shared blobs.
-        if not disk.exists():
-            with tempfile.NamedTemporaryFile(dir=cache_dir,delete=False) as t:t.write(b);tmp=t.name
-            os.replace(tmp,disk)
+        if not cached:
+            publish_notice(disk, b)
         return src,b
     def one(spec):
         name,ver=spec;prefix=f'{name}-{ver}';candidates=sorted((args.cargo_home/'registry/cache').glob('*/'+prefix+'.crate'))
@@ -360,10 +375,29 @@ def cantarell_evidence(index,members,manifest):
         assert any(line.endswith('  '+name) and SHA256.fullmatch(line.split('  ',1)[0]) for line in lines),('Cantarell notice missing from FILES.sha256',name)
     return {'cantarell_notice_indexed':True,'cantarell_font_sha256_pinned':True,'cantarell_ofl_text_verified':True,'cantarell_manifest_covered':True}
 
+def revision_number(revision):
+    """Desktop previews require all r5 checks, regardless of their build number."""
+    assert isinstance(revision,str) and re.fullmatch(r'(?:preview-r[1-9][0-9]*|desktop-preview[.][1-9][0-9]*(?:-dev)?)',revision),'invalid release revision'
+    return 5 if revision.startswith('desktop-preview.') else int(revision.removeprefix('preview-r'))
+
+def check_preview_guide(data, label):
+    """Check the bytes being shipped, not a second read of the source file."""
+    text = data.decode('utf-8')
+    expected = f'Проверка версии: `PTSR.exe --version`. Ожидается `{label}`.'
+    instructions = [line for line in text.splitlines()
+                    if line.lstrip().startswith('Проверка версии:') or '--version' in line]
+    if '\x00' in text or instructions != [expected]:
+        raise ValueError('README-ru.md version instruction mismatch')
+
+def archive_evidence(revision, members):
+    if revision_number(revision) < 5:
+        return {}
+    index = json.loads(members['NOTICE-INDEX.json'])
+    return {'cantarell': cantarell_evidence(index, members, members['FILES.sha256'])}
+
 def release_evidence(revision,args,exe_hash):
     """Select the mandatory window evidence for the declared release line."""
-    assert isinstance(revision,str) and re.fullmatch(r'(?:preview-r[1-9][0-9]*|desktop-preview[.][1-9][0-9]*(?:-dev)?)',revision),'invalid release revision'
-    number=5 if revision.startswith('desktop-preview.') else int(revision.removeprefix('preview-r'));gates={}
+    number=revision_number(revision);gates={}
     if number>=5:assert getattr(args,'appearance_ui',None) and getattr(args,'interactive_ui',None),'preview-r5 requires --appearance-ui and --interactive-ui'
     if number>=3:terminal_evidence(getattr(args,'terminal_ui',None),getattr(args,'ssh_layout_ui',None),exe_hash);gates['terminal']=True
     if number>=4:rdp_evidence(getattr(args,'rdp_ui',None),exe_hash);gates['rdp']=True
@@ -384,7 +418,7 @@ def main():
     special=[d for d in dlls if any(x in d for x in ('vcruntime','msvcp','freerdp','libssl','libcrypto','node.','electron','ssl-','crypto-','winpr','ironrdp.'))];assert not special,('unsatisfied/private imports',special)
     win=Path(os.environ['SystemRoot']);unresolved=[d for d in dlls if not d.startswith(('api-ms-win-','ext-ms-win-')) and not (win/'System32'/d).is_file()];assert not unresolved,unresolved
     package=tomllib.loads((ROOT/'Cargo.toml').read_text('utf-8'))['workspace']['package'];ver=package['version'];rev=(ROOT/'PREVIEW_BUILD').read_text('ascii').strip()
-    assert re.fullmatch(r'(?:preview-r[1-9][0-9]*|desktop-preview[.][1-9][0-9]*(?:-dev)?)',rev) and a.dest.name==f'PTSR-{ver}-win64-{rev}.zip','artifact name disagrees with release identity'
+    assert a.dest.name==f'PTSR-{ver}-win64-{rev}.zip','artifact name disagrees with release identity'
     gates=release_evidence(rev,a,sha(app))
     label=f'PTSR {ver} ({rev})'
     assert subprocess.run([str(a.exe),'--version'],cwd=a.exe.parent,env={'SystemRoot':str(win),'PATH':str(win/'System32')},capture_output=True,timeout=8,check=True).stdout.decode().strip()==label
@@ -392,11 +426,15 @@ def main():
     for key in ('account_edited_from_window','frozen_selected_import_no_secrets_or_trust','metadata_export_existing_file_preserved','repeat_import_no_duplicates_no_connections','window_download_no_overwrite','edited_account_and_import_after_process_restart'):
         assert ui['checks'].get(key) is True,('missing release UI gate',key)
     transfer=ui['checks']['sftp_file_dialog_roundtrip'];assert transfer['bytes']==100003 and len(transfer['sha256'])==64
-    m={'PTSR.exe':app,'LICENSE-PTSR.txt':(ROOT/'LICENSE').read_bytes(),'README-ru.md':(ROOT/'docs/windows-preview-readme.md').read_bytes()};rows,locks=pkg_rows(a);packages=original_notices(a,rows,locks,m);rust=a.rust_sysroot/'share/doc/rust';compiler_files=[rust/'COPYRIGHT-library.html',*sorted((rust/'licenses').glob('*.txt'))];assert all(x.is_file() for x in compiler_files)
+    guide = (ROOT/'docs/windows-preview-readme.md').read_bytes()
+    if rev.startswith('desktop-preview.'):
+        check_preview_guide(guide, label)
+    m={'PTSR.exe':app,'LICENSE-PTSR.txt':(ROOT/'LICENSE').read_bytes(),'README-ru.md':guide}
+    rows,locks=pkg_rows(a);packages=original_notices(a,rows,locks,m);rust=a.rust_sysroot/'share/doc/rust';compiler_files=[rust/'COPYRIGHT-library.html',*sorted((rust/'licenses').glob('*.txt'))];assert all(x.is_file() for x in compiler_files)
     for p in compiler_files:m['notices/rust-stdlib/'+p.relative_to(rust).as_posix()]=p.read_bytes()
     m['NOTICE-INDEX.json']=(json.dumps({'project':'PTSR','edition':'Windows x64 preview','version':ver,'revision':rev,'build_label':label,'project_license':'MIT; third-party terms are listed separately','package_scope':'Cargo target normal+build closure; not a claim that every build-only dependency is linked','target':'x86_64-pc-windows-msvc','pe_imported_dlls':dlls,'rustc':subprocess.run([str(a.rust_sysroot/'bin/rustc.exe'),'--version'],capture_output=True,check=True,encoding='utf-8').stdout.strip(),'cargo_lock_sha256':sha((ROOT/'Cargo.lock').read_bytes()),'embedded_fonts':[bundled_font_notices(m)],'packages':packages},indent=2,ensure_ascii=False)+'\n').encode()
     m['FILES.sha256']=''.join(sha(b)+'  '+path+'\n' for path,b in sorted(m.items())).encode(); assert sum(n.lower().endswith(('.exe','.dll','.pdb')) for n in m)==1
-    if int(rev.removeprefix('preview-r'))>=5:gates['cantarell']=cantarell_evidence(json.loads(m['NOTICE-INDEX.json']),m,m['FILES.sha256'])
+    gates.update(archive_evidence(rev, m))
     tmp=a.dest.with_name(a.dest.name+'.partial');assert not tmp.exists()
     try:
         with zipfile.ZipFile(tmp,'x',zipfile.ZIP_DEFLATED,compresslevel=7) as z:

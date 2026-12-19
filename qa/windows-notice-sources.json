@@ -21,6 +21,17 @@
       "LICENSE.chromium": {
         "git_blob": "a32e00ce6be3620adca152e53734f7de8fda38cf"
       }
+    },
+    "f40dfc01a0c0e76de535969f82fb35e19513737d": {
+      "LICENSE-APACHE": {
+        "git_blob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      },
+      "LICENSE.chromium": {
+        "git_blob": "a32e00ce6be3620adca152e53734f7de8fda38cf"
+      }
     }
   },
   "Devolutions/IronRDP": {
@@ -115,6 +126,20 @@
       },
       "LICENSE-MIT": {
         "git_blob": "290e7b9be19d39a81c8eb24c75a6b5f1e57fea71"
+      }
+    }
+  },
+  "tree-sitter/tree-sitter": {
+    "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406": {
+      "LICENSE": {
+        "git_blob": "451fe1d26ee6043ac94f6c8a81a6143f17748b4d"
+      }
+    }
+  },
+  "tree-sitter/tree-sitter-json": {
+    "ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24": {
+      "LICENSE": {
+        "git_blob": "4b52d191cead337b11e274b79459a86f1b5a7779"
       }
     }
   },

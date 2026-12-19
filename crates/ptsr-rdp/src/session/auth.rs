@@ -825,4 +825,54 @@ mod tests {
         );
         assert!(Drive::new(&root, "P:").is_ok());
     }
+
+    #[test]
+    fn team11_switching_layouts_tiles_full_screen() {
+        use ironrdp_pdu::gcc::MonitorFlags;
+        use ptsr_model::rdp::{Options, Resolution};
+
+        for r in Resolution::ALL {
+            let mut dual_size = None;
+
+            for dual in [true, false, true] {
+                let c = configuration(
+                    r,
+                    Options {
+                        dual_monitor: dual,
+                        ..Options::default()
+                    },
+                );
+                let size = (c.desktop_size.width, c.desktop_size.height);
+
+                if dual {
+                    assert_eq!(*dual_size.get_or_insert(size), size);
+                } else {
+                    assert_eq!(size, r.size());
+                }
+
+                let layout = c.monitor_layout.as_ref().expect("missing GCC layout");
+
+                let mut monitors: Vec<_> = layout.monitors.iter().collect();
+                assert_eq!(monitors.len(), if dual { 2 } else { 1 });
+                assert_eq!(
+                    monitors
+                        .iter()
+                        .filter(|m| m.flags.contains(MonitorFlags::PRIMARY))
+                        .count(),
+                    1
+                );
+
+                monitors.sort_by_key(|m| m.left);
+                let mut next_x = 0_i64;
+                for m in monitors {
+                    assert_eq!(i64::from(m.left), next_x);
+                    assert!(m.right >= m.left);
+                    assert_eq!(m.top, 0);
+                    assert_eq!(i64::from(m.bottom) + 1, i64::from(size.1));
+                    next_x = i64::from(m.right) + 1;
+                }
+                assert_eq!(next_x, i64::from(size.0));
+            }
+        }
+    }
 }

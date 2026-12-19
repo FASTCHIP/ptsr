@@ -65,6 +65,74 @@ def write_zip(directory, members):
     return path
 
 
+class WindowReportContract(unittest.TestCase):
+    """Exercise the archive consumer, not a local copy of its predicate."""
+
+    def test_telnet_exact_flags(self):
+        keys = {'manual_telnet_cancel_and_prompt_send_no_login',
+                'second_plaintext_connection_needs_its_own_confirmation',
+                'vt_cursor_and_status_replies_only_on_requesting_socket_with_macro_form_open',
+                'replay_contains_only_explicit_step_no_manual_input_prompt_or_vt_reply',
+                'removed_telnet_closes_live_neighbour_still_answers_once'}
+        def accept(values):
+            VER.check_window_report('telnet', None, {'checks': values}, None)
+        good = dict.fromkeys(keys, True)
+        accept(good)
+        for key in sorted(keys):
+            short = good.copy()
+            del short[key]
+            for bad in (short, dict(short, decoy=True), good | {key: 1}, good | {key: False}):
+                with self.assertRaises(ValueError):
+                    accept(bad)
+        with self.assertRaisesRegex(ValueError, 'duplicate evidence key'):
+            json.loads('{"checks":{"gate":false,"g\\u0061te":true}}', object_pairs_hook=VER.unique_fields)
+
+    def test_formats_offline(self):
+        gates = ['cancel_selected_moba_preview_preserves_database',
+                 'cp1251_moba_selected_row_and_folder_only', 'utf16le_putty_ssh_only_literal_username',
+                 'native_export_six_metadata_fields_only', 'reimport_native_export_adds_no_rows',
+                 'restored_profile_after_process_restart']
+        good = dict(gates=gates, archive_sha256='a'*64, server_connections=0, input_files_unchanged=True)
+        def accept(data):
+            VER.check_window_report('formats', None, data, 'a'*64)
+        accept(good)
+        for change in (dict(gates=gates[1:]+gates[1:2]), dict(gates=dict.fromkeys(gates, True)),
+                       dict(gates=gates[:-1]), dict(gates=gates[:-1]+['decoy']),
+                       dict(server_connections=False), dict(server_connections=0.0),
+                       dict(input_files_unchanged=1), dict(archive_sha256='b'*64)):
+            with self.assertRaises(ValueError):
+                accept(good | change)
+
+    def test_main_session_types_and_files(self):
+        from unittest.mock import patch, call
+        good = dict.fromkeys(VER.MAIN_FLAGS, True)
+        good.update(native_hwnd=dict(owned=True, pid=42),
+                    single_click_select_only=dict(action={'toggled': True}, role='ControlType.Button',
+                                                  server_connections=0),
+                    ssh_and_sftp_same_session=dict(auth_count=1, all_one_connection=True),
+                    sftp_file_dialog_roundtrip=dict(bytes=100003,
+                        sha256=digest(bytes((i*37+9)%256 for i in range(100003))),
+                        selection='explicit manual path field in PTSR transfer dialog'))
+        filenames = {'light_capture':'01-light-ru.png', 'dark_capture':'02-dark-en.png',
+                     'sftp_capture':'03-live-ssh-sftp.png'}
+        for key, name in filenames.items():
+            good[key] = dict(file=name, sha256=digest(name.encode()))
+        with patch.object(VER, 'check_capture') as capture:
+            VER.check_main(QA, good)
+            self.assertCountEqual(capture.call_args_list, [call(QA, good[k], name) for k, name in filenames.items()])
+            for key, delta in [('native_hwnd', {'pid': True}),
+                               ('single_click_select_only', {'server_connections': False}),
+                               ('single_click_select_only', {'action': {'toggled': 1}}),
+                               ('ssh_and_sftp_same_session', {'auth_count': True}),
+                               ('ssh_and_sftp_same_session', {'auth_count': 1.0}),
+                               ('ssh_and_sftp_same_session', {'all_one_connection': 1}),
+                               ('sftp_file_dialog_roundtrip', {'bytes': 100003.0}),
+                               ('sftp_file_dialog_roundtrip', {'sha256': 'c'*64}),
+                               ('dark_capture', good['light_capture'])]:
+                with self.assertRaises(ValueError):
+                    VER.check_main(QA, good | {key: good[key] | delta})
+
+
 class SyntheticArchive(unittest.TestCase):
     """Damage the archive in one place each time and require a named rejection."""
 
@@ -87,9 +155,62 @@ class SyntheticArchive(unittest.TestCase):
 
     def rejected(self, message, members=None, revision='preview-r4'):
         archive, exe_hash = self.build(members)
+        dest = self.dest()
         with self.assertRaises(ValueError) as caught:
-            VER.verify_zip(archive, digest(archive.read_bytes()), exe_hash, self.dest(), revision)
+            VER.verify_zip(archive, digest(archive.read_bytes()), exe_hash, dest, revision)
         self.assertIn(message, str(caught.exception))
+        self.assertEqual(list(dest.parent.iterdir()), [])
+
+    def test_invalid_product_version_with_matching_display_label(self):
+        for value in (None, 7, '', ' bad', 'x\ny', 'alpha.2 ', 'a\x00b'):
+            with self.subTest(value=value):
+                idx = base_index()
+                if value is None:
+                    del idx['version']
+                else:
+                    idx['version'] = value
+                idx['build_label'] = f'PTSR {value} (preview-r4)'
+                self.rejected('invalid product version', base_members(index=idx))
+
+    def test_wrong_guide_before_pe_or_output(self):
+        revision = 'desktop-preview.2'
+        idx = base_index(revision)
+        font, files = VER.font_expectation()
+        idx['embedded_fonts'] = [font]
+        data = base_members(index=idx) | files
+        line = 'Проверка версии: `PTSR.exe --version`. Ожидается `' + idx['build_label'] + '`.'
+        stale = line.replace(revision, 'desktop-preview.1')
+        for text in ('', stale, line + NL + line, stale + NL + idx['build_label']):
+            with self.subTest(text=text):
+                members = data | {'README-ru.md': text.encode()}
+                self.rejected('README-ru.md version instruction mismatch', members, revision)
+
+    def test_missing_notice_with_null_digest(self):
+        idx = base_index()
+        idx['packages'][0]['notices'][0].update(file='notices/missing', sha256=None)
+        self.rejected('missing dependency notice', base_members(index=idx))
+
+    def test_invalid_dependency_rows(self):
+        row = base_index()['packages'][0]
+        for rows in (None, {}, [], [None], [row, row], [dict(row, name=[])],
+                     [dict(row, version='')], [dict(row, cargo_checksum=None)]):
+            with self.subTest(rows=rows):
+                self.rejected('invalid dependency index', base_members(index=dict(base_index(), packages=rows)))
+
+    def test_invalid_notice_rows(self):
+        note = base_index()['packages'][0]['notices'][0]
+        for notes in (None, {}, [], [None], [dict(note, file=[])], [dict(note, sha256='b' * 64)],
+                      [dict(note, file='LICENSE-PTSR.txt', sha256=digest(b'MIT'))]):
+            with self.subTest(notes=notes):
+                idx = base_index()
+                idx['packages'][0]['notices'] = notes
+                self.rejected('missing dependency notice', base_members(index=idx))
+
+    def test_last_notice_bytes_checked_before_output(self):
+        data = base_members()
+        data['FILES.sha256'] = manifest_of(data)
+        data['notices/synthetic/license.txt'] += b'!'
+        self.rejected('member hash mismatch: notices/synthetic/license.txt', data)
 
     def test_manifest_missing_a_member(self):
         data = base_members()
@@ -466,6 +587,191 @@ class RevisionWiring(unittest.TestCase):
                          interactive_seed=self.tool['interactive-seed'], ssh2=self.tool['ssh2'])
         names = [name for name, _, _ in VER.suites(args, self.dir / 'PTSR.exe', 5)]
         self.assertEqual(len(set(names)), 8)
+
+
+class WindowStream(unittest.TestCase):
+    def setUp(self):
+        # Import before patch.dict restores sys.modules: the timeout class
+        # must be the same object in the helper and in this test.
+        import queue
+        self.empty = queue.Empty
+        from unittest.mock import Mock, patch
+        with patch.dict(sys.modules, {'PIL': Mock()}):
+            self.window = load('ptsr_window_smoke', QA / 'windows-desktop-smoke.py').Window
+        block = patch.object(subprocess, 'Popen', side_effect=AssertionError('unexpected process'))
+        self.addCleanup(block.stop)
+        block.start()
+
+    def stream(self, answer, owned=(True, True, True)):
+        from unittest.mock import Mock
+        w = self.window.__new__(self.window)
+        w.owned = Mock(side_effect=owned)
+        proc = w._uia = Mock()
+        proc.poll.return_value = None
+        w._reader = Mock()
+        w._replies = Mock()
+        # An exception class in Mock.side_effect would be raised instead
+        # of returned as a read-error marker.
+        w._replies.get.return_value = answer
+        return w, proc
+
+    def test_eof_and_ownership(self):
+        for reply, alive, reason in [(None, True, 'helper EOF;'),
+                                     (None, False, 'EOF and lost target;'),
+                                     (b'[]\n', False, 'lost owned UI target after reply;')]:
+            with self.subTest(alive=alive, eof=reply is None):
+                w, proc = self.stream(reply, (True, True, alive))
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    w.command('list')
+                self.assertEqual(w.owned.call_count, 3)
+                self.assertIsNone(w._uia)
+                proc.stdin.write.assert_called_once()
+                proc.wait.assert_called_once()
+        w, proc = self.stream(b'\xef\xbb\xbf[]\r\n')
+        self.assertEqual(w.command('list'), [])
+        self.assertIs(w._uia, proc)
+
+    def test_before_send(self):
+        for state, code, reason in [((False,), None, 'stale window'),
+                                    ((True, False), None, 'target; operation not sent'),
+                                    ((True,), 9, 'helper exited; operation not sent')]:
+            w, proc = self.stream(None, state)
+            proc.poll.return_value = code
+            with self.assertRaisesRegex(RuntimeError, reason):
+                w.command('click')
+            proc.stdin.write.assert_not_called()
+            w._replies.get.assert_not_called()
+
+    def test_invalid_reply_retires_stream(self):
+        import traceback
+        for reply in (b'\xff\n', b'\xef\xbb\xbf{\n', b'null\n', b'{}\n',
+                      b'{"qa_error":"synthetic-value"}\n', b'[]', OSError):
+            w, proc = self.stream(reply)
+            try:
+                w.command('list')
+            except RuntimeError as err:
+                self.assertNotIn('synthetic-value', traceback.format_exc())
+                self.assertIn('not retried', str(err))
+            else:
+                self.fail('accepted invalid reply')
+            self.assertIsNone(w._uia)
+            proc.stdin.write.assert_called_once()
+            w._replies.get.assert_called_once_with(timeout=12)
+
+    def test_acknowledgements(self):
+        for action, key in [('click', 'invoked'), ('click', 'selected'), ('click', 'posted'),
+                            ('click', 'toggled'), ('set_text', 'edited'), ('focus_masked_field', 'requested'),
+                            ('focus_owned_window', 'requested'), ('focus_file_editor', 'requested')]:
+            ack = {key: True}
+            w, proc = self.stream(json.dumps(ack).encode() + b'\n')
+            self.assertEqual(w.command(action), ack)
+            self.assertIs(w._uia, proc)
+        for invalid in (b'{}\n', b'{"invoked":1}\n', b'{"edited":true}\n', b'[]\n'):
+            w, proc = self.stream(invalid)
+            with self.assertRaisesRegex(RuntimeError, 'not retried'):
+                w.command('click')
+            self.assertIsNone(w._uia)
+
+    def test_timeout_not_replayed(self):
+        timeout = self.empty()
+        w, proc = self.stream(None)
+        w._replies.get.side_effect = timeout
+        proc.wait.side_effect = OSError('synthetic cleanup')
+        with self.assertRaisesRegex(RuntimeError, 'timeout; outcome unknown, not retried') as caught:
+            w.command('click')
+        self.assertIs(caught.exception.__cause__, timeout)
+        self.assertIsNone(w._uia)
+        proc.stdin.write.assert_called_once()
+        w._reader.join.assert_called_once()
+
+
+class PeerShutdown(unittest.TestCase):
+    def child(self, *, code=0, ready=True, broken=False, timeout=False):
+        import io
+        from unittest.mock import Mock, patch
+        # No GUI dependency, window, network or child process in this suite.
+        with patch.dict(sys.modules, {'PIL': Mock()}):
+            smoke = load('ptsr_peer_smoke', QA / 'windows-desktop-smoke.py')
+
+        class Pipe(io.BytesIO):
+            def close(self):
+                super().close()
+                if broken:
+                    raise OSError(22, 'synthetic close error')
+
+        proc = Mock(stdin=Pipe(), stdout=io.BytesIO(b'12345\nmarker\nblank\n' if ready else b''))
+        proc.poll.return_value = None if ready else code
+        proc.wait.side_effect = ([subprocess.TimeoutExpired('fixture', 3), code]
+                                 if timeout else [code])
+        proc.returncode = code
+        with patch.object(smoke, 'checked_peer_env', return_value={}), \
+                patch.object(subprocess, 'Popen', return_value=proc):
+            peer = smoke.Peer('node', {}, QA)
+        self.addCleanup(self.closed, peer)
+        return peer
+
+    def closed(self, peer):
+        self.assertFalse(peer.reader.is_alive())
+        self.assertTrue(peer.proc.stdin.closed and peer.proc.stdout.closed)
+        self.assertTrue(peer.proc.wait.called)
+
+    def test_clean_and_nonzero_exit(self):
+        with self.child() as peer:
+            self.assertEqual(peer.port, 12345)
+        peer.proc.kill.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, 'exit 17'):
+            with self.child(code=17):
+                pass
+        with self.assertRaisesRegex(RuntimeError, 'did not stop cleanly'):
+            with self.child(broken=True):
+                pass
+
+    def test_forced_even_if_reaped_with_zero(self):
+        with self.assertRaisesRegex(RuntimeError, 'did not stop cleanly'):
+            with self.child(timeout=True) as peer:
+                pass
+        peer.proc.kill.assert_called_once_with()
+        self.assertEqual(peer.proc.wait.call_count, 2)
+
+    def test_preserve_startup_and_body_errors(self):
+        with self.assertRaisesRegex(RuntimeError, 'QA SSH server exited'):
+            with self.child(code=1, ready=False, broken=True):
+                self.fail('unexpected startup')
+        failure = ValueError('synthetic status failure')
+        with self.assertRaises(ValueError) as caught:
+            with self.child(code=1, broken=True):
+                raise failure
+        self.assertIs(caught.exception, failure)
+
+
+class PeerInstall(unittest.TestCase):
+    def test_only_the_peer_gets_the_checked_packages(self):
+        from unittest.mock import patch
+        helper = load('ptsr_peer_env', QA / 'fixture/child_env.py')
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            fixture = home / 'QA copy/fixture'
+            helper.__file__ = str(fixture / 'child_env.py')
+            modules = fixture / 'node_modules'
+            env = {'HOME': str(home)}
+            original = env.copy()
+            with patch.object(helper.subprocess, 'run') as check:
+                for name in ('ssh2', 'node-pty'):
+                    with self.assertRaisesRegex(ValueError, name):
+                        helper.checked_peer_env('node', env, home)
+                    check.assert_not_called()
+                    (modules / name).mkdir(parents=True)
+                check.return_value = subprocess.CompletedProcess([], 1, b'')
+                with self.assertRaisesRegex(ValueError, 'fixture check failed'):
+                    helper.checked_peer_env('node', env, home)
+                self.assertEqual(env, original)
+                check.return_value = subprocess.CompletedProcess([], 0, b'SSH fixture: 7 local packages verified\n')
+                peer = helper.checked_peer_env('node', env, home)
+                self.assertEqual(peer, dict(original, PTSR_QA_SSH2=str(modules / 'ssh2'),
+                                            PTSR_QA_NODE_PTY=str(modules / 'node-pty')))
+                self.assertEqual(check.call_args.args[0], ['node', fixture / 'check-ssh.cjs'])
+                self.assertEqual(check.call_args.kwargs['env'], peer)
+                self.assertEqual(env, original)
 
 
 class RealR4Archive(unittest.TestCase):

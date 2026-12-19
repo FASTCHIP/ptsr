@@ -75,6 +75,85 @@ fn closing_an_authentication_tab_drops_queued_text_before_focusing_a_live_termin
     assert!(cmd.try_recv().is_err());
 }
 
+#[test]
+fn idle_answers_expire_individually_before_submit() {
+    use accesskit::Action::{Click, Focus};
+    for enabled in [false, true] {
+        let (mut app, tx, cmd) = fixture();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        frame(&mut app, &ctx, 0., vec![]);
+        let settings = &mut app.ws.snapshot.settings;
+        settings.language = Language::En;
+        settings.draft_idle_minutes = Some(1);
+        settings.time_login_prompts = true;
+        settings.time_interactive = enabled;
+        app.ws.pick("ssh-1");
+        app.ws.connect_interactive();
+        let Command::ConnectInteractive { pane, .. } = cmd.try_recv().unwrap() else {
+            panic!()
+        };
+        round(&tx, pane, 1, &["First", "Second", "Optional"]);
+        let view = frame(&mut app, &ctx, 0.1, vec![]);
+        let ids = fields(&view);
+        let text = |s: &str| egui::Event::Text(s.into());
+        frame(&mut app, &ctx, 1., vec![text("initial")]);
+        frame(&mut app, &ctx, 2., vec![request(ids[1], Focus)]);
+        frame(&mut app, &ctx, 20., vec![text("later")]);
+        frame(&mut app, &ctx, 59., vec![request(ids[0], Focus)]);
+        let before = frame(&mut app, &ctx, 60.9, vec![text("\n")]);
+        let old = button(&before, "Send answers");
+        let pos = label(&before, "Send answers");
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            &ctx,
+            60.95,
+            vec![egui::Event::PointerMoved(pos), pointer(true)],
+        );
+        let edge = frame(&mut app, &ctx, 61., vec![pointer(false)]);
+        if enabled {
+            assert!(
+                cmd.try_recv().is_err(),
+                "stale Send accepted at idle boundary"
+            );
+            assert!(has_text(&edge, "Idle timeout. Re-enter answer 1."));
+            app.ws.answer_interactive(pane, 1);
+            assert!(cmd.try_recv().is_err());
+            let prompt = app.ws.interactive_prompt(pane, 1).unwrap();
+            assert!(prompt.fields[0].1.needs_reentry());
+            assert!(!prompt.fields[1].1.empty() && !prompt.fields[2].1.needs_reentry());
+            frame(&mut app, &ctx, 61.1, vec![request(ids[0], Focus)]);
+            let ready = frame(&mut app, &ctx, 61.2, vec![text("fresh")]);
+            let send = button(&ready, "Send answers");
+            assert_ne!(old, send);
+            frame(&mut app, &ctx, 61.3, vec![request(old, Click)]);
+            assert!(cmd.try_recv().is_err());
+            frame(&mut app, &ctx, 61.4, vec![request(send, Click)]);
+        }
+        let Command::AnswerInteractive {
+            pane: target,
+            round: 1,
+            answers,
+        } = cmd.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(pane, target);
+        assert!(answers.iter().map(|s| s.expose()).eq([
+            if enabled { "fresh" } else { "initial" },
+            "later",
+            ""
+        ]));
+        assert!(cmd.try_recv().is_err());
+    }
+}
+
 fn button(output: &FullOutput, name: &str) -> accesskit::NodeId {
     let (id, node) = output
         .platform_output
@@ -137,12 +216,17 @@ fn explicit_agent_button_sends_only_the_selected_target() {
     let (mut app, _tx, cmd) = fixture();
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
-    assert!(has_text(&frame(&mut app, &ctx, 0., vec![]), "SSH: агент"));
+    assert!(has_text(
+        &crate::app::tests::open_menu(&mut app, &ctx, 0.05, "PTSR  ▾"),
+        "SSH: агент"
+    ));
+    let m = frame(&mut app, &ctx, 0.06, vec![]);
+    click_at(&mut app, &ctx, 0.08, label(&m, "PTSR  ▾"));
     app.ws.snapshot.settings.language = Language::En;
     let tree = frame(&mut app, &ctx, 0.1, vec![]);
     click_at(&mut app, &ctx, 0.2, label(&tree, "QA target"));
     assert!(cmd.try_recv().is_err());
-    let toolbar = frame(&mut app, &ctx, 0.3, vec![]);
+    let toolbar = crate::app::tests::open_menu(&mut app, &ctx, 0.3, "PTSR  ▾");
     let login = button(&toolbar, "SSH: agent");
     frame(
         &mut app,
@@ -173,14 +257,16 @@ fn accesskit_round_keys_mask_and_route_ordered_manual_answers() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     assert!(has_text(
-        &frame(&mut app, &ctx, 0., vec![]),
+        &crate::app::tests::open_menu(&mut app, &ctx, 0.05, "PTSR  ▾"),
         "SSH: интерактивный вход"
     ));
+    let m = frame(&mut app, &ctx, 0.06, vec![]);
+    click_at(&mut app, &ctx, 0.08, label(&m, "PTSR  ▾"));
     app.ws.snapshot.settings.language = Language::En;
     let tree = frame(&mut app, &ctx, 0.1, vec![]);
     click_at(&mut app, &ctx, 0.2, label(&tree, "QA target"));
     assert!(cmd.try_recv().is_err()); // Single click only selects.
-    let toolbar = frame(&mut app, &ctx, 0.3, vec![]);
+    let toolbar = crate::app::tests::open_menu(&mut app, &ctx, 0.3, "PTSR  ▾");
     let login = button(&toolbar, "SSH: interactive login");
     frame(&mut app, &ctx, 0.4, vec![request(login, Click)]);
     let Command::ConnectInteractive {
@@ -227,7 +313,7 @@ fn accesskit_round_keys_mask_and_route_ordered_manual_answers() {
     other.name = "Other fixture".into();
     app.ws.snapshot.profiles.push(other);
     app.ws.pick("another");
-    let connecting = frame(&mut app, &ctx, 0.9, vec![]);
+    let connecting = crate::app::tests::open_menu(&mut app, &ctx, 0.9, "PTSR  ▾");
     frame(
         &mut app,
         &ctx,

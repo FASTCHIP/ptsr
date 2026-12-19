@@ -320,5 +320,50 @@ fn two_certificates_for_one_address_are_marked() {
         ))))
         .unwrap();
     let picture = frame(&mut app, &ctx, 0.1, vec![]);
-    assert!(has_text(&picture, "у адреса больше одного отпечатка"));
+    let warning = "у адреса больше одного отпечатка";
+    assert!(has_text(&picture, warning));
+    for (time, port, second, conflict) in [
+        (0.2, 3391, B, false),
+        (0.3, 3390, A, false),
+        (0.4, 3390, B, true),
+    ] {
+        events
+            .send(Event::RdpPins(Some(format!(
+                "a.example\t3390\t{A}\na.example\t{port}\t{second}\n"
+            ))))
+            .unwrap();
+        let picture = frame(&mut app, &ctx, time, vec![]);
+        assert!(has_text(&picture, "a.example:3390"));
+        assert!(has_text(&picture, &format!("a.example:{port}")));
+        assert_eq!(has_text(&picture, warning), conflict);
+    }
+    assert!(_commands.try_recv().is_err());
+}
+
+#[test]
+fn team11_confirmation_does_not_follow_port_change() {
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0.0, vec![]);
+    open(&ctx, &mut app);
+    events
+        .send(Event::RdpPins(Some(format!("a.example\t3390\t{A}\n"))))
+        .unwrap();
+    let _picture = frame(&mut app, &ctx, 0.1, vec![]);
+    click_text(&mut app, &ctx, 0.3, "Отозвать");
+    let armed = frame(&mut app, &ctx, 0.4, vec![]);
+    assert!(has_text(&armed, "Подтвердить отзыв"));
+    // Only the port changes; host and fingerprint stay the same, so the
+    // confirmed row is gone and the confirmation must not carry over.
+    events
+        .send(Event::RdpPins(Some(format!("a.example\t3391\t{A}\n"))))
+        .unwrap();
+    let refreshed = frame(&mut app, &ctx, 0.6, vec![]);
+    assert!(!has_text(&refreshed, "Подтвердить отзыв"));
+    assert!(has_text(&refreshed, "a.example:3391"));
+    assert!(
+        commands
+            .try_iter()
+            .all(|c| !matches!(c, Command::ForgetRdpPin { .. }))
+    );
 }

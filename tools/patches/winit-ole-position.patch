@@ -1,0 +1,104 @@
+--- a/src/platform_impl/windows/definitions.rs
++++ b/src/platform_impl/windows/definitions.rs
+@@ -72,13 +72,13 @@
+         This: *mut IDropTarget,
+         pDataObj: *const IDataObject,
+         grfKeyState: u32,
+-        pt: *const POINTL,
++        pt: POINTL,
+         pdwEffect: *mut u32,
+     ) -> HRESULT,
+     pub DragOver: unsafe extern "system" fn(
+         This: *mut IDropTarget,
+         grfKeyState: u32,
+-        pt: *const POINTL,
++        pt: POINTL,
+         pdwEffect: *mut u32,
+     ) -> HRESULT,
+     pub DragLeave: unsafe extern "system" fn(This: *mut IDropTarget) -> HRESULT,
+@@ -86,7 +86,7 @@
+         This: *mut IDropTarget,
+         pDataObj: *const IDataObject,
+         grfKeyState: u32,
+-        pt: *const POINTL,
++        pt: POINTL,
+         pdwEffect: *mut u32,
+     ) -> HRESULT,
+ }
+--- a/src/platform_impl/windows/drop_handler.rs
++++ b/src/platform_impl/windows/drop_handler.rs
+@@ -49,6 +49,27 @@
+         FileDropHandler { data: Box::into_raw(data) }
+     }
+ 
++    // OLE passes POINTL by value in physical screen coordinates. Windows
++    // does not deliver ordinary WM_MOUSEMOVE during an external drag.
++    fn drag_position(handler: &FileDropHandlerData, pt: POINTL) {
++        use crate::event::WindowEvent::{CursorLeft, CursorMoved};
++        let device_id = super::DEVICE_ID;
++        let event = match super::util::WindowArea::Inner.get_rect(handler.window) {
++            Ok(rect) => CursorMoved {
++                device_id,
++                position: crate::dpi::PhysicalPosition::new(
++                    f64::from(pt.x) - f64::from(rect.left),
++                    f64::from(pt.y) - f64::from(rect.top),
++                ),
++            },
++            Err(_) => CursorLeft { device_id },
++        };
++        handler.send_event(Event::WindowEvent {
++            window_id: RootWindowId(WindowId(handler.window)),
++            event,
++        });
++    }
++
+     // Implement IUnknown
+     pub unsafe extern "system" fn QueryInterface(
+         _this: *mut IUnknown,
+@@ -80,13 +101,14 @@
+         this: *mut IDropTarget,
+         pDataObj: *const IDataObject,
+         _grfKeyState: u32,
+-        _pt: *const POINTL,
++        pt: POINTL,
+         pdwEffect: *mut u32,
+     ) -> HRESULT {
+         use crate::event::WindowEvent::HoveredFile;
+         let drop_handler = unsafe { Self::from_interface(this) };
+         let hdrop = unsafe {
+             Self::iterate_filenames(pDataObj, |filename| {
++                Self::drag_position(drop_handler, pt);
+                 drop_handler.send_event(Event::WindowEvent {
+                     window_id: RootWindowId(WindowId(drop_handler.window)),
+                     event: HoveredFile(filename),
+@@ -106,10 +128,13 @@
+     pub unsafe extern "system" fn DragOver(
+         this: *mut IDropTarget,
+         _grfKeyState: u32,
+-        _pt: *const POINTL,
++        pt: POINTL,
+         pdwEffect: *mut u32,
+     ) -> HRESULT {
+         let drop_handler = unsafe { Self::from_interface(this) };
++        if drop_handler.hovered_is_valid {
++            Self::drag_position(drop_handler, pt);
++        }
+         unsafe {
+             *pdwEffect = drop_handler.cursor_effect;
+         }
+@@ -134,13 +159,14 @@
+         this: *mut IDropTarget,
+         pDataObj: *const IDataObject,
+         _grfKeyState: u32,
+-        _pt: *const POINTL,
++        pt: POINTL,
+         _pdwEffect: *mut u32,
+     ) -> HRESULT {
+         use crate::event::WindowEvent::DroppedFile;
+         let drop_handler = unsafe { Self::from_interface(this) };
+         let hdrop = unsafe {
+             Self::iterate_filenames(pDataObj, |filename| {
++                Self::drag_position(drop_handler, pt);
+                 drop_handler.send_event(Event::WindowEvent {
+                     window_id: RootWindowId(WindowId(drop_handler.window)),
+                     event: DroppedFile(filename),

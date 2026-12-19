@@ -1,8 +1,12 @@
 //! Session-lifetime binding between the desktop commands, protected store and SSH transport.
 use crate::routing::{Expected, FileOp, Lane, Op, Reply, SharedStore, cancelled, guard};
 use crate::socks_lane;
+mod forward;
 mod mux;
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(test)]
+use forward::local_tunnel_listener;
+use forward::{socks_command, tunnel_command};
 use ptsr_model::{
     Entry, Event, PaneId, ProfileMeta, Protocol, SecretText, Stage, TransferKind, TransferState,
 };
@@ -758,6 +762,7 @@ async fn file_operation(
                 },
             })
         }
+        FileOp::DownloadSelection { .. } => unreachable!("expanded at queue admission"),
         FileOp::ForgetText(_) => unreachable!("handled without network"),
         FileOp::List { request, path } => {
             let listing = channel
@@ -789,20 +794,80 @@ async fn file_operation(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .context("Invalid local file name")?;
+            let target = format!("{}/{}", dir.trim_end_matches('/'), name);
             let n = channel
                 .upload_controlled(local, dir, name, gate)
                 .await
-                .map_err(|e| from_ssh(lane, e))?;
+                .map_err(|e| {
+                    if matches!(e, Error::DestinationExists) {
+                        // Preserve the typed cause for the per-transfer row. Never
+                        // infer a conflict by parsing a translated message.
+                        anyhow!(e).context(format!(
+                            "{}: {target}",
+                            lane.text(
+                                "Не скопировано — файл уже существует. Оригинал не изменён",
+                                "Not copied — file already exists. Original unchanged"
+                            )
+                        ))
+                    } else {
+                        from_ssh(lane, e)
+                    }
+                })?;
             Ok(Event::Transfer {
                 pane,
                 message: format!(
-                    "{}: {n} {}",
-                    lane.text("Отправлено", "Uploaded"),
+                    "{}: {target} · {n} {}",
+                    lane.text("Скопировано", "Uploaded"),
                     lane.text("байт", "bytes")
                 ),
             })
         }
-        FileOp::Download { dir, name, local } => {
+        FileOp::DownloadFolder { dir, name, local } => {
+            let base = local.parent().context("Missing destination folder")?;
+            if !user_local_folder(base)
+                || validate_basename(name).is_err()
+                || base.join(name).as_os_str() != local.as_os_str()
+            {
+                bail!(lane.text("Недопустимый путь папки", "Invalid folder path"));
+            }
+            let bytes = channel
+                .download_new_folder(
+                    dir,
+                    base,
+                    name,
+                    ptsr_ssh::TreeLimits::default(),
+                    gate.clone(),
+                )
+                .await
+                .map_err(|e| {
+                    let error = from_ssh(lane, e);
+                    if gate.folder_created() {
+                        anyhow!(
+                            "{}: {name}. {error}",
+                            lane.text(
+                                "Папка скачана не полностью, готовые файлы сохранены",
+                                "Folder incomplete; completed files were kept"
+                            )
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+            Ok(Event::Transfer {
+                pane,
+                message: format!(
+                    "{}: {name} · {bytes} {}",
+                    lane.text("Папка скачана", "Folder downloaded"),
+                    lane.text("байт", "bytes")
+                ),
+            })
+        }
+        FileOp::Download {
+            dir,
+            name,
+            local,
+            complete,
+        } => {
             validate_basename(name).map_err(|e| from_ssh(lane, e))?;
             if !user_local_file(local) {
                 bail!(lane.text(
@@ -824,6 +889,9 @@ async fn file_operation(
                 )
                 .await
                 .map_err(|e| from_ssh(lane, e))?;
+            if let Some(done) = complete {
+                let _ = done.try_send(n);
+            }
             Ok(Event::Transfer {
                 pane,
                 message: format!(
@@ -859,6 +927,20 @@ async fn file_operation(
                 dir: dir.clone(),
                 name: name.clone(),
                 mode,
+            })
+        }
+        FileOp::CheckPair { request, pair } => {
+            if !user_local_folder(&pair.local) {
+                bail!(lane.text("Выберите локальную папку", "Choose a local folder"));
+            }
+            let equal = channel
+                .compare_pair(pair)
+                .await
+                .map_err(|e| from_ssh(lane, e))?;
+            Ok(Event::PairChecked {
+                pane,
+                request: *request,
+                equal: Some(equal),
             })
         }
         FileOp::Compare {
@@ -938,6 +1020,15 @@ async fn file_operation(
                     },
                     local_size: row.local.as_ref().and_then(|s| s.size),
                     remote_size: row.remote.as_ref().and_then(|s| s.size),
+                    remote_dir: row
+                        .remote
+                        .as_ref()
+                        .is_some_and(|s| s.kind == ptsr_ssh::TreeKind::Dir)
+                        && !occupied.contains(row.name),
+                    remote_file: row
+                        .remote
+                        .as_ref()
+                        .is_some_and(|s| s.kind == ptsr_ssh::TreeKind::File),
                 })
                 .collect();
             Ok(Event::Compared {
@@ -1162,24 +1253,59 @@ async fn metrics_poll(
     }
     publish(ptsr_model::MetricsState::Live(host_sample(sample))).await
 }
-/// Accepted transfers of one lane. Eight active per pane: a ninth is refused
-/// with a visible message instead of growing an unbounded backlog.
-const MAX_ACTIVE_TRANSFERS: usize = 8;
+use ptsr_model::MAX_ACTIVE_TRANSFERS;
+
+// Check the whole selection before publishing even its first queue row. The
+// individual downloads still check their parents and publish without replacement.
+fn vacant_selection(folder: &Path, names: &[String]) -> bool {
+    if !user_local_folder(folder) || ptsr_ssh::check_sync_root(folder).is_err() {
+        return false;
+    }
+    let mut selected = ptsr_ssh::OccupiedNames::default();
+    for name in names {
+        if validate_basename(name).is_err()
+            || selected.contains(name)
+            || !matches!(std::fs::symlink_metadata(folder.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return false;
+        }
+        selected.record(name);
+    }
+    // Include links and other entries omitted by the comparison, even on
+    // case-sensitive volumes. Keep memory bounded by the selection size.
+    std::fs::read_dir(folder).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|item| {
+                item.file_name()
+                    .to_str()
+                    .is_none_or(|name| !selected.contains(name))
+            })
+        })
+    })
+}
 
 enum TransferSignal {
     Cancel(u64),
     Pause(u64, bool),
 }
 
-fn next_transfer_id(counter: &AtomicU64) -> Option<u64> {
+fn reserve_transfer_ids(counter: &AtomicU64, count: u64) -> Option<u64> {
     let mut current = counter.load(Ordering::Relaxed);
     loop {
-        let next = current.checked_add(1)?;
+        let next = current.checked_add(count)?;
         match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return Some(current),
             Err(now) => current = now,
         }
     }
+}
+
+#[test]
+fn selection_ids_are_reserved_together_or_not_at_all() {
+    let counter = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(reserve_transfer_ids(&counter, 2), None);
+    assert_eq!(reserve_transfer_ids(&counter, 1), Some(u64::MAX - 1));
+    assert_eq!(reserve_transfer_ids(&counter, 1), None);
 }
 
 /// One accepted upload or download waiting for or holding the pane's queue.
@@ -1226,7 +1352,9 @@ fn transfer_of(op: &FileOp) -> Option<(TransferKind, String)> {
                 .unwrap_or_default()
                 .to_owned(),
         )),
-        FileOp::Download { name, .. } => Some((TransferKind::Download, name.clone())),
+        FileOp::DownloadFolder { name, .. } | FileOp::Download { name, .. } => {
+            Some((TransferKind::Download, name.clone()))
+        }
         _ => None,
     }
 }
@@ -1241,45 +1369,90 @@ async fn accept(
     ops: &mut VecDeque<FileOp>,
     active: &mut usize,
 ) -> bool {
-    let Some((kind, name)) = transfer_of(&op) else {
-        ops.push_back(op);
-        return true;
+    let count = match &op {
+        FileOp::Upload { .. } | FileOp::Download { .. } | FileOp::DownloadFolder { .. } => 1,
+        FileOp::DownloadSelection { names, .. } => names.len(),
+        _ => {
+            ops.push_back(op);
+            return true;
+        }
     };
-    // The count is of accepted transfers, not of the channel buffer: a job
-    // still sitting in the channel must not extend the limit.
-    if *active >= MAX_ACTIVE_TRANSFERS {
+    // The worker is the sole owner of the queue. Reserve every slot and ID
+    // before exposing a row, including when a transfer is already running.
+    if count == 0 || count > MAX_ACTIVE_TRANSFERS.saturating_sub(*active) {
         return lane
-            .publish(Event::Transfer {
-                pane: lane.id,
-                message: format!(
+            .publish(op.refused(
+                lane.id,
+                format!(
                     "{} ({MAX_ACTIVE_TRANSFERS})",
                     lane.text("Очередь передач заполнена", "The transfer queue is full")
                 ),
-            })
+            ))
             .await
             .is_ok();
     }
-    // The counter is refused, never wrapped: a reused id would let a late
-    // cancel of an old transfer address a new one.
-    // A reconnect starts a new worker on the same pane. A cancellation sent
-    // to the old worker must never match a new operation.
-    static NEXT_TRANSFER: AtomicU64 = AtomicU64::new(1);
-    let Some(id) = next_transfer_id(&NEXT_TRANSFER) else {
+    if let FileOp::DownloadSelection { folder, names, .. } = &op
+        && !vacant_selection(folder, names)
+    {
         return lane
-            .publish(Event::Transfer {
-                pane: lane.id,
-                message: lane
-                    .text(
-                        "Счётчик передач исчерпан. Перезапустите PTSR.",
-                        "The transfer counter is exhausted. Restart PTSR.",
-                    )
-                    .to_string(),
-            })
+            .publish(op.refused(
+                lane.id,
+                lane.text(
+                    "Имя занято или путь недоступен. Ничего не добавлено.",
+                    "Name taken or path unavailable. Nothing queued.",
+                ),
+            ))
+            .await
+            .is_ok();
+    }
+    // A reconnect starts a new worker on the same pane. Never recycle IDs.
+    static NEXT_TRANSFER: AtomicU64 = AtomicU64::new(1);
+    let Some(first) = reserve_transfer_ids(&NEXT_TRANSFER, count as u64) else {
+        return lane
+            .publish(op.refused(
+                lane.id,
+                lane.text(
+                    "Счётчик передач исчерпан. Перезапустите PTSR.",
+                    "The transfer counter is exhausted. Restart PTSR.",
+                ),
+            ))
             .await
             .is_ok();
     };
+    *active += count;
+    if let FileOp::DownloadSelection {
+        request,
+        dir,
+        folder,
+        names,
+    } = op
+    {
+        for (index, name) in names.into_iter().enumerate() {
+            let op = FileOp::Download {
+                dir: dir.clone(),
+                local: folder.join(&name),
+                complete: None,
+                name,
+            };
+            if !enqueue(lane, queue, first + index as u64, op).await {
+                return false;
+            }
+        }
+        lane.publish(Event::SelectionAdmission {
+            pane: lane.id,
+            request,
+            refusal: None,
+        })
+        .await
+        .is_ok()
+    } else {
+        enqueue(lane, queue, first, op).await
+    }
+}
+
+async fn enqueue(lane: &Lane, queue: &mut VecDeque<Pending>, id: u64, op: FileOp) -> bool {
+    let (kind, name) = transfer_of(&op).expect("only individual transfers enter the queue");
     let pending = Pending { id, kind, name, op };
-    *active += 1;
     if lane
         .publish(pending.state(lane.id, TransferState::Queued))
         .await
@@ -1287,8 +1460,7 @@ async fn accept(
     {
         return false;
     }
-    #[cfg(windows)]
-    if let FileOp::Download { local, .. } = &pending.op
+    if let FileOp::Download { local, .. } | FileOp::DownloadFolder { local, .. } = &pending.op
         && lane
             .publish(Event::DownloadTarget {
                 pane: lane.id,
@@ -1406,7 +1578,13 @@ async fn run_transfer(
                 }
                 let (state,event)=match result{
                     Ok(ok)=>(TransferState::Done,ok),
-                    Err(err)=>{let terminal=if gate.unconfirmed(){TransferState::Unconfirmed}else{TransferState::Failed};(terminal,head.op.error(lane.id,err.to_string()))},
+                    Err(err)=>{
+                        let terminal=if gate.unconfirmed(){TransferState::Unconfirmed}
+                            else if head.kind==TransferKind::Upload && matches!(err.downcast_ref::<Error>(),Some(Error::DestinationExists)){
+                                TransferState::AlreadyExists
+                            }else{TransferState::Failed};
+                        (terminal,head.op.error(lane.id,err.to_string()))
+                    },
                 };
                 if lane.publish(head.state(lane.id,state)).await.is_err(){return After::Stop;}
                 return tokio::select!{biased;_=cancelled(quit)=>After::Stop,sent=lane.publish(event)=>if sent.is_ok(){After::Continue}else{After::Stop}};
@@ -1431,7 +1609,8 @@ async fn run_transfer(
                     // The transport can no longer publish. Keep the SFTP channel;
                     // it retires the dropped request before serving the next one.
                     let _=lane.publish(head.state(lane.id,TransferState::Cancelled)).await;
-                    let _=lane.publish(Event::Transfer{pane:lane.id,message:format!("{}: {}",lane.text("Отменено","Cancelled"),head.name)}).await;
+                    let message=if gate.folder_created(){lane.text("Отменено. Неполная папка и готовые файлы сохранены","Cancelled. Partial folder and completed files kept")}else{lane.text("Отменено","Cancelled")};
+                    let _=lane.publish(Event::Transfer{pane:lane.id,message:format!("{}: {}",message,head.name)}).await;
                     return After::Continue;
                 }
                 if cancel_queued(lane,queue,id).await{*active=active.saturating_sub(1);}
@@ -1555,155 +1734,6 @@ async fn files(
         let _ = tokio::time::timeout(Duration::from_secs(22), ch.close()).await;
     }
 }
-/// Binds the tunnel listener on loopback only: the requested port when the user
-/// saved one, otherwise any free port.
-async fn local_tunnel_listener(preferred: Option<u16>) -> std::io::Result<tokio::net::TcpListener> {
-    tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, preferred.unwrap_or(0))).await
-}
-
-async fn tunnel_command(
-    lane: &Lane,
-    session: &Arc<Session>,
-    tunnel: &mut tokio::task::JoinSet<()>,
-    port: Option<u16>,
-    local: Option<u16>,
-) -> Result<()> {
-    let Some(port) = port else {
-        tunnel.shutdown().await;
-        return lane
-            .publish(Event::TunnelStatus {
-                pane: lane.id,
-                ports: None,
-            })
-            .await;
-    };
-    if port == 0 || !tunnel.is_empty() {
-        return lane
-            .publish(Event::Transfer {
-                pane: lane.id,
-                message: lane.text(
-                    "Проверьте порт и остановите предыдущий туннель",
-                    "Check port and stop the existing tunnel first",
-                ),
-            })
-            .await;
-    }
-    if local == Some(0) {
-        return lane
-            .publish(Event::Transfer {
-                pane: lane.id,
-                message: lane.text("Проверьте локальный порт", "Check the local port"),
-            })
-            .await;
-    }
-    // A requested loopback port is honoured or refused; silently moving to a
-    // different port would make the saved rule point somewhere else.
-    let Ok(sock) = local_tunnel_listener(local).await else {
-        let message = match local {
-            Some(local) => format!(
-                "{}{local}{}",
-                lane.text("Локальный порт занят: ", "Local port is already in use: "),
-                lane.text(
-                    ". Закройте программу, которая его слушает, или сохраните другое правило.",
-                    ". Close the program listening there or save another rule."
-                )
-            ),
-            None => lane
-                .text(
-                    "Не удалось открыть локальный порт",
-                    "Could not open local port",
-                )
-                .to_string(),
-        };
-        return lane
-            .publish(Event::Transfer {
-                pane: lane.id,
-                message,
-            })
-            .await;
-    };
-    let local = sock.local_addr()?.port();
-    let session = session.clone();
-    let owner = lane.clone();
-    tunnel.spawn(async move {
-        while let Ok((mut client, origin)) = sock.accept().await {
-            if !origin.ip().is_loopback() {
-                continue;
-            }
-            match session.loopback_stream(port, origin.port()).await {
-                Ok(mut remote) => {
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
-                }
-                Err(_) => {
-                    let _ = owner
-                        .publish(Event::Transfer {
-                            pane: owner.id,
-                            message: owner.text(
-                                "Туннель: сервер отклонил канал",
-                                "Tunnel: server refused channel",
-                            ),
-                        })
-                        .await;
-                }
-            }
-        }
-    });
-    lane.publish(Event::TunnelStatus {
-        pane: lane.id,
-        ports: Some((local, port)),
-    })
-    .await
-}
-async fn socks_command(
-    lane: &Lane,
-    session: &Arc<Session>,
-    socks: &mut Option<socks_lane::Running>,
-    enable: bool,
-) -> Result<()> {
-    if enable {
-        if socks.is_some() {
-            return lane
-                .publish(Event::Transfer {
-                    pane: lane.id,
-                    message: lane.text(
-                        "SOCKS5-прокси уже запущен",
-                        "The SOCKS5 proxy is already running",
-                    ),
-                })
-                .await;
-        }
-        return match socks_lane::Running::start(session).await {
-            Ok(running) => {
-                let port = running.port();
-                *socks = Some(running);
-                lane.publish(Event::SocksStatus {
-                    pane: lane.id,
-                    port: Some(port),
-                })
-                .await
-            }
-            Err(_) => {
-                lane.publish(Event::Transfer {
-                    pane: lane.id,
-                    message: lane.text(
-                        "Не удалось открыть локальный порт SOCKS5",
-                        "Could not open the local SOCKS5 port",
-                    ),
-                })
-                .await
-            }
-        };
-    }
-    if let Some(running) = socks.take() {
-        running.stop().await;
-    }
-    lane.publish(Event::SocksStatus {
-        pane: lane.id,
-        port: None,
-    })
-    .await
-}
-
 // Both the command stream and the last applied geometry belong to the pane,
 // not to one transport. An unchanged (or hidden) pane sends no new resize.
 struct PaneInput {
@@ -1745,7 +1775,7 @@ async fn terminal_loop(
          Some(Op::File(FileOp::Watch(enable)))=>{metrics.send_replace(enable);},Some(Op::File(FileOp::Tunnel{remote_port,local_port}))=>tunnel_command(lane,session,&mut tunnel,remote_port,local_port).await?,Some(Op::File(FileOp::Socks(enable)))=>socks_command(lane,session,&mut socks,enable).await?,
          Some(Op::File(FileOp::Cancel(id)))=>{let _=signals.send(TransferSignal::Cancel(id));},
          Some(Op::File(FileOp::Pause(id,value)))=>{let _=signals.send(TransferSignal::Pause(id,value));},
-         Some(Op::File(op))=>if let Err(err)=jobs.try_send(op){let op=err.into_inner();lane.publish(op.error(lane.id,lane.text("Очередь SFTP занята","SFTP queue is busy"))).await?;}},
+         Some(Op::File(op))=>if let Err(err)=jobs.try_send(op){let op=err.into_inner();lane.publish(op.refused(lane.id,lane.text("Очередь SFTP занята","SFTP queue is busy"))).await?;}},
         event=pty.read()=>match event{PtyEvent::Output(bytes)|PtyEvent::Extended{bytes,..}=>lane.publish(Event::Bytes{pane:lane.id,bytes}).await?,PtyEvent::ExitStatus(s)=>exit=Some(s),PtyEvent::Eof|PtyEvent::Closed=>break}
         }
     }

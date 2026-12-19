@@ -90,6 +90,14 @@ impl Query {
             return Ok(Vec::new());
         }
         if !self.regex {
+            // Even in mixed UTF-8, an ASCII match starts and ends on byte boundaries
+            // between characters. match_indices also skips overlapping matches.
+            if self.case_sensitive && !self.whole_word && self.text.is_ascii() {
+                return Ok(hay
+                    .match_indices(self.text.as_str())
+                    .map(|(start, matched)| (start, start + matched.len()))
+                    .collect());
+            }
             return Ok(self.literal(hay));
         }
         let pattern = super::regex::Pattern::compile(&self.text, self.case_sensitive)?;
@@ -238,6 +246,30 @@ mod tests {
 
     fn query(text: &str) -> Query {
         Query::new(text)
+    }
+
+    #[test]
+    fn exact_ascii_keeps_non_overlapping_byte_ranges_in_mixed_text() {
+        let q = query("aa");
+        let hay = "😀aaaЖaaaaa";
+        assert_eq!(q.search(hay).unwrap(), [(4, 6), (9, 11), (11, 13)]);
+        for needle in ["a", "aa", "aaa", "aaaaab", "a.", "\n", "Aa"] {
+            let q = query(needle);
+            for text in [hay, "", "Aa\naa.a.a", "aaaaabaaaaab", "aЖa😀aa"] {
+                assert_eq!(q.search(text).unwrap(), q.literal(text));
+            }
+        }
+    }
+
+    #[test]
+    fn exact_ascii_switches_between_literal_and_regex_without_stale_hits() {
+        let hay = "ЖaXa. a1";
+        let mut q = query("a.");
+        assert_eq!(q.search(hay).unwrap(), [(4, 6)]);
+        q.regex = true;
+        assert_eq!(q.search(hay).unwrap(), [(2, 4), (4, 6), (7, 9)]);
+        q.regex = false;
+        assert_eq!(q.search(hay).unwrap(), [(4, 6)]);
     }
 
     #[test]

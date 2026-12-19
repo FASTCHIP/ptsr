@@ -28,6 +28,28 @@ PACK = load('ptsr_packager_preview', QA / 'package-windows-preview.py')
 ALL_GATES = object()
 
 
+class NoticeCache(unittest.TestCase):
+    def test_open_winner(self):
+        with tempfile.TemporaryDirectory() as name:
+            dest = Path(name) / 'blob.txt'
+            data = b'first notice'
+            PACK.publish_notice(dest, data)
+            with dest.open('rb') as reader:
+                PACK.publish_notice(dest, data)
+                self.assertEqual(reader.read(), data)
+                self.assertTrue(PACK.os.path.samestat(dest.stat(), PACK.os.fstat(reader.fileno())))
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    def test_conflicting_winner(self):
+        with tempfile.TemporaryDirectory() as name:
+            dest = Path(name) / 'blob.txt'
+            dest.write_bytes(b'other')
+            with self.assertRaisesRegex(ValueError, 'conflicting cached notice'):
+                PACK.publish_notice(dest, b'valid')
+            self.assertEqual(dest.read_bytes(), b'other')
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+
 @unittest.skipUnless(APPEARANCE.is_dir(), 'private appearance run not included in source archive')
 class AppearanceCases(unittest.TestCase):
     @classmethod
@@ -386,6 +408,24 @@ class CantarellNotice(unittest.TestCase):
         members = self.members_copy() if members is None else members
         return PACK.cantarell_evidence(index or self.index, members, self.manifest(members) if manifest is None else manifest)
 
+    def test_archive_gate_preserves_desktop_font_requirements(self):
+        members = self.members_copy()
+        members['NOTICE-INDEX.json'] = json.dumps(self.index).encode()
+        members['FILES.sha256'] = self.manifest(members)
+        self.assertEqual(PACK.archive_evidence('preview-r4', {}), {})
+        for revision in ('desktop-preview.1', 'desktop-preview.12-dev', 'preview-r5', 'preview-r10'):
+            with self.subTest(revision=revision):
+                self.assertEqual(PACK.archive_evidence(revision, members), {'cantarell': self.gates()})
+                broken = dict(members)
+                broken['NOTICE-INDEX.json'] = b'{}'
+                with self.assertRaisesRegex(AssertionError, 'embedded font index missing'):
+                    PACK.archive_evidence(revision, broken)
+
+    def test_archive_gate_rejects_malformed_revisions_before_reading_members(self):
+        for revision in ('desktop-preview.0', 'desktop-preview.01', 'desktop-preview.1x', 'preview-r05'):
+            with self.subTest(revision=revision), self.assertRaisesRegex(AssertionError, 'invalid release revision'):
+                PACK.archive_evidence(revision, {})
+
     def test_real_notice_passes_with_named_gates(self):
         gates = self.gates()
         self.assertEqual(set(gates), {'cantarell_notice_indexed', 'cantarell_font_sha256_pinned',
@@ -429,6 +469,20 @@ class CantarellNotice(unittest.TestCase):
     def test_missing_font_index_is_rejected(self):
         with self.assertRaises((AssertionError, KeyError)):
             PACK.cantarell_evidence({}, self.members_copy(), self.manifest(self.members))
+
+
+class DesktopGuide(unittest.TestCase):
+    def test_single_instruction(self):
+        label = 'PTSR 0.1.0-alpha.2 (desktop-preview.2-dev)'
+        line = f'Проверка версии: `PTSR.exe --version`. Ожидается `{label}`.'
+        stale = line.replace('alpha.2', 'alpha.1')
+        PACK.check_preview_guide((label + '\r\n' + line + '\r\n').encode(), label)
+        for text in (line + ' ', line + '\n\t' + stale, stale + '\n' + label,
+                     line + '\n\x00', line.replace('-dev', '')):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'version instruction'):
+                PACK.check_preview_guide(text.encode(), label)
+        with self.assertRaises(UnicodeDecodeError):
+            PACK.check_preview_guide(line.encode() + b'\xff', label)
 
 
 if __name__ == '__main__':

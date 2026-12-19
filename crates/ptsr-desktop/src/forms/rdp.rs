@@ -1,0 +1,493 @@
+//! Protocol-specific RDP pages. The outer form owns Save and Cancel.
+use super::*;
+impl ProfileForm {
+    pub(super) fn rdp_options_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Language,
+        share: &crate::state::RdpShare,
+        drive: &crate::state::RdpDrive,
+    ) {
+        let t = |a, b| lang.text(a, b);
+        if self.rdp_page == RdpPage::Display {
+            ui.checkbox(
+                &mut self.draft.rdp_options.dual_monitor,
+                t(
+                    "Запросить два виртуальных монитора рядом",
+                    "Request two virtual monitors side by side",
+                ),
+            );
+            if self.draft.rdp_options.dual_monitor {
+                ui.strong(t(
+                    "Запрос: 2 × (1024 × 768), фиксированный размер 2048 × 768",
+                    "Request: 2 × (1024 × 768), fixed desktop 2048 × 768",
+                ));
+                ui.small(t(
+                    "Без поддержки на сервере возможен один широкий экран.",
+                    "The server may provide one wide display instead.",
+                ));
+            } else {
+                ui.strong(t(
+                    "Разрешение удалённого рабочего стола",
+                    "Remote desktop resolution",
+                ));
+                egui::ComboBox::from_id_salt("rdp-resolution")
+                    .selected_text(self.draft.resolution.label())
+                    .show_ui(ui, |ui| {
+                        for r in ptsr_model::rdp::Resolution::ALL {
+                            ui.selectable_value(&mut self.draft.resolution, r, r.label());
+                        }
+                    });
+            }
+            use ptsr_model::rdp::Depth::*;
+            ui.label(t("Глубина цвета", "Color depth"));
+            ui.horizontal(|ui| {
+                for (d, label) in [
+                    (Auto, t("Авто", "Auto")),
+                    (Bpp16, "16 bpp"),
+                    (Bpp24, "24 bpp"),
+                    (Bpp32, "32 bpp"),
+                ] {
+                    ui.selectable_value(&mut self.draft.rdp_options.depth, d, label);
+                }
+            });
+            ui.small(t("Запрашивается у сервера при следующем входе. Масштаб открытой вкладки не меняется.","Requested from the server at the next login. Does not change the zoom of the open tab."));
+        } else if self.rdp_page == RdpPage::Experience {
+            let o = &mut self.draft.rdp_options;
+            use ptsr_model::rdp::LinkProfile;
+            ui.strong(t("Канал при следующем входе", "Connection on next login"));
+            ui.horizontal_wrapped(|ui| {
+                for (mode, label) in [
+                    (LinkProfile::Manual, t("Вручную", "Manual")),
+                    (LinkProfile::Low, t("Экономный", "Low bandwidth")),
+                    (LinkProfile::Lan, t("Локальная сеть", "LAN")),
+                ] {
+                    ui.selectable_value(&mut o.link, mode, label);
+                }
+            });
+            let mut preview = o.effective();
+            let manual = o.link == LinkProfile::Manual;
+            ui.add_enabled_ui(manual, |ui| {
+                let o = if manual { &mut *o } else { &mut preview };
+                for (flag, ru, en) in [
+                    (&mut o.wallpaper, "Фон рабочего стола", "Desktop background"),
+                    (
+                        &mut o.dragging,
+                        "Содержимое окна при перетаскивании",
+                        "Window contents while dragging",
+                    ),
+                    (&mut o.animations, "Анимация меню", "Menu animations"),
+                    (&mut o.styles, "Визуальные стили", "Visual styles"),
+                    (&mut o.smoothing, "Сглаживание шрифтов", "Font smoothing"),
+                    (
+                        &mut o.composition,
+                        "Композиция рабочего стола",
+                        "Desktop composition",
+                    ),
+                ] {
+                    ui.checkbox(flag, t(ru, en));
+                }
+            });
+            ui.small(t(
+                "Сервер может ограничить эффекты своей политикой.",
+                "Server policy may restrict effects.",
+            ));
+            ui.separator();
+            ui.strong(t("Обмен текстом", "Text sharing"));
+            ui.checkbox(
+                &mut o.clipboard.to_remote,
+                t(
+                    "Из системного буфера в сеанс",
+                    "System clipboard to session",
+                ),
+            );
+            ui.checkbox(
+                &mut o.clipboard.to_local,
+                t("Из сеанса в системный буфер", "Session to system clipboard"),
+            );
+            use ptsr_model::rdp::clipboard::Caution;
+            let note = match o.clipboard.caution() {
+                Some(Caution::NotAdvertised) => t("Канал выключен", "Channel off"),
+                Some(Caution::LocalPasteBlocked) => t("Только в сеанс", "To session only"),
+                Some(Caution::RemotePasteBlocked) => t("Только из сеанса", "From session only"),
+                None => t("Оба направления", "Both directions"),
+            };
+            ui.small(note);
+            ui.small(t(
+                    "В выбранных направлениях текст до 256 КиБ передаётся автоматически, без запроса. Входящий текст заменяет содержимое системного буфера.",
+                    "Text up to 256 KiB transfers automatically in the selected directions without asking. Incoming text replaces the system clipboard contents.",
+                ));
+            ui.small(t(
+                    "Текущий сеанс не изменится. При переподключении действуют новые запреты. Чтобы расширить доступ, войдите вручную.",
+                    "The current session is unchanged. Reconnecting applies new restrictions. To allow more access, sign in manually.",
+                ));
+        } else if self.rdp_page == RdpPage::Share {
+            ui.strong(t("Доступ к файлу или папке", "File or folder access"));
+            let drive_name = ptsr_model::rdp::RDP_SHARE_DOS_NAME;
+            ui.label(t(
+                    "Текущий сеанс не изменится. Автоподключение только ограничивает доступ. Чтобы дать больше прав или сменить файл или папку, войдите вручную.",
+                    "The current session is unchanged. Automatic retries can only restrict access. To grant more access or switch files or folders, sign in manually.",
+                ));
+            match self.draft.id.clone() {
+                None => {
+                    ui.small(t(
+                        "Сначала сохраните профиль: согласие привязано к его идентификатору.",
+                        "Save the profile first: the grant belongs to its identifier.",
+                    ));
+                }
+                Some(id) => {
+                    // A grant can change under this page: another window
+                    // revokes the folder or picks another one, and the next
+                    // read comes back different. That is named instead of
+                    // quietly swapping what is on screen, so nobody believes
+                    // the folder they chose is still shared. The answer to
+                    // this page's own write is not somebody else's change.
+                    let read_refused = self.share.refused == Some(ShareDispatch::Read);
+                    let answered = share.describes(&id);
+                    let known = !read_refused && answered && !share.unknown();
+                    let mut changed: Option<(&'static str, &'static str)> = None;
+                    if known {
+                        if self.share.written.as_deref() == Some(id.as_str()) {
+                            self.share.written = None;
+                        } else if let Some((_, before, access)) = self
+                            .share
+                            .shown
+                            .as_ref()
+                            .filter(|(profile, _, _)| profile == &id)
+                            && (before.as_ref() != share.root() || *access != share.access)
+                        {
+                            changed = Some(match (before.is_some(), share.root()) {
+                                (true, None) => (
+                                    "Согласие отозвано в другом окне: папка больше не передаётся.",
+                                    "The grant was revoked in another window: the folder is no longer shared.",
+                                ),
+                                (true, Some(_)) => (
+                                    "Согласие изменено в другом окне: показана папка, которую хранит хранилище.",
+                                    "The grant was changed in another window: the folder shown is the one the store holds.",
+                                ),
+                                _ => (
+                                    "Папка выдана в другом окне: показана та, что записана в согласии.",
+                                    "The folder was granted in another window: the one shown is the granted folder.",
+                                ),
+                            });
+                        }
+                        self.share.shown = Some((id.clone(), share.root().cloned(), share.access));
+                    }
+                    if self.share.refused == Some(ShareDispatch::Write) {
+                        warning(
+                            ui,
+                            t(
+                                "Изменение не отправлено. Повторите действие.",
+                                "Change not sent. Try again.",
+                            ),
+                        );
+                    }
+                    if read_refused {
+                        warning(
+                            ui,
+                            t(
+                                "Запрос папки не отправлен. Нажмите «Обновить».",
+                                "Folder request not sent. Click Refresh.",
+                            ),
+                        );
+                        if let Some(root) = share.root().filter(|_| answered) {
+                            ui.label(t("Последняя известная папка:", "Last known folder:"));
+                            ui.monospace(root.display().to_string());
+                        }
+                    } else if !answered {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(t("Чтение согласия…", "Reading the grant…"));
+                        });
+                    } else if !known {
+                        ui.label(t("Статус папки неизвестен.", "Folder status unknown."));
+                        if let Some(root) = share.root() {
+                            ui.label(t("Последняя известная папка:", "Last known folder:"));
+                            ui.monospace(root.display().to_string());
+                        }
+                        if let Some(error) = share.error() {
+                            warning(ui, error);
+                        }
+                    } else {
+                        match share.root() {
+                            Some(root) => {
+                                if share.access == Some(DriveAccess::ReadOnlyFolder) {
+                                    ui.strong(t(
+                                        "Разрешена папка, только чтение",
+                                        "Folder shared, read only",
+                                    ));
+                                } else if share.access == Some(DriveAccess::WritableFolder) {
+                                    ui.strong(t(
+                                        "Разрешена папка, чтение и запись",
+                                        "Folder shared, read and write",
+                                    ));
+                                } else if share.access == Some(DriveAccess::SingleFile) {
+                                    ui.strong(t(
+                                        "Разрешён один файл, только чтение",
+                                        "One file shared, read only",
+                                    ));
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{} {drive_name}", t("Диск", "Drive")));
+                                    ui.monospace(root.display().to_string());
+                                });
+                            }
+                            None => {
+                                ui.label(t(
+                                    "Диск не передаётся: папка не выбрана.",
+                                    "No disk is shared: no folder is chosen.",
+                                ));
+                            }
+                        }
+                        if let Some(error) = share.error() {
+                            ui.small(t("Без изменений.", "Unchanged."));
+                            warning(ui, error);
+                        }
+                        // Said out loud, not implied: the folder changed
+                        // while this page was open.
+                        if let Some((ru, en)) = changed {
+                            ui.small(t(ru, en));
+                        }
+                        // What the last session measured, never what the folder
+                        // setting suggests: a grant and a confirmed channel are
+                        // two different facts.
+                        match drive.outcome(&id, share.root()) {
+                            Some(crate::state::DriveOutcome::Attached) => {
+                                let status = t(
+                                    "Последний сеанс: сервер подтвердил канал диска, ресурс был доступен как диск",
+                                    "Last session: the server confirmed the drive channel. The share was available as drive",
+                                );
+                                ui.small(format!("{status} {drive_name}."));
+                            }
+                            Some(crate::state::DriveOutcome::Unconfirmed(state)) => warning(
+                                ui,
+                                &format!(
+                                    "{} [{state}]",
+                                    t(
+                                        "Последний сеанс: сервер не подтвердил канал диска, ресурс остался недоступным.",
+                                        "Last session: the server did not confirm the drive channel, so the share stayed unavailable.",
+                                    )
+                                ),
+                            ),
+                            // Whether the channel was measured is only shown
+                            // together with a folder the page can point at:
+                            // after a revoke there is nothing to promise, and
+                            // the line above already says no disk is shared.
+                            None if share.root().is_some() => {
+                                ui.small(t(
+                                        "Состояние канала появится после первого сеанса с этим разрешением.",
+                                        "The channel state appears after the first session with this grant.",
+                                    ));
+                            }
+                            None => {}
+                        }
+                    }
+                    let folder = DriveAccess::WritableFolder;
+                    let file = DriveAccess::SingleFile;
+                    let read_only = DriveAccess::ReadOnlyFolder;
+                    if self.share.choosing == folder {
+                        ui.horizontal_wrapped(|ui| {
+                            for (mode, label) in [
+                                (file, t("Один файл (только чтение)", "One file (read only)")),
+                                (read_only, t("Папка (только чтение)", "Folder (read only)")),
+                            ] {
+                                if ui
+                                    .add_enabled(
+                                        known && !self.share.pick.waiting(),
+                                        Button::new(label),
+                                    )
+                                    .clicked()
+                                {
+                                    self.share.choosing = mode;
+                                    self.share.pick = if mode == file {
+                                        Default::default()
+                                    } else {
+                                        crate::picker::Selection::folder()
+                                    };
+                                }
+                            }
+                        });
+                    }
+                    let mode = self.share.choosing;
+                    ui.label(match mode {
+                        DriveAccess::SingleFile => t(
+                            "Сервер сможет только читать этот файл, без доступа к папке.",
+                            "The server can only read this file, not its folder.",
+                        ),
+                        DriveAccess::ReadOnlyFolder => t(
+                            "Сервер сможет просматривать папку и читать файлы, но не изменять их.",
+                            "The server can list the folder and read files but cannot change them.",
+                        ),
+                        DriveAccess::WritableFolder => {
+                            t("Папка (чтение и запись)", "Folder (read and write)")
+                        }
+                    });
+                    ui.add_enabled_ui(known, |ui| {
+                        self.share.pick.ui(ui, lang, None, known);
+                    });
+                    let path = self.share.pick.path().filter(|_| known);
+                    // The normal folder picker grants write access. Never promote
+                    // a read-only grant on picker return or while typing a path.
+                    let confirm = mode != folder
+                        || matches!(
+                            share.access,
+                            Some(DriveAccess::ReadOnlyFolder | DriveAccess::SingleFile)
+                        );
+                    if confirm {
+                        let label = match mode {
+                            DriveAccess::SingleFile => t("Разрешить чтение", "Allow reading"),
+                            DriveAccess::ReadOnlyFolder => {
+                                t("Разрешить только чтение", "Allow read-only access")
+                            }
+                            DriveAccess::WritableFolder => {
+                                t("Разрешить чтение и запись", "Allow reading and writing")
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(path.is_some(), Button::new(label)).clicked()
+                                && let Some(root) = path
+                            {
+                                self.share.written = Some(id.clone());
+                                self.pending = Some(Box::new(match mode {
+                                    DriveAccess::SingleFile => Command::SetRdpFile {
+                                        request: 0,
+                                        profile: id.clone(),
+                                        path: root,
+                                    },
+                                    DriveAccess::ReadOnlyFolder => Command::SetRdpReadOnlyFolder {
+                                        request: 0,
+                                        profile: id.clone(),
+                                        root,
+                                    },
+                                    DriveAccess::WritableFolder => Command::SetRdpShare {
+                                        request: 0,
+                                        profile: id.clone(),
+                                        root,
+                                    },
+                                }));
+                            } else if !ui
+                                .button(if mode == file {
+                                    t("Отменить выбор файла", "Cancel file selection")
+                                } else {
+                                    t("Отменить выбор папки", "Cancel folder selection")
+                                })
+                                .clicked()
+                            {
+                                return;
+                            }
+                            self.share.pick = crate::picker::Selection::folder();
+                            self.share.choosing = folder;
+                        });
+                    } else if let Some(root) = path {
+                        self.share.pick = crate::picker::Selection::folder();
+                        if !same_folder(share.root().map(PathBuf::as_path), &root) {
+                            self.share.written = Some(id.clone());
+                            self.pending = Some(Box::new(Command::SetRdpShare {
+                                request: 0,
+                                profile: id.clone(),
+                                root,
+                            }));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let has_folder = share.root().is_some();
+                        let dialog_running = self.share.pick.waiting();
+                        let refresh = refresh_offered(
+                            answered || read_refused,
+                            dialog_running,
+                            self.pending.is_some(),
+                        );
+                        if ui
+                            .add_enabled(
+                                revoke_offered(
+                                    known,
+                                    has_folder,
+                                    dialog_running,
+                                    self.pending.is_some(),
+                                ),
+                                Button::new(t("Отозвать", "Revoke")),
+                            )
+                            .clicked()
+                        {
+                            self.share.written = Some(id.clone());
+                            self.share.pick = crate::picker::Selection::folder();
+                            self.share.choosing = folder;
+                            self.pending = Some(Box::new(Command::ClearRdpShare {
+                                request: 0, // Assigned by Workspace on dispatch.
+                                profile: id.clone(),
+                            }));
+                        }
+                        if ui
+                            .add_enabled(refresh, Button::new(t("Обновить", "Refresh")))
+                            .clicked()
+                        {
+                            self.share.pick = crate::picker::Selection::folder();
+                            self.share.choosing = folder;
+                            self.share.asked = None;
+                        }
+                    });
+                    // Said out loud instead of leaving a grey button without a
+                    // reason: the revoke is unavailable only while the system
+                    // dialog of this very page is running.
+                    if self.share.pick.waiting() && share.root().is_some() {
+                        ui.small(t(
+                                "Пока открыт системный диалог выбора, отзыв недоступен: сначала отмените или завершите выбор.",
+                                "The grant cannot be revoked while the system folder dialog is open: cancel or finish the choice first.",
+                            ));
+                    }
+                    // The same honesty for the only read on this page: a
+                    // refresh during a choice or a write would hide the
+                    // folder the person just picked. With an answer on
+                    // screen this is exactly the gate's negation.
+                    if known && (self.share.pick.waiting() || self.pending.is_some()) {
+                        ui.small(t(
+                                "«Обновить» недоступно, пока идёт выбор папки или не завершена запись согласия: повторное чтение скрыло бы выбранное.",
+                                "Refresh is unavailable while a folder is being chosen or the grant write has not finished: a second read would hide the folder you picked.",
+                            ));
+                    }
+                }
+            }
+            ui.small(t(
+                    "Разрешение сохраняется в профиле до замены или отзыва и касается только выбранного файла или папки.",
+                    "The profile keeps this grant until replaced or revoked. It covers only the selected file or folder.",
+                ));
+        } else if self.rdp_page == RdpPage::Export {
+            if let Some(params) = self.import.ui(ui, lang) {
+                self.apply_import(params);
+            }
+            ui.small(t(
+                "Параметры оформления из файла переключают профиль канала на «Вручную».",
+                "Importing visual effects switches the connection preset to Manual.",
+            ));
+            ui.separator();
+            self.export.ui(
+                ui,
+                lang,
+                &self.draft.host,
+                &self.port,
+                &self.draft.username,
+                (self.draft.resolution, self.draft.rdp_options),
+            );
+        } else {
+            ui.strong(t("Проверка сервера", "Server verification"));
+            ui.radio_value(
+                &mut self.draft.rdp_options.strict_name,
+                false,
+                t(
+                    "Предупреждать при несовпадении IP и разрешать доверие по отпечатку",
+                    "Warn on IP mismatch and allow fingerprint approval",
+                ),
+            );
+            ui.radio_value(
+                &mut self.draft.rdp_options.strict_name,
+                true,
+                t(
+                    "Требовать совпадения имени или IP",
+                    "Require a matching name or IP",
+                ),
+            );
+            ui.label(t("При первом входе сверьте SHA-256 сертификата. Изменившийся сертификат блокирует подключение до отправки пароля.","Verify the certificate SHA-256 on first use. A changed certificate blocks the connection before credentials are sent."));
+            ui.small(t("Встроенный клиент: NLA / NTLM, сертификат RSA. Kerberos и перенаправление локальных устройств не поддерживаются.","Built-in client: NLA / NTLM and RSA certificate. Kerberos and local device redirection are not supported."));
+        }
+    }
+}

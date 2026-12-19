@@ -19,92 +19,9 @@ impl PtsrApp {
             self.rdp_area(ui, active, s.language, blocked);
             return;
         }
-        let Some(g) = self.ws.group(active) else {
-            return;
-        };
-        let owner = g.id;
-        let mode = g.split;
-        let panes = g.panes.clone();
         let lang = s.language;
-        let p = s.theme.palette();
-        let t = |a, b| lang.text(a, b);
-        let mut change = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.small(t("Раскладка:", "Layout:"));
-            for m in [Split::One, Split::Columns, Split::Rows, Split::Grid] {
-                if ui.selectable_label(m == mode, m.label(lang)).clicked() && m != mode {
-                    change = Some(m);
-                }
-            }
-            if ui
-                .add(raised(t("Найти", "Find")))
-                .on_hover_text("Ctrl+Shift+F")
-                .clicked()
-            {
-                self.open_find();
-            }
-            let live = self
-                .ws
-                .active_tab()
-                .is_some_and(|t| t.stage == Stage::Connected);
-            if ui
-                .add_enabled(live, raised(t("Строка…", "Send line…")))
-                .clicked()
-            {
-                self.dialog = Some(Dialog::Tools(Tool::line(active)));
-            }
-            if let Some(tab) = self.ws.tab_mut(active).filter(|t| t.connected_ssh()) {
-                let label = if tab.mux.token != 0 {
-                    t("● Фоновые сеансы", "● Background sessions")
-                } else {
-                    t("Фоновые сеансы", "Background sessions")
-                };
-                if ui
-                    .add_enabled(!blocked, egui::Button::new(label).selected(tab.mux.visible))
-                    .clicked()
-                {
-                    tab.mux.visible = !tab.mux.visible;
-                    if tab.mux.visible && tab.mux.token == 0 {
-                        self.ws
-                            .mux_request(active, ptsr_model::mux::Request::Refresh);
-                    }
-                }
-            }
-            if self.ws.active_tab().is_some_and(Tab::connected_ssh)
-                && ui.add(raised(t("Туннель…", "Tunnel…"))).clicked()
-            {
-                self.dialog = Some(Dialog::Tools(Tool::Tunnel {
-                    pane: active,
-                    port: String::new(),
-                    local: String::new(),
-                }));
-            }
-            if ui
-                .add_enabled(
-                    self.ws.active_tab().is_some(),
-                    raised(t("Диагностика", "Diagnostics")),
-                )
-                .clicked()
-            {
-                self.dialog = Some(Dialog::Tools(Tool::Diagnostics { pane: active }));
-            }
-            if ui
-                .add_enabled(
-                    self.ws.ready && !self.ws.offline,
-                    raised(t("Макросы", "Macros")),
-                )
-                .clicked()
-            {
-                self.dialog = Some(Dialog::Tools(Tool::book(active)));
-            }
-        });
-        if let Some(mode) = change {
-            if self.ws.needs_confirmation(owner, mode) {
-                self.dialog = Some(Dialog::Tools(Tool::Layout { owner, split: mode }));
-            } else {
-                self.ws.change_layout(owner, mode, false);
-            }
-            ui.ctx().request_repaint();
+        if !self.inline_tools() {
+            ui.horizontal(|ui| self.pane_commands(ui, active, s, blocked));
         }
         let blocked = blocked || self.dialog.is_some();
         let mux_focus = self.mux_bar(ui, active, lang, blocked);
@@ -115,6 +32,136 @@ impl PtsrApp {
         if !obstructed && searching {
             self.search_bar(ui, active, lang);
         }
+        self.draw_cells(ui, active, s, obstructed, searching);
+    }
+    pub(super) fn pane_commands(
+        &mut self,
+        ui: &mut Ui,
+        active: PaneId,
+        s: &Settings,
+        blocked: bool,
+    ) {
+        let Some(g) = self.ws.group(active) else {
+            return;
+        };
+        let owner = g.id;
+        let mode = g.split;
+        let lang = s.language;
+        let t = |a, b| lang.text(a, b);
+        let mut change = None;
+        {
+            let wide =
+                ui.available_width() >= 940. && s.interface == ptsr_model::Interface::ClassicPro;
+            let mut layout = |ui: &mut Ui| {
+                for m in [Split::One, Split::Columns, Split::Rows, Split::Grid] {
+                    if ui.selectable_label(m == mode, m.label(lang)).clicked() && m != mode {
+                        change = Some(m);
+                    }
+                }
+            };
+            if wide {
+                layout(ui);
+            } else {
+                ui.menu_button(t("Раскладка", "Layout"), layout);
+            }
+            if ui
+                .add(raised(t("Найти", "Find")))
+                .on_hover_text("Ctrl+Shift+F")
+                .clicked()
+            {
+                self.open_find();
+            }
+            let mut actions = |ui: &mut Ui| {
+                let live = self
+                    .ws
+                    .active_tab()
+                    .is_some_and(|t| t.stage == Stage::Connected);
+                if ui
+                    .add_enabled(live, raised(t("Строка…", "Send line…")))
+                    .clicked()
+                {
+                    self.dialog = Some(Dialog::Tools(Tool::line(active)));
+                }
+                if let Some(tab) = self.ws.tab_mut(active).filter(|t| t.connected_ssh()) {
+                    let label = if tab.mux.token != 0 {
+                        t("● Фоновые сеансы", "● Background sessions")
+                    } else {
+                        t("Фоновые сеансы", "Background sessions")
+                    };
+                    if ui
+                        .add_enabled(!blocked, egui::Button::new(label).selected(tab.mux.visible))
+                        .clicked()
+                    {
+                        tab.mux.visible = !tab.mux.visible;
+                        if tab.mux.visible && tab.mux.token == 0 {
+                            self.ws
+                                .mux_request(active, ptsr_model::mux::Request::Refresh);
+                        }
+                    }
+                }
+                if self.ws.active_tab().is_some_and(Tab::connected_ssh)
+                    && ui.add(raised(t("Туннель…", "Tunnel…"))).clicked()
+                {
+                    self.dialog = Some(Dialog::Tools(Tool::Tunnel {
+                        pane: active,
+                        port: String::new(),
+                        local: String::new(),
+                    }));
+                }
+                if ui
+                    .add_enabled(
+                        self.ws.active_tab().is_some(),
+                        raised(t("Диагностика", "Diagnostics")),
+                    )
+                    .clicked()
+                {
+                    self.dialog = Some(Dialog::Tools(Tool::Diagnostics { pane: active }));
+                }
+                if ui
+                    .add_enabled(
+                        self.ws.ready && !self.ws.offline,
+                        raised(t("Макросы", "Macros")),
+                    )
+                    .clicked()
+                {
+                    self.dialog = Some(Dialog::Tools(Tool::book(active)));
+                }
+            };
+            if wide {
+                actions(ui);
+            } else {
+                ui.menu_button(t("Ещё", "More"), actions);
+            }
+            if self.inline_tools()
+                && let Some(tab) = self.ws.tab_mut(active)
+            {
+                ui.menu_button("Aa", |ui| session_style_menu(ui, tab, lang));
+            }
+        }
+        if let Some(mode) = change {
+            if self.ws.needs_confirmation(owner, mode) {
+                self.dialog = Some(Dialog::Tools(Tool::Layout { owner, split: mode }));
+            } else {
+                self.ws.change_layout(owner, mode, false);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    fn draw_cells(
+        &mut self,
+        ui: &mut Ui,
+        active: PaneId,
+        s: &Settings,
+        obstructed: bool,
+        searching: bool,
+    ) {
+        let Some(g) = self.ws.group(active) else {
+            return;
+        };
+        let mode = g.split;
+        let panes = g.panes.clone();
+        let p = s.theme.palette();
+        let t = |a, b| s.language.text(a, b);
         let available = ui.available_rect_before_wrap();
         let (nx, ny) = mode.dimensions();
         let size = available.size() / Vec2::new(nx as f32, ny as f32);
@@ -139,9 +186,10 @@ impl PtsrApp {
                 Stroke::new(1.0, rgb(border)),
                 egui::StrokeKind::Inside,
             );
-            if sub
-                .selectable_label(id == active, format!("{} {}", t("Панель", "Pane"), i + 1))
-                .clicked()
+            if !self.inline_tools()
+                && sub
+                    .selectable_label(id == active, format!("{} {}", t("Панель", "Pane"), i + 1))
+                    .clicked()
             {
                 pick = Some(id);
             }
@@ -178,10 +226,27 @@ impl PtsrApp {
         };
         let connected = tab.stage == Stage::Connected;
         let mut reconnect = false;
+        let mut restrict_retry = false;
         let mut stop_text = false;
         let mut stop_drive = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("RDP · {}", stage_name(lang, tab.stage)));
+            // The profile supplies the initial settings. A resize request is not
+            // evidence that the peer has actually changed the desktop size.
+            if connected {
+                ui.small(t("Старт: профиль", "Start: profile")).on_hover_text(t(
+                    "Начальные параметры взяты из профиля. Размер кадра — по полученному изображению, а не по запросу на изменение.",
+                    "Initial settings come from the profile. Frame size follows the received image, not the resize request.",
+                ));
+                let size = desktop.displayed_size().map_or_else(|| "—".to_owned(), |(w,h)| format!("{w}×{h}"));
+                // A fixed slot avoids wrapping the toolbar back and forth when
+                // automatic resizing crosses a digit boundary.
+                let label = format!("{} {size}", t("Кадр:", "Frame:"));
+                ui.add_sized([138.0, ui.spacing().interact_size.y], egui::Label::new(egui::RichText::new(label).small()).truncate());
+            }
+            if desktop.no_drive_or_text {
+                ui.strong(t("Без диска и обмена текстом", "No drive or text sharing"));
+            }
             if desktop.print_controls(ui, lang, blocked) {
                 self.dialog = Some(Dialog::SavePrint {
                     pane,
@@ -190,6 +255,31 @@ impl PtsrApp {
                 });
             }
             if connected {
+                if let Some(requested) = desktop.reader_requested.upgrade() {
+                    ui.small(if requested.load(std::sync::atomic::Ordering::Relaxed) {
+                        t("Считыватель PTSR: сервер запросил список · получение не подтверждено", "PTSR reader: server requested list · receipt unconfirmed")
+                    } else {
+                        t("Считыватель PTSR: ожидание запроса списка", "PTSR reader: waiting for list request")
+                    });
+                }
+                if let Some(tone) = &mut desktop.tone {
+                    use std::sync::mpsc::TryRecvError;
+                    let ended = loop {
+                        match tone.updates.try_recv() {
+                            Ok(samples) => tone.samples = samples,
+                            Err(e) => break e == TryRecvError::Disconnected,
+                        }
+                    };
+                    if tone.samples > 0 {
+                        let issued = t("Сигнал: выдано отсчётов", "Tone: samples supplied");
+                        let note = t("приём сервером не подтверждён", "server receipt unconfirmed");
+                        ui.small(format!("{issued}: {} · {note}", tone.samples));
+                    } else if ended {
+                        ui.small(t("Сигнал: канал закрыт без данных", "Tone: channel closed without data"));
+                    } else {
+                        ui.small(t("Сигнал: ожидание запроса", "Tone: waiting for request"));
+                    }
+                }
                 if let Some(meter) = desktop.sound.as_ref().and_then(std::sync::Weak::upgrade)
                     && let Some((frames, left, right)) = meter.reading()
                 {
@@ -246,12 +336,30 @@ impl PtsrApp {
                     "Click the image to send input",
                 ));
             } else if matches!(tab.stage, Stage::Closed | Stage::Failed) {
+                let can_reconnect = can_reconnect && desktop.print.is_none();
+                if matches!(desktop.print, Some(crate::rdp_view::PrintJob::Ready(_))) {
+                    ui.small(t(
+                        "Сохраните или сбросьте задание перед повтором.",
+                        "Save or discard the job before reconnecting.",
+                    ));
+                }
                 reconnect = ui
                     .add_enabled(
                         can_reconnect,
                         Button::new(t("Подключиться снова", "Reconnect")),
                     )
                     .clicked();
+                if !desktop.no_drive_or_text {
+                    restrict_retry = ui
+                        .add_enabled(
+                            can_reconnect,
+                            Button::new(t(
+                                "Повторить без диска и обмена текстом",
+                                "Reconnect without drive or text sharing",
+                            )),
+                        )
+                        .clicked();
+                }
             }
         });
         if !tab.message.is_empty() {
@@ -276,6 +384,12 @@ impl PtsrApp {
                 // this borrow of the pane ends, because a pane without a live
                 // session keeps it and must forget the request instead.
                 lost_resize = !self.ws.send_rdp_resize(pane, width, height);
+            }
+        } else if restrict_retry {
+            if let Some(profile) = self.ws.group(pane).and_then(|group| group.target.clone()) {
+                self.ws.focus(pane);
+                self.dialog = Some(Dialog::RetryRestricted { pane, profile });
+                ui.ctx().request_repaint();
             }
         } else if reconnect {
             self.ws.reconnect_rdp(pane);

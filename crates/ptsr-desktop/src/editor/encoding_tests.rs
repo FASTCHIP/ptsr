@@ -230,7 +230,7 @@ fn failed_transcode_keeps_the_target_and_unlocks_the_selector() {
     assert!(
         draw(&ctx, &mut ed)
             .iter()
-            .any(|(s, _)| s == "Следующая запись перекодирует файл: Windows-1251 → UTF-8")
+            .any(|(s, _)| s == "Перекодировка при записи на сервер: Windows-1251 → UTF-8")
     );
     click_label(&ctx, &mut ed, "Windows-1251");
     assert_eq!(ed.save_encoding(), EditorEncoding::Cp1251);
@@ -251,7 +251,7 @@ fn the_encoding_selector_shows_the_opened_encoding_and_switches_the_target() {
     assert!(
         !seen
             .iter()
-            .any(|s| s.starts_with("Следующая запись перекодирует файл:")),
+            .any(|s| s.starts_with("Перекодировка при записи на сервер:")),
         "no transcode hint while the target equals the opened encoding"
     );
     // Choosing the other encoding changes only the target of the next write.
@@ -263,7 +263,7 @@ fn the_encoding_selector_shows_the_opened_encoding_and_switches_the_target() {
     assert!(
         labels
             .iter()
-            .any(|(s, _)| s == "Следующая запись перекодирует файл: Windows-1251 → UTF-8"),
+            .any(|(s, _)| s == "Перекодировка при записи на сервер: Windows-1251 → UTF-8"),
         "the transcode must be stated before the write"
     );
     // A confirmed write makes the chosen encoding the one on the server, so the
@@ -283,7 +283,36 @@ fn the_encoding_selector_shows_the_opened_encoding_and_switches_the_target() {
     assert!(
         !labels
             .iter()
-            .any(|(s, _)| s.starts_with("Следующая запись перекодирует файл:")),
+            .any(|(s, _)| s.starts_with("Перекодировка при записи на сервер:")),
         "after a confirmed write the file is already transcoded"
     );
+}
+
+#[test]
+fn local_copy_is_utf8_even_when_the_server_target_is_windows_1251() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.txt");
+    let ctx = Context::default();
+    let mut ed = opened_cp1251();
+    ed.picker = Selection::chosen(path.clone());
+    ed.draft.as_mut().unwrap().body.push_str("Я\n");
+    ed.draft_changed();
+    let labels = draw(&ctx, &mut ed);
+    assert!(
+        labels
+            .iter()
+            .any(|(s, _)| s.contains("Локальная копия — UTF-8 без шифрования PTSR."))
+    );
+    click_label(&ctx, &mut ed, "Сохранить локальную копию");
+    assert!(ed.writing.is_some() && ed.dirty && !ed.remote_saving);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ed.writing.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = ctx.run_ui(Default::default(), |_| {
+            assert!(matches!(ed.show(&ctx, Language::Ru, true), Action::Stay));
+        });
+    }
+    assert!(!ed.dirty);
+    assert_eq!(ed.save_encoding(), EditorEncoding::Cp1251);
+    assert_eq!(std::fs::read(path).unwrap(), "имя=1\r\nЯ\r\n".as_bytes());
 }

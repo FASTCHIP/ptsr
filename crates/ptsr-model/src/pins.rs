@@ -146,28 +146,18 @@ pub fn parse(record: &str) -> Vec<Pin> {
 /// leftover from an earlier certificate; until a person revokes it, the window
 /// must say so rather than show two rows that look equally current.
 pub fn conflicts(rows: &[Pin]) -> Vec<(String, u16)> {
-    let mut out: Vec<(String, u16)> = Vec::new();
+    let mut seen = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
-        let same = rows
-            .iter()
-            .filter(|other| other.host == row.host && other.port == row.port)
-            .count();
-        let distinct = rows
-            .iter()
-            .find(|other| {
-                other.host == row.host
-                    && other.port == row.port
-                    && other.fingerprint != row.fingerprint
-            })
-            .is_some();
-        if same > 1 && distinct {
-            let address = row.address();
-            if !out.contains(&address) {
-                out.push(address);
-            }
-        }
+        let (first, differs) = seen
+            .entry((row.host.as_str(), row.port))
+            .or_insert((row.fingerprint.as_str(), false));
+        *differs |= *first != row.fingerprint.as_str();
     }
-    out
+    // Emit each address once in record order, not in discovery or hash order.
+    rows.iter()
+        .filter(|row| matches!(seen.remove(&(row.host.as_str(), row.port)), Some((_, true))))
+        .map(Pin::address)
+        .collect()
 }
 
 #[cfg(test)]
@@ -257,6 +247,18 @@ mod tests {
         assert!(encode(&rows).is_none());
         rows[0].0 = "x".repeat(MAX_RECORD);
         assert!(encode(&rows[..1]).is_none());
+    }
+
+    #[test]
+    fn conflicts_keep_first_address_order_even_when_the_second_address_changes_first() {
+        let record = format!(
+            "b\t22\t{A}\na\t22\t{B}\nb\t23\t{B}\na\t22\t{A}\nb\t22\t{A}\nb\t22\t{B}\nb\t22\t{A}\n"
+        );
+        let rows = parse(&record);
+        assert_eq!(rows.len(), 7);
+        assert!(conflicts(&rows[..3]).is_empty());
+        assert_eq!(conflicts(&rows[..5]), vec![("a".into(), 22)]);
+        assert_eq!(conflicts(&rows), vec![("b".into(), 22), ("a".into(), 22)]);
     }
 
     #[test]

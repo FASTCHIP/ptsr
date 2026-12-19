@@ -2,7 +2,12 @@ use super::tests::{click_at, fixture, frame, inspect};
 use super::*;
 use ptsr_model::mux::{Engine, Inventory, Package, Reply, Request, Target};
 fn click(app: &mut PtsrApp, ctx: &egui::Context, at: f64, needle: &str) {
-    let positions = inspect(&frame(app, ctx, at, vec![])).0;
+    let view = if needle == "Фоновые сеансы" {
+        super::tests::open_menu(app, ctx, at, "Ещё")
+    } else {
+        frame(app, ctx, at, vec![])
+    };
+    let positions = inspect(&view).0;
     let (_, pos) = positions
         .iter()
         .find(|(t, _)| t == needle)

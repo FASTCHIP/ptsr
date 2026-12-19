@@ -14,8 +14,26 @@ EN=('Settings','Theme','Interface scale','Font weight','Save','Reset appearance'
 def pick(w,label,value):
     rows=w.command('list');a=next(x for x in rows if x['type']=='ControlType.Text' and x['name']==label and x['enabled']);hits=[x for x in rows if x['type']=='ControlType.ComboBox' and x['enabled'] and abs((x['y']+x['h']/2)-(a['y']+a['h']/2))<max(a['h'],x['h'])/2];assert len(hits)==1,(label,len(hits));c=hits[0];w.command('click',c['name'],c);time.sleep(.15);w.click(value)
 
-def ink(w,label,out):
-    time.sleep(.20);a=w.choose(lambda n:n==label);assert w.owned();im=ImageGrab.grab(window=w.hw).convert('RGB');pt=wintypes.POINT();assert user.ClientToScreen(w.hw,ctypes.byref(pt));x=a['x']-pt.x;y=a['y']-pt.y;box=(math.floor(x),math.floor(y),math.ceil(x+a['w']),math.ceil(y+a['h']));assert box[0]>=0 and box[1]>=0 and box[2]<=im.width and box[3]<=im.height;crop=im.crop(box);crop.save(out);return label_ink(crop,(0,0,0),(50,150,90))
+def ink(w, label, out):
+    language = {RU[6]: 'ru', EN[6]: 'en'}[label]
+    im, bounds = w.evidence_frame(language, [('Text', label)])
+    x, y, width, height = bounds[label]
+    box = math.floor(x), math.floor(y), math.ceil(x+width), math.ceil(y+height)
+    if box[0] < 0 or box[1] < 0 or box[2] > im.width or box[3] > im.height:
+        raise RuntimeError('label outside capture')
+    crop = im.crop(box)
+    result = label_ink(crop, (0, 0, 0), (50, 150, 90))
+    crop.save(out)
+    return result
+
+
+def black_frame(image, bounds):
+    counts = image.getcolors(image.width * image.height)
+    total, color = max(counts)
+    if color != (0, 0, 0) or sum(n == total for n, _ in counts) != 1:
+        raise RuntimeError('expected dominant black background')
+    return {'dominant_rgb': color}
+
 
 def owned_image_path(w, expected):
     assert w.owned()
@@ -49,13 +67,15 @@ def run(args,report):
             subprocess.run([args.seed.resolve(),h,str(peer.port)],cwd=h,env=env,check=True,timeout=10,capture_output=True)
             with sm.Window(args.exe.resolve(),h,env) as w:
                 image=owned_image_path(w,args.exe);assert image['sha256']==report['exe_sha256'];report.setdefault('running_images',[]).append(image)
-                w.choose(lambda n:n=='Учётные записи');w.click('Язык: Русский');row=w.choose(lambda n:n.startswith('▣') and 'QA Loopback' in n);w.click(row['name']);w.click(w.choose(lambda n:n.startswith('▷') and 'Connect' in n)['name']);w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:'nested' in n);w.click('▤');w.choose(lambda n:n==EN[6]);before=peer.status();assert len(before['auth'])==1
+                w.switch_language()
+                w.select_ssh(peer)
+                w.choose(lambda n:n==peer.fp);w.click('Trust');w.choose(lambda n:'nested' in n);w.click('▤');w.choose(lambda n:n==EN[6]);before=peer.status();assert len(before['auth'])==1
                 def apply(items):
                     w.click(lang[0]);w.choose(lambda n:n==lang[5]);
                     for l,v in items:pick(w,l,v)
                     w.click(lang[4]);time.sleep(.22)
                 for lang,loc,lw,rw,bw in [(EN,'en','Light weight','Regular','Bold'),(RU,'ru','Тонкий','Обычный','Жирный')]:
-                    if lang==RU:w.click('Language: English');w.choose(lambda n:n=='Учётные записи')
+                    if lang==RU:w.switch_language('en')
                     if lang==EN:apply([(lang[1],'Black & green')]);assert settings()['theme']=='black-green'
                     for wt,choice in [('light',lw),('regular',rw),('bold',bw)]:
                         apply([(lang[3],choice)]);s=settings();assert s['ui_font_weight']==wt and s['ui_scale_percent']==100 and s['font_size']==14
@@ -64,7 +84,7 @@ def run(args,report):
                 for scale in [80,150]:
                     apply([(lang[2],f'{scale}%')]);assert settings()['ui_scale_percent']==scale;samples[f'scale-{scale}']=ink(w,lang[6],out/f'scale-{scale}.png')
                 assert samples['scale-80']['height']<samples['ru-bold']['height']<samples['scale-150']['height'];after=peer.status();assert before['auth']==after['auth'] and before['connections']==after['connections'] and not any(e['kind']=='close' for e in after['events']);report['one_live_ssh_login']=True
-                w.capture(out/'black-green-ru-150.png');assert settings()['ui_font_weight']=='bold'
+                w.capture(out/'black-green-ru-150.png', language='ru', anchors=[('Text', RU[6])], validate=black_frame);assert settings()['ui_font_weight']=='bold'
             with sm.Window(args.exe.resolve(),h,env) as w:
                 image=owned_image_path(w,args.exe);assert image['sha256']==report['exe_sha256'];report.setdefault('running_images',[]).append(image)
                 restart=ink(w,RU[6],out/'after-restart.png');assert restart['height']==samples['scale-150']['height'] and abs(restart['ink']-samples['scale-150']['ink'])<=samples['scale-150']['ink']*0.05;report['restart']=restart

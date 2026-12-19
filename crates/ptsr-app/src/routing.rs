@@ -108,6 +108,18 @@ pub(crate) enum FileOp {
         dir: String,
         name: String,
         local: PathBuf,
+        complete: Option<std::sync::mpsc::SyncSender<u64>>,
+    },
+    DownloadFolder {
+        dir: String,
+        name: String,
+        local: PathBuf,
+    },
+    DownloadSelection {
+        request: u64,
+        dir: String,
+        folder: PathBuf,
+        names: Vec<String>,
     },
     /// Stop one transfer of this lane. It travels on a separate, unbounded
     /// channel: a cancel must never be dropped because the job queue is full,
@@ -127,6 +139,10 @@ pub(crate) enum FileOp {
         shown: u32,
         requested: u32,
     },
+    CheckPair {
+        request: u64,
+        pair: ptsr_model::compare::Pair,
+    },
     /// Compare one remote directory with one local folder. Read-only on both
     /// sides: no staging file, no upload, no delete.
     Compare {
@@ -144,6 +160,19 @@ pub(crate) enum FileOp {
     },
 }
 impl FileOp {
+    /// Only for requests that never reached Queued. An admitted transfer
+    /// reports its terminal state by ID, even when the worker fails.
+    pub fn refused(&self, pane: PaneId, message: String) -> Event {
+        match self {
+            Self::Download { local, .. } => Event::DownloadRefused {
+                pane,
+                local: local.clone(),
+                message,
+            },
+            _ => self.error(pane, message),
+        }
+    }
+
     pub fn error(&self, pane: PaneId, message: String) -> Event {
         match self {
             Self::Watch(_) => Event::Metrics {
@@ -162,6 +191,16 @@ impl FileOp {
                 pane,
                 request: *request,
                 message,
+            },
+            Self::CheckPair { request, .. } => Event::PairChecked {
+                pane,
+                request: *request,
+                equal: None,
+            },
+            Self::DownloadSelection { request, .. } => Event::SelectionAdmission {
+                pane,
+                request: *request,
+                refusal: Some(message),
             },
             Self::Compare { request, .. } => Event::CompareFailed {
                 pane,
@@ -335,6 +374,27 @@ pub(crate) async fn cancelled(stop: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_refusal_is_scoped_and_not_a_worker_failure() {
+        let path = PathBuf::from("stage-7/private.bin");
+        let op = FileOp::Download {
+            dir: "/".into(),
+            name: "private.bin".into(),
+            local: path.clone(),
+            complete: None,
+        };
+        let event = op.refused(5, "busy".into());
+        assert!(!format!("{event:?}").contains("private.bin"));
+        assert!(
+            matches!(event, Event::DownloadRefused { pane: 5, local, message }
+            if local == path && message == "busy")
+        );
+        assert!(matches!(
+            op.error(5, "failed".into()),
+            Event::Transfer { pane: 5, .. }
+        ));
+    }
 
     #[test]
     fn matching_fingerprint_cannot_approve_another_jump_step() {

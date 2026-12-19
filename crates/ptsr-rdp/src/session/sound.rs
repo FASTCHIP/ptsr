@@ -182,4 +182,35 @@ mod tests {
         s.receive(&offer[..12]);
         assert!(!s.negotiated);
     }
+
+    #[test]
+    fn team11_truncated_reoffer_needs_fresh_formats() {
+        let mut offer = vec![0; 24];
+        offer[0] = 7;
+        offer[2] = 38;
+        offer[18] = 1;
+        offer[21] = 8;
+        offer.extend_from_slice(&PCM);
+
+        let wave = [
+            13, 0, 16, 0, 1, 2, 0, 0, 255, 0, 0, 0, 7, 0, 0, 0, 0, 128, 255, 127,
+        ];
+
+        for n in 1..offer.len() {
+            let mut s = Sound::new(Box::new(Once(true)));
+            assert_eq!(s.receive(&offer).len(), 2, "prefix {n}");
+            assert!(s.receive(&offer[..n]).is_empty(), "prefix {n}");
+            assert!(s.receive(&wave).is_empty(), "prefix {n}");
+
+            assert_eq!(s.receive(&offer).len(), 2, "prefix {n}");
+            let ack = s.receive(&wave);
+            assert_eq!(ack.len(), 1, "prefix {n}");
+            assert_eq!(
+                ack[0].encode_unframed_pdu().unwrap(),
+                [5, 0, 4, 0, 1, 2, 255, 0],
+                "prefix {n}"
+            );
+            assert!(s.receive(&wave).is_empty(), "prefix {n}");
+        }
+    }
 }

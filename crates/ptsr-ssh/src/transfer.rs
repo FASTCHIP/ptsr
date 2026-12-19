@@ -217,6 +217,7 @@ enum Phase {
 }
 #[derive(Clone)]
 pub struct TransferGate {
+    created: std::sync::Arc<std::sync::atomic::AtomicBool>,
     phase: tokio::sync::watch::Sender<Phase>,
     /// The last offset the worker reported. `watch` keeps only the current
     /// value, so a slow pane reads the newest offset instead of a backlog.
@@ -225,12 +226,17 @@ pub struct TransferGate {
 impl Default for TransferGate {
     fn default() -> Self {
         Self {
+            created: Default::default(),
             phase: tokio::sync::watch::channel(Phase::Active).0,
             progress: tokio::sync::watch::channel(None).0,
         }
     }
 }
 impl TransferGate {
+    /// A later error or accepted cancellation leaves this root and completed children.
+    pub fn folder_created(&self) -> bool {
+        self.created.load(std::sync::atomic::Ordering::Acquire)
+    }
     fn transition(&self, from: Phase, to: Phase) -> bool {
         self.phase.send_if_modified(|phase| {
             if *phase != from {
@@ -350,6 +356,22 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verification {
+    Published,
+    Pair,
+}
+impl Verification {
+    // A published copy that fails verification remains a tree mismatch.
+    // For a read-only comparison only an actual byte difference counts.
+    fn incomplete(self) -> Result<bool> {
+        match self {
+            Self::Published => Ok(false),
+            Self::Pair => Err(Error::LengthChanged),
+        }
+    }
+}
+
 type Reply<T> = oneshot::Sender<Result<T>>;
 enum Job {
     EditorRead(String, Reply<editor::Readback>),
@@ -364,12 +386,13 @@ enum Job {
         Reply<u64>,
     ),
     Download(String, PathBuf, String, TransferGate, Reply<u64>),
+    DownloadFolder(String, PathBuf, TreeLimits, TransferGate, Reply<u64>),
     Remove(String, String, bool, Reply<()>),
     Chmod(String, String, u32, u32, Reply<u32>),
     /// Create one remote directory, never an existing one.
     Mkdir(String, Reply<()>),
     /// Compare a whole remote file with the local source byte for byte.
-    Verify(PathBuf, String, u64, Reply<bool>),
+    Verify(PathBuf, String, u64, Verification, Reply<bool>),
     /// One read-only poll of fixed Linux counters on this channel.
     Metrics(Reply<Sample>),
     Close(Reply<()>),
@@ -454,7 +477,17 @@ impl TransferSession {
                     }
                     Job::Download(remote, dir, name, gate, reply) => {
                         if !reply.is_closed() {
-                            let result = sftp.download(&remote, &dir, &name, &gate, &reply).await;
+                            let result = sftp
+                                .download(&remote, &dir, &name, &gate, &reply, None)
+                                .await;
+                            let _ = reply.send(result);
+                        }
+                    }
+                    Job::DownloadFolder(remote, local, limits, gate, reply) => {
+                        if !reply.is_closed() {
+                            let result = sftp
+                                .receive_folder(&remote, &local, limits, &gate, &reply)
+                                .await;
                             let _ = reply.send(result);
                         }
                     }
@@ -476,9 +509,9 @@ impl TransferSession {
                             let _ = reply.send(result);
                         }
                     }
-                    Job::Verify(local, remote, length, reply) => {
+                    Job::Verify(local, remote, length, mode, reply) => {
                         if !reply.is_closed() {
-                            let result = sftp.verify(&local, &remote, length, &reply).await;
+                            let result = sftp.verify(&local, &remote, length, mode, &reply).await;
                             let _ = reply.send(result);
                         }
                     }
@@ -590,6 +623,27 @@ impl TransferSession {
                 gate,
                 reply,
             )
+        })
+        .await
+    }
+    /// Plan a complete remote subtree, then create a new local root exclusively.
+    /// A later failure leaves completed files intact. Never merge with a directory.
+    pub async fn download_new_folder(
+        &mut self,
+        remote_dir: &str,
+        local_dir: &Path,
+        name: &str,
+        limits: TreeLimits,
+        gate: TransferGate,
+    ) -> Result<u64> {
+        let remote = join(remote_dir, name)?;
+        if !remote.starts_with('/') || remote[1..].split('/').any(|p| matches!(p, "" | "." | ".."))
+        {
+            return Err(Error::InvalidRemotePath);
+        }
+        let _cancel_on_drop = CancelOnDrop(gate.clone());
+        self.dispatch(|reply| {
+            Job::DownloadFolder(remote, local_dir.join(name), limits, gate, reply)
         })
         .await
     }
@@ -751,7 +805,29 @@ impl TransferSession {
     /// when the server holds different bytes, not an error.
     async fn verify_file(&mut self, local: &Path, remote: &str, length: u64) -> Result<bool> {
         path(remote)?;
-        self.dispatch(|reply| Job::Verify(local.to_owned(), remote.to_owned(), length, reply))
+        self.dispatch(|reply| {
+            Job::Verify(
+                local.to_owned(),
+                remote.to_owned(),
+                length,
+                Verification::Published,
+                reply,
+            )
+        })
+        .await
+    }
+
+    /// Check only a direct child with the exact spelling from both listings.
+    pub async fn compare_pair(&mut self, pair: &ptsr_model::compare::Pair) -> Result<bool> {
+        let remote = join(&pair.path, &pair.name)?;
+        if !pair.path.starts_with('/')
+            || pair.path.split('/').any(|s| matches!(s, "." | ".."))
+            || !pair.local.is_absolute()
+        {
+            return Err(Error::EntryChanged);
+        }
+        let local = pair.local.join(&pair.name);
+        self.dispatch(|reply| Job::Verify(local, remote, pair.length, Verification::Pair, reply))
             .await
     }
     /// Replace the nine permission bits of one entry the row showed with
@@ -778,6 +854,12 @@ impl TransferSession {
     }
 }
 
+struct FolderFile<'a> {
+    root: &'a Path,
+    parent: &'a str,
+    size: u64,
+    completed: u64,
+}
 struct Sftp {
     pending: stage::Pending,
     raw: RawSftpSession,
@@ -920,7 +1002,7 @@ impl Sftp {
         let handle = control("open remote directory", self.raw.opendir(canonical))
             .await?
             .handle;
-        let list = self.read_entries(&handle, reply).await;
+        let list = self.read_entries(&handle, reply, None).await;
         let mut entries = combine(list, self.close(&handle).await)?;
         entries.sort_unstable_by(|a, b| {
             b.is_dir()
@@ -932,16 +1014,20 @@ impl Sftp {
             entries,
         })
     }
-    async fn read_entries(
+    async fn read_entries<T>(
         &self,
         handle: &SftpHandle,
-        reply: &Reply<Directory>,
+        reply: &Reply<T>,
+        strict: Option<&TransferGate>,
     ) -> Result<Vec<Entry>> {
         let h = checked_handle(handle)?;
         let mut entries = Vec::new();
         let mut used = 0;
         loop {
             active(reply)?;
+            if let Some(gate) = strict {
+                gate.checkpoint().await?;
+            }
             let names = match control("read remote directory page", self.raw.readdir(h)).await {
                 Err(e) if status(&e, StatusCode::Eof) => break,
                 other => other?.files,
@@ -953,9 +1039,17 @@ impl Sftp {
             }
             used += names.len();
             for name in names {
-                if let Ok(filename) = std::str::from_utf8(name.filename.as_bytes())
-                    && validate_basename(filename).is_ok()
-                {
+                let filename = std::str::from_utf8(name.filename.as_bytes())
+                    .map_err(|_| Error::InvalidBasename);
+                if matches!(filename, Ok("." | "..")) {
+                    continue;
+                }
+                let valid = filename.and_then(|s| validate_basename(s).map(|()| s));
+                // Browsing hides unsupported rows. A copy must never silently omit one.
+                if strict.is_some() && valid.is_err() {
+                    return Err(Error::InvalidBasename);
+                }
+                if let Ok(filename) = valid {
                     entries.push(Entry {
                         name: filename.into(),
                         size: name.attrs.size,
@@ -1092,24 +1186,65 @@ impl Sftp {
         if regular_size(&staged)? != 0 || staged.permissions.is_none_or(|m| m & 0o7077 != 0) {
             return Err(Error::SftpProtocol);
         }
+        // Probe the first block alone. After that keep a bounded window in flight.
+        // Report only a contiguous acknowledged prefix, never merely queued bytes.
+        const WRITE_WINDOW: usize = 16;
         let mut chunk = vec![0u8; CHUNK];
         let mut offset = 0;
-        while offset < length {
-            gate.checkpoint().await?;
-            active(reply)?;
-            let count = (length - offset).min(CHUNK as u64) as usize;
-            let n = control("read upload source", source.read(&mut chunk[..count])).await?;
-            if n == 0 {
-                return Err(Error::LengthChanged);
+        let mut pending = std::collections::VecDeque::with_capacity(WRITE_WINDOW);
+        let mut failure = None;
+        while offset < length || !pending.is_empty() {
+            if pending.is_empty() {
+                if let Some(err) = failure.take() {
+                    return Err(err);
+                }
+                gate.checkpoint().await?;
+                active(reply)?;
             }
-            control(
-                "stream upload chunk",
-                self.raw.write(h, offset, chunk[..n].to_vec()),
-            )
-            .await?;
-            offset += n as u64;
-            gate.report(offset);
+            let limit = if offset == 0 { 1 } else { WRITE_WINDOW };
+            while offset < length
+                && pending.len() < limit
+                && failure.is_none()
+                && *gate.phase.borrow() == Phase::Active
+            {
+                let send = async {
+                    active(reply)?;
+                    let count = (length - offset).min(CHUNK as u64) as usize;
+                    let n = control("read upload source", source.read(&mut chunk[..count])).await?;
+                    if n == 0 {
+                        return Err(Error::LengthChanged);
+                    }
+                    active(reply)?;
+                    gate.checkpoint().await?;
+                    let ack = self.raw.write_nowait(h, offset, &chunk[..n])?;
+                    Ok((offset + n as u64, ack))
+                }
+                .await;
+                match send {
+                    Ok((end, ack)) => {
+                        offset = end;
+                        pending.push_back((end, ack));
+                    }
+                    Err(err) => failure = Some(err),
+                }
+            }
+            // Stop scheduling on error, but drain outstanding replies before CLOSE.
+            if let Some((end, ack)) = pending.pop_front() {
+                match control("stream upload chunk", ack).await {
+                    Ok(_) if failure.is_none() => gate.report(end),
+                    Ok(_) => (),
+                    Err(err) => {
+                        failure.get_or_insert(err);
+                    }
+                }
+            }
         }
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        // The last ACK still permits CLOSE while paused. begin_publish()
+        // checks pause and cancellation after CLOSE, before RENAME.
+        active(reply)?;
         if control("check upload length", source.read(&mut chunk[..1])).await? != 0 {
             return Err(Error::LengthChanged);
         }
@@ -1122,6 +1257,193 @@ impl Sftp {
         }
         Ok(offset)
     }
+    // A strict listing never follows a link to another tree. Check both the
+    // final component and the server's canonical spelling (including ancestors).
+    async fn exact_remote(&self, remote: &str, directory: bool) -> Result<Attrs> {
+        let attrs = control("inspect tree entry", self.raw.lstat(remote))
+            .await?
+            .attrs;
+        let kind = if directory { 0o040000 } else { 0o100000 };
+        if attrs.permissions.is_none_or(|m| m & 0o170000 != kind) {
+            return Err(Error::EntryChanged);
+        }
+        let resolved = control("resolve tree entry", self.raw.realpath(remote))
+            .await?
+            .files;
+        if !matches!(resolved.as_slice(),[f] if f.filename.as_bytes()==remote.as_bytes()) {
+            return Err(Error::EntryChanged);
+        }
+        Ok(attrs)
+    }
+
+    async fn folder_plan(
+        &self,
+        root: &str,
+        mut limits: TreeLimits,
+        gate: &TransferGate,
+        reply: &Reply<u64>,
+    ) -> Result<Vec<TreeStep>> {
+        limits.max_entries = limits.max_entries.min(self.limits.max_entries).min(100_000);
+        let mut pending = vec![(String::new(), 0usize)];
+        let mut found = Vec::new();
+        while let Some((parent, depth)) = pending.pop() {
+            active(reply)?;
+            gate.checkpoint().await?;
+            let dir = if parent.is_empty() {
+                root.to_owned()
+            } else {
+                format!("{root}/{parent}")
+            };
+            self.exact_remote(&dir, true).await?;
+            let handle = control("open tree directory", self.raw.opendir(&dir))
+                .await?
+                .handle;
+            let listing = self.read_entries(&handle, reply, Some(gate)).await;
+            let entries = combine(listing, self.close(&handle).await)?;
+            let mut used = OccupiedNames::default();
+            for entry in entries {
+                active(reply)?;
+                gate.checkpoint().await?;
+                if depth >= limits.max_depth || found.len() >= limits.max_entries {
+                    return Err(Error::Limit("download tree depth or entries"));
+                }
+                if used.contains(&entry.name) {
+                    return Err(Error::TreeRefused("case clash".into()));
+                }
+                used.record(&entry.name);
+                let full = join(&dir, &entry.name)?;
+                let relative = if parent.is_empty() {
+                    entry.name
+                } else {
+                    format!("{parent}/{}", entry.name)
+                };
+                let (kind, size) = match entry.mode.map(|m| m & 0o170000) {
+                    Some(0o040000) => {
+                        pending.push((relative.clone(), depth + 1));
+                        (TreeKind::Dir, 0)
+                    }
+                    Some(0o100000) => {
+                        let size = regular_size(&self.exact_remote(&full, false).await?)?;
+                        if entry.size.is_some_and(|s| s != size) {
+                            return Err(Error::LengthChanged);
+                        }
+                        if size > self.limits.max_file_bytes.min(MAX_FILE_BYTES) {
+                            return Err(Error::Limit("download bytes"));
+                        }
+                        (TreeKind::File, size)
+                    }
+                    _ => return Err(Error::EntryChanged),
+                };
+                found.push((relative, kind, size));
+            }
+        }
+        let items: Vec<_> = found
+            .iter()
+            .map(|(path, kind, size)| TreeItem {
+                path,
+                kind: *kind,
+                size: *size,
+            })
+            .collect();
+        plan_tree(&items, limits).map_err(|e| Error::TreeRefused(format!("{e:?}")))
+    }
+
+    async fn receive_folder(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        limits: TreeLimits,
+        gate: &TransferGate,
+        reply: &Reply<u64>,
+    ) -> Result<u64> {
+        let base = local.parent().ok_or(Error::InvalidBasename)?;
+        let name = local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::InvalidBasename)?;
+        let vacant = || -> Result<()> {
+            tree::check_dirs(base, "")?;
+            let mut reserved = OccupiedNames::default();
+            reserved.record(name);
+            for item in std::fs::read_dir(base)? {
+                if item?
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| reserved.contains(s))
+                {
+                    return Err(Error::DestinationExists);
+                }
+            }
+            Ok(())
+        };
+        gate.checkpoint().await?;
+        vacant()?;
+        let plan = self.folder_plan(remote, limits, gate, reply).await?;
+        // plan_tree already checked the sum for overflow and the total limit.
+        let total = plan
+            .iter()
+            .map(|step| match step {
+                TreeStep::File { size, .. } => *size,
+                TreeStep::Dir(_) => 0,
+            })
+            .sum();
+        gate.announce(total, 0);
+        active(reply)?;
+        gate.begin_publish().await?;
+        vacant()?;
+        std::fs::create_dir(local)?;
+        gate.created
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut completed = 0;
+        for step in plan {
+            // Do not reopen the gate after the last commit. A late cancellation
+            // must not win against an already complete tree, even an empty one.
+            gate.finish_step()?;
+            gate.checkpoint().await?;
+            active(reply)?;
+            match step {
+                TreeStep::Dir(path) => {
+                    let (parent, _, leaf) = tree_file_parts(remote, &path);
+                    self.exact_remote(&format!("{remote}/{path}"), true).await?;
+                    gate.begin_publish().await?;
+                    let relative = if parent.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{name}/{parent}")
+                    };
+                    tree::check_dirs(base, &relative)?;
+                    std::fs::create_dir(base.join(relative).join(leaf))?;
+                }
+                TreeStep::File { path, size } => {
+                    let (parent, dir, leaf) = tree_file_parts(remote, &path);
+                    let relative = if parent.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{name}/{parent}")
+                    };
+                    tree::check_dirs(base, &relative)?;
+                    let file = FolderFile {
+                        root: base,
+                        parent: &relative,
+                        size,
+                        completed,
+                    };
+                    completed += self
+                        .download(
+                            &join(&dir, leaf)?,
+                            &base.join(&relative),
+                            leaf,
+                            gate,
+                            reply,
+                            Some(file),
+                        )
+                        .await?;
+                }
+            }
+        }
+        Ok(completed)
+    }
+
     async fn download(
         &mut self,
         remote: &str,
@@ -1129,6 +1451,7 @@ impl Sftp {
         basename: &str,
         gate: &TransferGate,
         reply: &Reply<u64>,
+        tree: Option<FolderFile<'_>>,
     ) -> Result<u64> {
         // Inspect the selected name, not only the resolved destination. These
         // checks do not pin the directory or any of its ancestors.
@@ -1154,6 +1477,14 @@ impl Sftp {
             return Err(Error::Limit("download bytes"));
         }
         active(reply)?;
+        if let Some(file) = &tree {
+            if file.size != length {
+                return Err(Error::LengthChanged);
+            }
+            gate.checkpoint().await?;
+            self.exact_remote(remote, false).await?;
+            tree::check_dirs(file.root, file.parent)?;
+        }
         let version = stage::stage_name(remote, basename, announced.mtime.unwrap_or(0), length);
         // One remote handle carries both the prefix check and the suffix fetch.
         let handle = control(
@@ -1163,7 +1494,13 @@ impl Sftp {
         .await?
         .handle;
         // A failed OPEN must leave the session's resumable stage intact.
-        let mut cached = self.pending.take(remote, &dst, &version);
+        // A new tree has no resumable predecessor. Never retain failed stages
+        // for it: a second attempt cannot merge into a partially created root.
+        let mut cached = if tree.is_none() {
+            self.pending.take(remote, &dst, &version)
+        } else {
+            None
+        };
         // Resolve the private stage and the resume offset. A local stage whose
         // bytes are not the announced document's prefix is proven foreign (a
         // name, a size and a time are only a hint, never an identity), so it is
@@ -1226,13 +1563,18 @@ impl Sftp {
         // files go through the EOF check too.
         let result = async {
             let transfer = async {
-                gate.announce(length, start);
+                if tree.is_none() {
+                    gate.announce(length, start);
+                }
                 self.read_stream(
                     &mut out,
                     &handle,
                     &announced,
                     length,
-                    (start, Some(gate)),
+                    (
+                        start,
+                        Some((gate, tree.as_ref().map_or(0, |f| f.completed))),
+                    ),
                     reply,
                 )
                 .await
@@ -1251,13 +1593,20 @@ impl Sftp {
         // Wait for pending local I/O before parking the descriptor or publishing.
         drop(out.into_std().await);
         if let Err(e) = result {
-            self.pending.remember(part);
+            if tree.is_none() {
+                self.pending.remember(part);
+            }
             return Err(e);
         }
         active(reply)?;
         gate.begin_publish().await?;
+        if let Some(file) = &tree {
+            tree::check_dirs(file.root, file.parent)?;
+        }
         local_fs(move || part.publish(length)).await?;
-        self.pending.complete(remote, &dst, basename, &version);
+        if tree.is_none() {
+            self.pending.complete(remote, &dst, basename, &version);
+        }
         Ok(length)
     }
     async fn check_prefix<T>(
@@ -1322,7 +1671,7 @@ impl Sftp {
         handle: &SftpHandle,
         announced: &Attrs,
         length: u64,
-        resume: (u64, Option<&TransferGate>),
+        resume: (u64, Option<(&TransferGate, u64)>),
         reply: &Reply<T>,
     ) -> Result<u64> {
         let (start, gate) = resume;
@@ -1333,7 +1682,7 @@ impl Sftp {
         }
         let mut offset = start;
         loop {
-            if let Some(gate) = gate {
+            if let Some((gate, _)) = gate {
                 gate.checkpoint().await?;
             }
             active(reply)?;
@@ -1351,8 +1700,8 @@ impl Sftp {
                     }
                     control("write download", out.write_all(&data)).await?;
                     offset += data.len() as u64;
-                    if let Some(gate) = gate {
-                        gate.report(offset);
+                    if let Some((gate, base)) = gate {
+                        gate.report(base + offset);
                     }
                 }
             }
@@ -1404,32 +1753,67 @@ impl Sftp {
             Err(e) => Err(e),
         }
     }
-    /// Compare a published file with the local source byte for byte. The
-    /// length is checked on both sides first, then 32 KiB chunks of the remote
-    /// file are read back and compared with a fresh read of the local file, so
-    /// a server that kept the size but lost or reordered content cannot pass.
+    // A previous listing is not a guarantee about either path at click time.
+    async fn check_pair_paths(&self, local: &Path, remote: &str) -> Result<()> {
+        let (dir, name) = remote.rsplit_once('/').ok_or(Error::InvalidRemotePath)?;
+        let dir = if dir.is_empty() { "/" } else { dir };
+        let parent = control("verify remote folder", self.raw.lstat(dir))
+            .await?
+            .attrs;
+        if parent.permissions.is_none_or(|m| m & 0o170000 != 0o040000) {
+            return Err(Error::EntryChanged);
+        }
+        let resolved = control("resolve verify target", self.raw.realpath(remote))
+            .await?
+            .files;
+        if !matches!(resolved.as_slice(), [f] if f.filename.as_bytes() == remote.as_bytes()) {
+            return Err(Error::EntryChanged);
+        }
+        let root = local.parent().ok_or(Error::EntryChanged)?;
+        check_transfer_parent(root).await?;
+        // A case-insensitive open could silently follow a changed spelling.
+        control("find exact local name", async {
+            let mut entries = tokio::fs::read_dir(root).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.file_name() == std::ffi::OsStr::new(name) {
+                    return Ok::<_, std::io::Error>(());
+                }
+            }
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .await?;
+        check_transfer_parent(root).await
+    }
+
+    /// Compare a published file or an explicitly selected pair, streaming both.
     async fn verify(
         &self,
         local: &Path,
         remote: &str,
         length: u64,
+        mode: Verification,
         reply: &Reply<bool>,
     ) -> Result<bool> {
         if length > self.limits.max_file_bytes.min(MAX_FILE_BYTES) {
             return Err(Error::Limit("verify bytes"));
         }
-        if !control("verify source type", tokio::fs::symlink_metadata(local))
-            .await?
-            .is_file()
-        {
+        if mode == Verification::Pair {
+            self.check_pair_paths(local, remote).await?;
+        }
+        let meta = control("verify source type", tokio::fs::symlink_metadata(local)).await?;
+        if !meta.is_file() {
             return Err(Error::NotAFile);
         }
+        #[cfg(windows)]
+        if mode == Verification::Pair {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(Error::NotAFile);
+            }
+        }
         let mut source = control("open verify source", File::open(local)).await?;
-        if control("verify source metadata", source.metadata())
-            .await?
-            .len()
-            != length
-        {
+        let opened = control("verify source metadata", source.metadata()).await?;
+        if !opened.is_file() || opened.len() != length {
             // The local file moved on after it was sent: the copy is not wrong,
             // it just cannot be confirmed against these bytes any more.
             return Err(Error::LengthChanged);
@@ -1438,7 +1822,7 @@ impl Sftp {
             .await?
             .attrs;
         if regular_size(&attrs)? != length {
-            return Ok(false);
+            return mode.incomplete();
         }
         let handle = control(
             "open verify target",
@@ -1447,6 +1831,10 @@ impl Sftp {
         .await?
         .handle;
         let result: Result<bool> = async {
+            if mode == Verification::Pair {
+                check_stamp(&self.fstat(checked_handle(&handle)?).await?, &attrs)?;
+            }
+            let mut equal = true;
             let mut local_buf = vec![0u8; CHUNK];
             let mut offset = 0u64;
             while offset < length {
@@ -1458,13 +1846,13 @@ impl Sftp {
                 )
                 .await
                 {
-                    Err(e) if status(&e, StatusCode::Eof) => return Ok(false),
+                    Err(e) if status(&e, StatusCode::Eof) => return mode.incomplete(),
                     response => response?.data,
                 };
                 // A short DATA packet advances both files by its actual length.
                 let got = data.len();
                 if got == 0 || got > want {
-                    return Ok(false);
+                    return mode.incomplete();
                 }
                 control(
                     "read verify source",
@@ -1472,7 +1860,10 @@ impl Sftp {
                 )
                 .await?;
                 if data != local_buf[..got] {
-                    return Ok(false);
+                    if mode == Verification::Published {
+                        return Ok(false);
+                    }
+                    equal = false;
                 }
                 offset += got as u64;
             }
@@ -1484,8 +1875,26 @@ impl Sftp {
             }
             active(reply)?;
             match control("read verify target", self.raw.read(&handle, offset, 1)).await {
-                Err(e) if status(&e, StatusCode::Eof) => Ok(true),
-                Ok(_) => Ok(false),
+                Err(e) if status(&e, StatusCode::Eof) => {
+                    if mode == Verification::Pair {
+                        check_stamp(&self.fstat(checked_handle(&handle)?).await?, &attrs)?;
+                        let current = control("recheck verify target", self.raw.lstat(remote))
+                            .await?
+                            .attrs;
+                        check_stamp(&current, &attrs)?;
+                        let local_meta =
+                            control("recheck verify source", tokio::fs::symlink_metadata(local))
+                                .await?;
+                        if !local_meta.is_file()
+                            || local_meta.len() != length
+                            || local_meta.modified()? != opened.modified()?
+                        {
+                            return Err(Error::EntryChanged);
+                        }
+                    }
+                    Ok(equal)
+                }
+                Ok(_) => mode.incomplete(),
                 Err(e) => Err(e),
             }
         }
@@ -1605,7 +2014,7 @@ fn check_stamp(a: &Attrs, b: &Attrs) -> Result<()> {
     Ok(())
 }
 fn regular_size(a: &Attrs) -> Result<u64> {
-    if !a.permissions.is_some_and(|m| m & 0o170000 == 0o100000) {
+    if a.permissions.is_none_or(|m| m & 0o170000 != 0o100000) {
         return Err(Error::NotAFile);
     }
     a.size.ok_or(Error::SftpProtocol)
@@ -1720,6 +2129,117 @@ mod tests {
             statvfs: false,
             previous_ticks: None,
             info: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_download_rejects_incomplete_unsafe_or_ambiguous_pages() {
+        use russh_sftp::protocol::{File, Handle, Name, Status};
+        struct Listing {
+            page: Option<Vec<File>>,
+            end: StatusCode,
+        }
+        impl russh_sftp::server::Handler for Listing {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::Failure
+            }
+            async fn lstat(
+                &mut self,
+                id: u32,
+                _: String,
+            ) -> std::result::Result<russh_sftp::protocol::Attrs, StatusCode> {
+                Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: Attrs {
+                        permissions: Some(0o40755),
+                        ..Default::default()
+                    },
+                })
+            }
+            async fn realpath(
+                &mut self,
+                id: u32,
+                path: String,
+            ) -> std::result::Result<Name, StatusCode> {
+                Ok(Name {
+                    id,
+                    files: vec![File::dummy(path)],
+                })
+            }
+            async fn opendir(
+                &mut self,
+                id: u32,
+                _: String,
+            ) -> std::result::Result<Handle, StatusCode> {
+                Ok(Handle {
+                    id,
+                    handle: "d".into(),
+                })
+            }
+            async fn readdir(
+                &mut self,
+                id: u32,
+                _: SftpHandle,
+            ) -> std::result::Result<Name, StatusCode> {
+                Ok(Name {
+                    id,
+                    files: self.page.take().ok_or(self.end)?,
+                })
+            }
+            async fn close(
+                &mut self,
+                _: u32,
+                _: SftpHandle,
+            ) -> std::result::Result<Status, StatusCode> {
+                Err(StatusCode::Ok)
+            }
+        }
+        let dir = |n| {
+            File::new(
+                n,
+                Attrs {
+                    permissions: Some(0o40755),
+                    ..Default::default()
+                },
+            )
+        };
+        for (page, end, ok) in [
+            (vec![dir(".")], StatusCode::Failure, false),
+            (vec![dir("../x")], StatusCode::Eof, false),
+            (vec![dir("A"), dir("a")], StatusCode::Eof, false),
+            (
+                vec![File::new(
+                    "link",
+                    Attrs {
+                        permissions: Some(0o120777),
+                        ..Default::default()
+                    },
+                )],
+                StatusCode::Eof,
+                false,
+            ),
+            (vec![dir("."), dir("..")], StatusCode::Eof, true),
+        ] {
+            let mut sftp = session(Listing {
+                page: Some(page),
+                end,
+            })
+            .await;
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("child");
+            let (reply, _keep) = oneshot::channel();
+            let result = sftp
+                .receive_folder(
+                    "/child",
+                    &target,
+                    TreeLimits::default(),
+                    &TransferGate::default(),
+                    &reply,
+                )
+                .await;
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            assert_eq!(target.exists(), ok);
         }
     }
 
@@ -2076,7 +2596,14 @@ mod tests {
         sftp.pending.remember(part);
         let (reply, _rx) = oneshot::channel();
         let err = sftp
-            .download("/src", tmp.path(), "out", &TransferGate::default(), &reply)
+            .download(
+                "/src",
+                tmp.path(),
+                "out",
+                &TransferGate::default(),
+                &reply,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(status(&err, StatusCode::Failure));
@@ -2102,7 +2629,14 @@ mod tests {
             let (mut sftp, events) = setup_peer(Some(folder.clone()), fail_close).await;
             let (reply, _rx) = oneshot::channel();
             let err = sftp
-                .download("/src", &folder, "out", &TransferGate::default(), &reply)
+                .download(
+                    "/src",
+                    &folder,
+                    "out",
+                    &TransferGate::default(),
+                    &reply,
+                    None,
+                )
                 .await
                 .unwrap_err();
             assert!(!folder.exists());
@@ -2264,7 +2798,9 @@ mod tests {
                 previous_ticks: None,
                 info: None,
             };
-            let result = sftp.verify(&path, "/target", size, &reply).await;
+            let result = sftp
+                .verify(&path, "/target", size, Verification::Published, &reply)
+                .await;
             (result, events.try_iter().collect())
         }
         let (cancelled, seen) = verify(10, None, true, End::Eof).await;

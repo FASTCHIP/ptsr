@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import queue
+import runpy
 import re
 import subprocess as sp
 import sys
@@ -300,6 +301,20 @@ def reject_empty_prompt(h, w, peer):
     assert_trace(peer.status(), 'empty_prompt')
 
 
+def begin_login(w, peer, report):
+    def quiet():
+        require(peer.proc.poll() is None, 'fixture is not alive')
+        state = peer.status()
+        require(type(state['connections']) is int and state == {'connections': 0, 'events': []},
+                'selecting the profile made a connection')
+        require(peer.proc.poll() is None, 'fixture stopped before login')
+    w.select_profile(PROFILE)
+    quiet()
+    w.open_command_menu()
+    report['phase'] = 'trust'
+    w.action_button(LOGIN, before=quiet)
+
+
 def exercise(a, h, report, save):
     for mode in MODES:
         report['case'] = mode
@@ -313,15 +328,7 @@ def exercise(a, h, report, save):
                 db, pins, baseline = seed_profile(a.seed, home, env, peer.port)
                 with h.qa.Window(a.exe, home, env) as w:
                     report['phase'] = 'select'
-                    row = h.wait(lambda: next((r for r in w.command('list') if r['enabled'] and
-                                 r['name'].startswith('▣') and PROFILE in r['name']), None), 'missing profile row')
-                    require(w.click(row['name']), 'profile selection not delivered')  # one targeted click
-                    h.wait(lambda: matching(w, LOGIN, 'ControlType.Button', True), 'profile selection did not enable interactive login')
-                    time.sleep(.25)
-                    require(peer.status() == {'connections': 0, 'events': []}, 'selecting the profile made a connection')
-
-                    report['phase'] = 'trust'
-                    w.click(LOGIN)
+                    begin_login(w, peer, report)
                     see(h, w, TRUST)
                     see(h, w, peer.fp)
                     h.wait(lambda: has_event(peer, 1, 'close'), 'probe did not close')
@@ -396,11 +403,11 @@ def main():
     a.work = a.work.resolve()
     require(a.node.is_file() and (a.ssh2 / 'package.json').is_file(), 'missing Node or ssh2 package')
     a.work.mkdir(parents=True, exist_ok=True)
-    h = helpers()
     if a.fixture_only:
+        child_env = runpy.run_path(str(HERE / 'fixture/child_env.py'))['child_env']
         with tempfile.TemporaryDirectory(dir=a.work, prefix='ssh-interactive-selfcheck-') as folder:
             home = Path(folder)
-            env = h.qa.child_env(home)
+            env = child_env(home)
             sp.run([str(a.node), str(FIXTURE), str(a.ssh2), '--selfcheck'], cwd=home, env=env,
                    stdin=sp.DEVNULL, check=True, timeout=30, creationflags=sp.CREATE_NO_WINDOW)
             with Peer(a, home, env) as peer:
@@ -416,6 +423,7 @@ def main():
             print('ssh-interactive isolated profile seed: PASS')
         return 0
 
+    h = helpers()
     a.exe, a.seed = (x.resolve(strict=True) for x in (a.exe, a.seed))
     require(a.exe.is_file() and a.seed.is_file(), 'missing EXE or seed')
     a.evidence.mkdir(parents=True, exist_ok=False)

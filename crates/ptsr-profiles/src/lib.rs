@@ -50,6 +50,6 @@ pub enum Error {
     VaultUnavailable,
     #[error("saved credential could not be verified and unlocked; original files kept")]
     CredentialLocked,
-    #[error("the existing SSH host key is different; pin not changed")]
+    #[error("the stored fingerprint is different; pin not changed")]
     PinConflict,
 }

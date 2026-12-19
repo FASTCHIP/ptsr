@@ -65,7 +65,11 @@ struct Login {
 
 impl Login {
     fn new(store: &Store, profile: ProfileMeta, stops: Arc<Stops>) -> Result<Self> {
-        let disk = store.rdp_grant(&profile.id)?;
+        let disk = if stops.drive.load(std::sync::atomic::Ordering::Acquire) {
+            None
+        } else {
+            store.rdp_grant(&profile.id)?
+        };
         Ok(Self {
             profile,
             disk,
@@ -346,6 +350,12 @@ async fn bounded<T: Send + 'static>(
     }
 }
 impl Peer for Desktop {
+    fn withdraw(&mut self) {
+        if let Some(channel) = self.clipboard_channel() {
+            channel.withdraw();
+        }
+    }
+
     fn offer(&mut self, text: &str) -> Offered {
         match self.clipboard_offer(text) {
             ClipboardSend::Sent => Offered::Sent,
@@ -1134,7 +1144,22 @@ mod cadence_tests {
         assert_eq!(second.latency_ms, Some(40));
     }
     #[test]
-    fn idle_reports_expire_fps_without_losing_latency_or_frame_count() {
+    fn idle_reports_expire_latency_only_after_a_full_window_without_frames() {
+        for (ms, expected) in [(3540, Some(40)), (3541, None)] {
+            let mut cadence = Cadence::new(Duration::from_secs(1));
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            cadence.sent(start);
+            cadence.frame(at(40));
+            cadence.frame(at(1540));
+            let idle = cadence.due(at(ms)).unwrap();
+            assert_eq!(idle.latency_ms, expected);
+            assert_eq!(idle.frames, 2);
+        }
+    }
+
+    #[test]
+    fn idle_reports_expire_fps_before_latency_and_keep_frame_count() {
         let mut cadence = Cadence::new(Duration::from_secs(1));
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -1156,7 +1181,8 @@ mod cadence_tests {
         let resumed = cadence.due(at(5500)).unwrap();
         assert_eq!(resumed.fps, Some(2.0));
         assert_eq!(resumed.frames, 8);
-        assert_eq!(resumed.latency_ms, live.latency_ms);
+        // The first resumed frame followed more than a full window of silence.
+        assert_eq!(resumed.latency_ms, None);
     }
 
     #[test]

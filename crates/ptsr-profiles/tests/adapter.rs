@@ -271,6 +271,63 @@ fn native_preview_preserves_only_the_selected_profiles_tags_after_restart() {
 }
 
 #[test]
+fn declared_folder_selection_is_atomic_and_distinct_from_inferred_parents() {
+    let tmp = fixture();
+    let file = tmp.path().join("folders.json");
+    let data = json!({"format":"ptsr-sessions-v1", "sessions":[],
+        "folders":["AA/Leaf", "A/Leaf/Sub", "A", "A/Leaf", "A//Leaf"]});
+    fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+    let preview = preview_import_file(&file, ImportFormat::NativeJson).unwrap();
+    fs::remove_file(file).unwrap();
+    let mut store = Store::open(&tmp.path().join("book")).unwrap();
+    assert!(store.apply_selected_import(&preview, &[], &[1, 4]).is_err());
+    assert!(store.apply_selected_import(&preview, &[0], &[1]).is_err());
+    assert!(store.snapshot().folders.is_empty());
+    let mut apply = |indices: &[usize], expected| {
+        assert_eq!(
+            store.apply_selected_import(&preview, &[], indices).unwrap(),
+            (0, expected)
+        );
+        serde_json::to_value(store.export_metadata().unwrap()).unwrap()["folders"].clone()
+    };
+    assert_eq!(apply(&[1, 1], 1), json!(["A/Leaf"]));
+    assert_eq!(apply(&[1], 0), json!(["A/Leaf"]));
+    assert_eq!(apply(&[3, 0], 2), json!(["A", "A/Leaf", "AA/Leaf"]));
+    assert_eq!(store.snapshot().folders, ["A", "A/Leaf", "AA", "AA/Leaf"]);
+}
+
+#[test]
+fn export_rejects_directory_suffix_without_creating_a_normalized_file() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let store = Store::open(&root.join("store")).unwrap();
+    let output = root.join("output");
+    fs::create_dir(&output).unwrap();
+    let file = output.join("book.ptsr");
+    for path in [file.join(""), file.join("."), output.join("book.ptsr/.")] {
+        assert_ne!(path.as_os_str(), file.as_os_str());
+        assert_eq!(path.file_name(), file.file_name());
+        assert!(matches!(
+            store.export_metadata_file(&path),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.export_protected_file(&path),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(fs::read_dir(&output).unwrap().next().is_none());
+    }
+    store.export_metadata_file(&file).unwrap();
+    preview_import_file(&file, ImportFormat::NativeJson).unwrap();
+    #[cfg(unix)]
+    {
+        let literal = output.join("book.ptsr\\");
+        store.export_metadata_file(&literal).unwrap();
+        assert_eq!(fs::read(literal).unwrap(), fs::read(file).unwrap());
+    }
+}
+
+#[test]
 fn native_export_is_metadata_only_and_round_trips() {
     let tmp = fixture();
     let root = tmp.path();
@@ -311,6 +368,93 @@ fn native_export_is_metadata_only_and_round_trips() {
     assert_eq!(fs::read(&file).unwrap(), bytes);
     let preview = preview_import_file(&file, ImportFormat::NativeJson).unwrap();
     assert_eq!(store.apply_import_preview(&preview, &[0], true).unwrap(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn protected_local_copy_has_distinct_binding_and_strict_framing() {
+    use windows_dpapi::{Scope, decrypt_data, encrypt_data};
+    let tmp = fixture();
+    let root = tmp.path();
+    let mut store = Store::open(&root.join("source")).unwrap();
+    store.add_folder("Only in protected metadata").unwrap();
+    store.pin_ssh_key("host.invalid", 22, KEY).unwrap();
+    let path = root.join("copy.ptsr");
+    let plain = root.join("normal.json");
+    store.export_metadata_file(&plain).unwrap();
+    store.export_protected_file(&path).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"PTSRLOC1"));
+    assert_eq!(
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
+        bytes.len() - 12
+    );
+    assert!(!bytes.windows(9).any(|s| s == b"protected"));
+    let binding = b"PTSR.LocalMetadata.v1";
+    let json =
+        zeroize::Zeroizing::new(decrypt_data(&bytes[12..], Scope::User, Some(binding)).unwrap());
+    assert!(*json == fs::read(&plain).unwrap());
+    assert!(decrypt_data(&bytes[12..], Scope::User, Some(b"PTSR.EditorRecovery.v1")).is_err());
+    assert!(preview_import_file(&path, ImportFormat::NativeJson).is_err());
+    let mode = ImportFormat::LocalProtected;
+    assert!(preview_import_file(&plain, mode).is_err());
+    assert!(store.export_protected_file(&path).is_err());
+    assert!(fs::read(&path).unwrap() == bytes);
+    let bad = root.join("invalid.ptsr");
+    let mut wrong = bytes[..8].to_vec();
+    let blob = encrypt_data(&json, Scope::User, Some(b"PTSR.EditorRecovery.v1")).unwrap();
+    wrong.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+    wrong.extend_from_slice(&blob);
+    let mut extra = bytes.clone();
+    extra.push(0);
+    for invalid in [
+        wrong,
+        extra,
+        bytes[..11].to_vec(),
+        bytes[..bytes.len() - 1].to_vec(),
+    ] {
+        fs::write(&bad, invalid).unwrap();
+        assert!(preview_import_file(&bad, mode).is_err());
+    }
+    for i in [7, 8, bytes.len() - 1] {
+        let mut corrupt = bytes.clone();
+        corrupt[i] ^= 1;
+        fs::write(&bad, corrupt).unwrap();
+        assert!(preview_import_file(&bad, mode).is_err());
+    }
+    let file = fs::File::create(&bad).unwrap();
+    file.set_len(16 * 1024 * 1024).unwrap();
+    assert!(matches!(
+        preview_import_file(&bad, mode),
+        Err(Error::InvalidInput(_))
+    ));
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    assert!(matches!(preview_import_file(&bad, mode), Err(Error::Limit)));
+    assert!(preview_import_file(root, mode).is_err());
+    assert!(
+        preview_import_file(&path, mode)
+            .unwrap()
+            .source_folders()
+            .contains("Only in protected metadata")
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn protected_local_copy_never_falls_back_to_plain_json() {
+    let tmp = fixture();
+    let store = Store::open(&tmp.path().join("source")).unwrap();
+    let path = tmp.path().join("book.ptsr");
+    assert!(matches!(
+        store.export_protected_file(&path),
+        Err(Error::VaultUnavailable)
+    ));
+    assert!(!path.exists());
+    store.export_metadata_file(&path).unwrap();
+    assert!(matches!(
+        preview_import_file(&path, ImportFormat::LocalProtected),
+        Err(Error::VaultUnavailable)
+    ));
 }
 
 #[test]
@@ -361,4 +505,75 @@ fn selected_file_boundary_is_bounded_and_rejects_live_names_and_bad_json() {
             "accepted malformed fixture: {raw}"
         );
     }
+}
+
+#[test]
+fn own_folder_tags_survive_selection_but_do_not_replace_local_metadata() {
+    let tmp = fixture();
+    let mut src = Store::open(&tmp.path().join("source")).unwrap();
+    for (path, tag) in [("A", "red"), ("A/Sub", "a,b"), ("AA/Sub", "other")] {
+        src.add_folder(path).unwrap();
+        src.set_folder_tags(path, &[tag.into(), "два слова".into()])
+            .unwrap();
+    }
+    let file = tmp.path().join("export.json");
+    src.export_metadata_file(&file).unwrap();
+    let preview = preview_import_file(&file, ImportFormat::NativeJson).unwrap();
+    fs::remove_file(file).unwrap();
+    let root = tmp.path().join("receiver");
+    let mut dest = Store::open(&root).unwrap();
+    dest.add_folder("AA/Sub").unwrap();
+    dest.set_folder_tags("AA/Sub", &["local".into()]).unwrap();
+    dest.apply_selected_import(&preview, &[], &[2, 1, 1])
+        .unwrap();
+    let expected = json!({"A/Sub": ["a,b", "два слова"], "AA/Sub": ["local"]});
+    assert_eq!(json!(dest.snapshot().folder_tags), expected);
+    // A now exists through its child. A later selection cannot label it.
+    dest.apply_selected_import(&preview, &[], &[0, 1, 2])
+        .unwrap();
+    drop(dest);
+    let reopened = Store::open(&root).unwrap();
+    assert_eq!(json!(reopened.snapshot().folder_tags), expected);
+    let mut fresh = Store::open(&tmp.path().join("fresh")).unwrap();
+    fresh
+        .import_metadata(src.export_metadata().unwrap())
+        .unwrap();
+    assert_eq!(fresh.snapshot().folder_tags, src.snapshot().folder_tags);
+}
+
+#[test]
+fn own_folder_tags_require_valid_declared_keys_even_if_not_selected() {
+    let tmp = fixture();
+    let file = tmp.path().join("bad.json");
+    let mut dest = Store::open(&tmp.path().join("receiver")).unwrap();
+    dest.add_folder("A").unwrap();
+    let disk = tmp.path().join("receiver/profiles-v1.json");
+    let before = fs::read(&disk).unwrap();
+    let snapshot = dest.snapshot();
+    for (key, tags) in [
+        ("A", json!(["not declared"])),
+        ("A//Sub", json!(["alias"])),
+        ("A/Sub", json!([])),
+        ("A/Sub", json!(["#tag"])),
+        ("A/Sub", json!(["tag", "tag"])),
+        ("A/Sub", json!(["bad\nline"])),
+        ("A/Sub", json!(["я".repeat(25)])),
+        (
+            "A/Sub",
+            json!((0..17).map(|i| i.to_string()).collect::<Vec<_>>()),
+        ),
+    ] {
+        let data = json!({"format":"ptsr-sessions-v1", "sessions":[], "folders":["A/Sub","B"],
+            "folder_tags": {"B":["ok"], (key):tags}});
+        fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(preview_import_file(&file, ImportFormat::NativeJson).is_err());
+        if let Ok(doc) = serde_json::from_value(data) {
+            assert!(dest.import_metadata(doc).is_err());
+        }
+        assert!(dest.snapshot() == snapshot);
+        assert_eq!(fs::read(&disk).unwrap(), before);
+    }
+    let duplicate = br#"{"format":"ptsr-sessions-v1","sessions":[],"folders":["B"],"folder_tags":{"B":["one"],"B":["two"]}}"#;
+    fs::write(&file, duplicate).unwrap();
+    assert!(preview_import_file(&file, ImportFormat::NativeJson).is_err());
 }

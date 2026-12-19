@@ -11,6 +11,8 @@ publish = false
 workspace = true
 
 [dependencies]
+tree-sitter = "=0.25.10"
+tree-sitter-json = "=0.24.8"
 ptsr-model = { path = "../ptsr-model" }
 ptsr-terminal = { path = "../ptsr-terminal" }
 eframe = { version = "=0.35.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit"] }
@@ -19,3 +21,6 @@ vt100 = "=0.18.1"
 arboard = { version = "=3.7.0", default-features = false }
 zeroize = "1"
 tempfile = "=3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+virtual-file-transfer = "=0.1.0"

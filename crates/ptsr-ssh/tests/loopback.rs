@@ -49,12 +49,29 @@ impl Fixture {
                     PathBuf::from("node")
                 }
             });
-        let mut child = Command::new(node)
+        // Keep the fixture environment in sync with ptsr-app/tests/support/peer.rs.
+        let mut cmd = Command::new(node);
+        cmd.env_clear()
             .arg(root.join("tests/fixture.cjs"))
-            .args(args)
-            .env_remove("SSH_AUTH_SOCK")
-            .env_remove("SSH_AGENT_PID")
-            .env_remove("NODE_OPTIONS")
+            .args(args);
+        for k in [
+            "SystemRoot",
+            "WINDIR",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "PATH",
+            "PTSR_QA_SSH2",
+            "PTSR_QA_NODE_PTY",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1082,6 +1099,220 @@ async fn tree_fixture(flags: &[&str]) -> (Fixture, ptsr_ssh::Session) {
     (server, session)
 }
 
+#[tokio::test]
+async fn folder_download_preflight_pause_and_partial_no_clobber() {
+    use ptsr_ssh::TransferGate;
+    let (mut server, session) =
+        tree_fixture(&["--inline-tree", "--text-editor", "--slow-download", "180"]).await;
+    let tmp = LocalTree::new("receive");
+    let root = tmp.0.join("nested");
+    let mut sftp = session.open_sftp(Default::default()).await.unwrap();
+    let good = TreeLimits {
+        max_depth: 2,
+        max_entries: 3,
+        max_total_bytes: 15,
+    };
+    for limits in [
+        TreeLimits {
+            max_depth: 1,
+            ..good
+        },
+        TreeLimits {
+            max_entries: 2,
+            ..good
+        },
+        TreeLimits {
+            max_total_bytes: 14,
+            ..good
+        },
+    ] {
+        assert!(matches!(
+            sftp.download_new_folder("/", &tmp.0, "nested", limits, Default::default())
+                .await,
+            Err(Error::Limit(_) | Error::TreeRefused(_))
+        ));
+        assert!(!root.exists());
+    }
+    let gate = TransferGate::default();
+    assert!(gate.set_paused(true));
+    {
+        let mut copy =
+            std::pin::pin!(sftp.download_new_folder("/", &tmp.0, "nested", good, gate.clone()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(40), &mut copy)
+                .await
+                .is_err()
+        );
+        assert!(!root.exists());
+        assert!(gate.try_cancel());
+        assert!(matches!(copy.await, Err(Error::Cancelled)));
+    }
+    assert!(!root.exists());
+    std::fs::create_dir(&root).unwrap();
+    assert!(matches!(
+        sftp.download_new_folder("/", &tmp.0, "nested", good, Default::default())
+            .await,
+        Err(Error::DestinationExists)
+    ));
+    std::fs::remove_dir(&root).unwrap();
+    server.command(b"edit-stats\n");
+    assert_eq!(server.line(), "0 0 0");
+    for cancel in [true, false] {
+        let work = LocalTree::new("partial");
+        let target = work.0.join("nested");
+        let second = target.join("deeper/seed.bin");
+        let gate = TransferGate::default();
+        let mut progress = gate.progress();
+        let copy = sftp.download_new_folder("/", &work.0, "nested", good, gate.clone());
+        let check = async {
+            progress
+                .wait_for(|p| p.is_some_and(|p| p.total == 15))
+                .await
+                .unwrap();
+            while !target.join("deeper").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+            if cancel {
+                while !target.join("seed.bin").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                }
+                // The first file can already be visible while its publication
+                // still owns the gate. Wait for the next cancellable step.
+                while !gate.set_paused(true) {
+                    tokio::task::yield_now().await;
+                }
+                assert!(gate.try_cancel());
+            } else {
+                std::fs::write(&second, b"other").unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(copy, check)
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(target.join("seed.bin")).unwrap(), [0, 255, 1]);
+        if cancel {
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert!(!second.exists());
+        } else {
+            assert!(matches!(result, Err(Error::DestinationExists)));
+            assert_eq!(std::fs::read(&second).unwrap(), b"other");
+        }
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(target.join("deeper")).unwrap().count(),
+            usize::from(!cancel)
+        );
+    }
+    let gate = TransferGate::default();
+    let progress = gate.progress();
+    assert!(gate.set_paused(true));
+    let copy = sftp.download_new_folder("/", &tmp.0, "nested", good, gate.clone());
+    let (result, ()) = tokio::join!(copy, async {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(!root.exists());
+        assert!(gate.set_paused(false));
+    });
+    assert_eq!(result.unwrap(), 15);
+    assert!(!gate.try_cancel());
+    assert!(
+        progress
+            .borrow()
+            .is_some_and(|p| p.done == 15 && p.total == 15)
+    );
+    assert_eq!(std::fs::read(root.join("seed.bin")).unwrap(), [0, 255, 1]);
+    assert_eq!(
+        std::fs::read(root.join("deeper/seed.bin")).unwrap(),
+        b"deep fixture"
+    );
+    server.command(b"save-stats\n");
+    assert_eq!(server.line(), "0 0 0 0 0 0");
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn upload125_confirmed_window_and_ordered_bytes() {
+    use sha2::{Digest, Sha256};
+    let source = LocalTree::new("window");
+    let body: Vec<u8> = (0..1_048_571).map(|i| (i * 13 + i / 32768) as u8).collect();
+    source.write("probe.bin", &body);
+    let digest = hex(&Sha256::digest(&body));
+    let mut peaks = Vec::new();
+    for _ in 0..3 {
+        let (mut peer, session) = tree_fixture(&["--upload-latency"]).await;
+        let mut sftp = session.open_sftp(Default::default()).await.unwrap();
+        let started = std::time::Instant::now();
+        let bytes = sftp
+            .upload(&source.0.join("probe.bin"), "/nested", "probe.bin")
+            .await
+            .unwrap();
+        let elapsed = started.elapsed().as_micros();
+        assert_eq!(bytes, body.len() as u64);
+        peer.command(b"write-window\n");
+        let stats = peer.line();
+        let (peak, end) = stats.split_once(' ').unwrap();
+        assert_eq!(end, format!("0 0 {digest}"));
+        println!("upload125 us={elapsed} peak={peak} bytes={bytes} sha={digest}");
+        peaks.push(peak.parse::<usize>().unwrap());
+        sftp.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+    assert!(peaks.iter().all(|n| (2..=16).contains(n)), "{peaks:?}");
+}
+
+#[tokio::test]
+async fn upload125_pause_and_cancel_with_multiple_pending_writes() {
+    let (mut peer, session) = tree_fixture(&["--upload-latency"]).await;
+    let source = LocalTree::new("cancel-window");
+    source.write("probe.bin", &vec![7; 2_100_000]);
+    let mut sftp = session.open_sftp(Default::default()).await.unwrap();
+    let gate = ptsr_ssh::TransferGate::default();
+    let mut progress = gate.progress();
+    let local = source.0.join("probe.bin");
+    let upload = sftp.upload_controlled(&local, "/nested", "probe.bin", gate.clone());
+    let pause = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            progress.wait_for(|p| p.is_some_and(|p| p.done >= 65536)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(gate.set_paused(true));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(gate.try_cancel());
+    };
+    let (result, ()) = tokio::join!(upload, pause);
+    assert!(matches!(result, Err(ptsr_ssh::Error::Cancelled)));
+    peer.command(b"write-window\n");
+    let stats = peer.line();
+    let (peak, end) = stats.split_once(' ').unwrap();
+    assert!((2..=16).contains(&peak.parse::<usize>().unwrap()));
+    assert_eq!(end, "0 0 missing");
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn upload125_failed_middle_ack_never_publishes() {
+    let (mut peer, session) = tree_fixture(&["--upload-latency", "--reject-middle"]).await;
+    let source = LocalTree::new("error");
+    source.write("probe.bin", &vec![7; 900_000]);
+    let mut sftp = session.open_sftp(Default::default()).await.unwrap();
+    assert!(
+        sftp.upload(&source.0.join("probe.bin"), "/nested", "probe.bin")
+            .await
+            .is_err()
+    );
+    peer.command(b"write-window\n");
+    let stats = peer.line();
+    assert_eq!(stats.split_once(' ').unwrap().1, "0 0 missing");
+    sftp.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
 /// Lower-case hex of the bytes, for comparing against the peer's own dump.
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -1682,10 +1913,11 @@ async fn key_file_probe_reports_only_what_it_can_prove() {
 
     // A passphrase-protected key is reported as such, so the caller can offer
     // the prompt that takes a passphrase instead of treating it as broken.
-    // Vector: public test data of the `ssh-key` crate, the plaintext key is
-    // `tests/examples/id_ed25519` there; it is not a secret and logs nobody in.
-    let encrypted = dir.path().join("id_ed25519.aes256-ctr.enc");
-    std::fs::write(&encrypted, include_bytes!("data/id_ed25519.aes256-ctr.enc")).unwrap();
+    // Ask the independent QA peer for a disposable sample, not a login identity.
+    server.command(b"encrypted-sample\n");
+    let sample = zeroize::Zeroizing::new(server.line().replace("\\n", "\n"));
+    let encrypted = dir.path().join("protected");
+    std::fs::write(&encrypted, sample.as_bytes()).unwrap();
     assert_eq!(
         probe_key_file(&encrypted).await,
         KeyFileProbe::NeedsPassphrase,

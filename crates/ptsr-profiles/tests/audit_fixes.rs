@@ -70,6 +70,39 @@ fn default_format_preserves_display_options_but_not_clipboard_consent() {
     );
 }
 #[test]
+fn duplicate_settings_are_rejected_before_migration_without_rewriting_the_book() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("profiles-v1.json");
+    let write = |settings: &str| {
+        let raw = format!(
+            r#"{{"version":1,"profiles":[],"accounts":[],"folders":[],"settings":{{{settings}}}}}"#
+        );
+        fs::write(&path, &raw).unwrap();
+        raw
+    };
+    for fields in [
+        r#""font_size":14,"font_size":18"#,
+        r#""font_size":18,"font_size":14"#,
+        r#""font_size":14,"font\u005fsize":18"#,
+        r#""terminal_font":"A","terminal_font":"B"#,
+        r#""rdp_quality":"slow","copy_on_select":false,"copy_on_select":true"#,
+    ] {
+        let raw = write(fields);
+        assert!(matches!(
+            Store::open(tmp.path()),
+            Err(ptsr_profiles::Error::InvalidStore)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+    }
+    for size in [14, 18] {
+        write(&format!(r#""font_size":{size},"copy_on_select":false"#));
+        let settings = Store::open(tmp.path()).unwrap().snapshot().settings;
+        assert_eq!(settings.font_size, size);
+        assert!(!settings.copy_on_select);
+    }
+}
+
+#[test]
 fn old_mouse_behaviour_migrated_once_and_explicit_off_survives() {
     let h = tempfile::tempdir().unwrap();
     let dir = h.path().join("profile");
@@ -403,5 +436,55 @@ fn draft_with(policy: ptsr_model::rdp::clipboard::Policy) -> ProfileDraft {
         port: 3389,
         username: "qa".into(),
         tags: Vec::new(),
+    }
+}
+
+#[test]
+fn team11_one_way_consent_never_imports() {
+    use ptsr_model::rdp::clipboard::Policy;
+
+    let home = tempfile::tempdir().unwrap();
+    for (label, to_remote) in [("remote_only", true), ("local_only", false)] {
+        let origin = home.path().join(format!("source-{label}"));
+        let mut source = Store::open(&origin).unwrap();
+        let original = source
+            .save_profile(
+                draft_with(Policy {
+                    to_remote,
+                    to_local: !to_remote,
+                }),
+                PasswordChange::Clear,
+            )
+            .unwrap();
+        assert_eq!(
+            original.rdp_options.clipboard,
+            Policy {
+                to_remote,
+                to_local: !to_remote
+            }
+        );
+        let data = source.export_metadata().unwrap();
+        let root = home.path().join(label);
+        let mut dest = Store::open(&root).unwrap();
+        assert_eq!(dest.import_metadata(data.clone()).unwrap(), 1);
+        let mut expected = original.clone();
+        expected.id = dest.snapshot().profiles[0].id.clone();
+        expected.rdp_options.clipboard = Policy::default();
+        assert_eq!(dest.snapshot().profiles, [expected.clone()]);
+        drop(dest);
+
+        let mut reopened = Store::open(&root).unwrap();
+        assert_eq!(reopened.snapshot().profiles, [expected.clone()]);
+        let mut edit = draft_with(Policy {
+            to_remote: !to_remote,
+            to_local: to_remote,
+        });
+        edit.id = Some(expected.id);
+        edit.tags = expected.tags;
+        let saved = reopened.save_profile(edit, PasswordChange::Keep).unwrap();
+        assert_eq!(reopened.import_metadata(data.clone()).unwrap(), 0);
+        drop(reopened);
+
+        assert_eq!(Store::open(&root).unwrap().snapshot().profiles, [saved]);
     }
 }

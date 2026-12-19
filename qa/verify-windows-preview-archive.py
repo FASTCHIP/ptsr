@@ -46,7 +46,10 @@ def font_expectation():
 
 def verify_index(idx, revision, font=None):
     check(idx.get('revision') == revision, 'archive revision differs from the expected revision')
-    check(idx.get('build_label') == f"PTSR {idx.get('version')} ({revision})", 'build label disagrees with release revision')
+    version = idx.get('version')
+    check(isinstance(version, str) and version.isascii() and version.isprintable()
+          and version and ' ' not in version, 'invalid product version')
+    check(idx.get('build_label') == f"PTSR {version} ({revision})", 'build label disagrees with release revision')
     fonts = idx.get('embedded_fonts')
     if fonts is None:
         check(revision_number(revision) < 5, 'missing embedded Cantarell notice')
@@ -62,6 +65,26 @@ def verify_font_bytes(manifest, files, read, notice):
     body = read(notice)
     check(b'SIL Open Font License' in body and b'SIL OPEN FONT LICENSE' in body and b'Version 1.1' in body,
           'not the real OFL 1.1 Cantarell text')
+
+def verify_packages(packages, manifest):
+    invalid = 'invalid dependency index'
+    missing = 'missing dependency notice'
+    check(isinstance(packages, list) and packages, invalid)
+    seen = set()
+    for package in packages:
+        check(isinstance(package, dict), invalid)
+        key = (package.get('name'), package.get('version'))
+        checksum = package.get('cargo_checksum')
+        check(all(isinstance(part, str) and part for part in key) and key not in seen and
+              isinstance(checksum, str) and SHA.fullmatch(checksum), invalid)
+        seen.add(key)
+        notices = package.get('notices')
+        check(isinstance(notices, list) and notices, missing)
+        for notice in notices:
+            check(isinstance(notice, dict), missing)
+            path = notice.get('file')
+            check(isinstance(path, str) and path.startswith('notices/') and path in manifest and
+                  manifest[path] == notice.get('sha256'), missing)
 
 def verify_zip(archive, wanted_zip, wanted_exe, dest, expected_revision='preview-r4'):
     revision_number(expected_revision)
@@ -88,11 +111,26 @@ def verify_zip(archive, wanted_zip, wanted_exe, dest, expected_revision='preview
         check(manifest.get('PTSR.exe') == wanted_exe and [n for n in names if n.lower().endswith(('.exe','.dll','.pdb'))] == ['PTSR.exe'], 'unexpected or extra program')
         check(set(names) - {n for n in names if n.startswith('notices/')} ==
               {'PTSR.exe','README-ru.md','LICENSE-PTSR.txt','NOTICE-INDEX.json','FILES.sha256'}, 'unexpected release contents')
+        # Validate the entire input before creating any output. Stream the hashes
+        # so the archive's uncompressed contents need not all fit in memory.
+        for name, digest in manifest.items():
+            hasher = hashlib.sha256()
+            with z.open(name) as member:
+                while chunk := member.read(256 * 1024):
+                    hasher.update(chunk)
+            check(hasher.hexdigest() == digest, 'member hash mismatch: '+name)
         idx = json.loads(z.read('NOTICE-INDEX.json'))
+        check(isinstance(idx, dict), 'invalid notice index')
         font, files = font_expectation() if 'embedded_fonts' in idx else (None, {})
         verify_index(idx, expected_revision, font)
         if files:
             verify_font_bytes(manifest, files, z.read, font['notice'])
+        packages = idx.get('packages')
+        verify_packages(packages, manifest)
+        pack = module('ptsr_release_verify', 'package-windows-preview.py')
+        if expected_revision.startswith('desktop-preview.'):
+            pack.check_preview_guide(z.read('README-ru.md'), idx['build_label'])
+        check(pack.import_table(z.read('PTSR.exe')) == idx.get('pe_imported_dlls'), 'PE import list changed')
         for name in names:
             data = z.read(name)
             if name in manifest:
@@ -102,13 +140,6 @@ def verify_zip(archive, wanted_zip, wanted_exe, dest, expected_revision='preview
             with where.open('xb') as f:
                 f.write(data)
     check(sha(dest/'PTSR.exe') == wanted_exe, 'extracted program identity mismatch')
-    packages = idx['packages']
-    check(packages and len(packages) == len({(p['name'],p['version']) for p in packages}), 'invalid dependency index')
-    for p in packages:
-        check(p['notices'] and SHA.fullmatch(p['cargo_checksum']) and all(n['file'].startswith('notices/') and
-              manifest.get(n['file']) == n['sha256'] for n in p['notices']), 'missing dependency notice')
-    pack = module('ptsr_release_verify', 'package-windows-preview.py')
-    check(pack.import_table((dest/'PTSR.exe').read_bytes()) == idx['pe_imported_dlls'], 'PE import list changed')
     return {'revision':expected_revision, 'version':idx['build_label'], 'archive_sha256':wanted_zip, 'exe_sha256':wanted_exe,
             'members':len(names), 'manifest_verified_files':len(manifest), 'dependency_components':len(packages)}
 
@@ -179,6 +210,109 @@ def suites(a, exe, number):
                   ('interactive','windows-ssh-interactive-window.py',['--exe',exe,'--seed',a.interactive_seed,'--node',a.node,'--ssh2',a.ssh2])]
     return cases
 
+TELNET_CHECKS = {
+    'manual_telnet_cancel_and_prompt_send_no_login',
+    'second_plaintext_connection_needs_its_own_confirmation',
+    'vt_cursor_and_status_replies_only_on_requesting_socket_with_macro_form_open',
+    'replay_contains_only_explicit_step_no_manual_input_prompt_or_vt_reply',
+    'removed_telnet_closes_live_neighbour_still_answers_once',
+}
+FORMAT_GATES = {
+    'cancel_selected_moba_preview_preserves_database',
+    'cp1251_moba_selected_row_and_folder_only',
+    'utf16le_putty_ssh_only_literal_username',
+    'native_export_six_metadata_fields_only',
+    'reimport_native_export_adds_no_rows',
+    'restored_profile_after_process_restart',
+}
+MAIN_FLAGS = {
+    'fresh_store', 'theme_saved', 'language_saved', 'named_book_visible',
+    'account_edited_from_window', 'frozen_selected_import_no_secrets_or_trust',
+    'metadata_export_existing_file_preserved', 'repeat_import_no_duplicates_no_connections',
+    'visible_pin_before_login', 'sftp_listing_seen', 'window_download_no_overwrite',
+    'theme_on_live_session_did_not_reconnect', 'settings_after_process_restart',
+    'edited_account_and_import_after_process_restart',
+}
+MAIN_CAPTURES = {'light_capture': '01-light-ru.png', 'dark_capture': '02-dark-en.png',
+                 'sftp_capture': '03-live-ssh-sftp.png'}
+
+
+def unique_fields(pairs):
+    obj = dict(pairs)
+    check(len(obj) == len(pairs), 'duplicate evidence key')
+    return obj
+
+
+def check_capture(directory, record, filename):
+    # Pillow is only required by the full window run, never manifest-only.
+    from PIL import Image
+    import io
+    path = directory / filename
+    check(record['file'] == filename and path.resolve() == path and path.is_file(),
+          'wrong capture file: ' + filename)
+    raw = path.read_bytes()
+    check(hashlib.sha256(raw).hexdigest() == record['sha256'], 'capture hash: ' + filename)
+    size = record['size_px']
+    check(isinstance(size, list) and len(size) == 2 and all(type(n) is int and n > 0 for n in size)
+          and max(size) >= 650, 'invalid capture dimensions')
+    with Image.open(io.BytesIO(raw)) as image:
+        check(image.format == 'PNG' and image.mode == 'RGB' and list(image.size) == size,
+              'unexpected capture format or size')
+        samples = len(image.resize((240, 160)).getcolors(38400) or [])
+        check(type(record['palette_samples']) is int and record['palette_samples'] == samples > 8,
+              'invalid capture palette')
+        if filename == '02-history.png':
+            # The producer counts only pane 1. Whole-image counts are upper bounds.
+            colors = {color: n for n, color in image.getcolors(image.width * image.height)}
+            for key, rgb in [('active_highlight_pixels', (255, 170, 60)),
+                             ('other_highlight_pixels', (150, 205, 255))]:
+                n = record[key]
+                check(type(n) is int and 40 < n <= colors.get(rgb, 0), 'invalid ' + key)
+
+
+def check_main(directory, checks):
+    check(all(checks.get(name) is True for name in MAIN_FLAGS), 'missing main window check')
+    window = checks['native_hwnd']
+    check(window['owned'] is True and type(window['pid']) is int and window['pid'] > 0,
+          'invalid main window owner')
+    selection = checks['single_click_select_only']
+    check(selection['role'] == 'ControlType.Button' and selection['action'] == {'toggled': True}
+          and selection['action']['toggled'] is True and type(selection['server_connections']) is int
+          and selection['server_connections'] == 0, 'invalid profile selection')
+    session = checks['ssh_and_sftp_same_session']
+    check(type(session['auth_count']) is int and session['auth_count'] == 1
+          and session['all_one_connection'] is True, 'invalid shared SSH session')
+    transfer = checks['sftp_file_dialog_roundtrip']
+    check(type(transfer['bytes']) is int and transfer['bytes'] == 100003
+          and transfer['sha256'] == '2fadcdab7cb8a92fcb79bddb9a3052cd3188d12155478cc2132aa9f0ec3f6bfc'
+          and transfer['selection'] == 'explicit manual path field in PTSR transfer dialog',
+          'wrong SFTP round trip')
+    for key, filename in MAIN_CAPTURES.items():
+        check_capture(directory, checks[key], filename)
+    check(len({checks[key]['sha256'] for key in MAIN_CAPTURES}) == len(MAIN_CAPTURES),
+          'main capture reused')
+
+
+def check_window_report(name, path, data, archive_hash):
+    if name == 'telnet':
+        check(true_flags(data['checks'], name).keys() == TELNET_CHECKS, 'unexpected Telnet checks')
+    elif name == 'formats':
+        gates = data['gates']
+        check(isinstance(gates, list) and len(gates) == len(FORMAT_GATES)
+              and all(isinstance(k, str) for k in gates) and set(gates) == FORMAT_GATES,
+              'unexpected import gates')
+        check(data['archive_sha256'] == archive_hash and data['input_files_unchanged'] is True
+              and type(data['server_connections']) is int and data['server_connections'] == 0,
+              'formats suite did not test this ZIP offline')
+    elif name == 'main':
+        check_main(path.parent, data['checks'])
+    elif name == 'term':
+        check_capture(path.parent, data['checks']['grid_capture'], '01-grid.png')
+        check_capture(path.parent, data['checks']['history_capture'], '02-history.png')
+    elif name == 'ssh':
+        true_flags(data['checks'], name)  # terminal_evidence also requires all eight names.
+
+
 def save(path, value):
     tmp = path.with_suffix('.partial')
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
@@ -203,14 +337,22 @@ def main():
             check(v==result['package']['version'], 'unpacked CLI version differs from index')
             if a.manifest_only:
                 result['status']='manifest-only-passed'; save(out,result);print(json.dumps(result['package']));return
+            # The RDP suite opens the first window. Check SSH prerequisites first.
+            peer_env = qa.checked_peer_env(a.node, env, home)
+            if number >= 5:
+                check(a.ssh2 == Path(peer_env['PTSR_QA_SSH2']),
+                      '--ssh2 must select the checked qa/fixture/node_modules/ssh2')
             release=module('ptsr_final_gates','package-windows-preview.py')
             for name,script,flags in suites(a,exe,number):
                 suite = a.evidence/name
                 child=sp.run([sys.executable,'-B',HERE/script,*flags,'--work',a.work,'--evidence',suite],
                              cwd=HERE.parent,stdout=sp.DEVNULL,stderr=sp.PIPE,timeout=240,creationflags=sp.CREATE_NO_WINDOW)
                 check(child.returncode==0, f'{name} failed: see {suite}/results.json; exit {child.returncode}')
-                file=suite/'results.json';data=json.loads(file.read_text('utf-8'))
+                file = suite / 'results.json'
+                raw = file.read_bytes()
+                data = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields)
                 check(data['status']=='passed' and data['exe_sha256']==a.expected_exe_sha256, name+' evidence has wrong exe hash or status')
+                check_window_report(name, file, data, a.expected_zip_sha256)
                 named=None
                 if name=='appearance':
                     named=check_appearance(file,exe,a.expected_exe_sha256,getattr(release,'appearance_evidence',None))
@@ -219,14 +361,14 @@ def main():
                 count=len(named) if named is not None else len(data['verified_gates'] if name=='rdp' else data['gates'] if name=='formats' else data['checks'])
                 check(count>0, name+' empty report');result['window_gates'][name]=count
                 if named is not None: result.setdefault('gate_names',{})[name]=sorted(named)
-                result['suites'][name]={'report':name+'/results.json','sha256':sha(file)};save(out,result)
+                result['suites'][name]={'report':name+'/results.json','sha256':hashlib.sha256(raw).hexdigest()};save(out,result)
             release.rdp_evidence(a.evidence/'rdp/results.json',a.expected_exe_sha256)
             release.terminal_evidence(a.evidence/'term/results.json',a.evidence/'ssh/results.json',a.expected_exe_sha256)
             main_report=json.loads((a.evidence/'main/results.json').read_text('utf-8'))
             about=main_report['checks']['package_version_matches_native_about']
             check(about['label']==v and about['revision']==a.expected_revision,'About disagrees with ZIP')
-            fmt=json.loads((a.evidence/'formats/results.json').read_text('utf-8'))
-            check(fmt['archive_sha256']==a.expected_zip_sha256 and fmt['server_connections']==0,'formats suite did not test this ZIP offline')
+            for report in result['suites'].values():
+                check(sha(a.evidence / report['report']) == report['sha256'], 'window report changed')
             if number>=5:
                 check(set(result['window_gates'])=={'rdp','main','term','ssh','telnet','formats','appearance','interactive'},'r5 requires all eight window suites')
             result['window_gates_total']=sum(result['window_gates'].values());result['status']='passed';save(out,result)

@@ -103,6 +103,7 @@ impl Importer {
                 rt.spawn_blocking(move || {
                     let _bound = permit;
                     let mode = match format {
+                        Source::LocalProtected => ImportFormat::LocalProtected,
                         Source::NativeJson => ImportFormat::NativeJson,
                         Source::MobaBookmarks => ImportFormat::MobaBookmarks,
                         Source::PuttyReg => ImportFormat::PuttyReg,
@@ -134,12 +135,14 @@ impl Importer {
                                         host: r.host.clone(),
                                         port: r.port,
                                         username: r.username.clone(),
+                                        tags: r.tags.clone(),
                                     })
                                     .collect();
                                 let outcome = Outcome::Preview {
                                     request,
                                     rows,
-                                    folders: p.source_folders().len(),
+                                    folders: p.source_folders().iter().cloned().collect(),
+                                    folder_tags: p.folder_tags().clone(),
                                     skipped: p.skipped(),
                                 };
                                 c.preview = Some(p);
@@ -154,7 +157,7 @@ impl Importer {
             Operation::Apply {
                 request,
                 selected,
-                include_folders,
+                selected_folders,
             } => {
                 let preview = {
                     let mut c = guard(&self.cache)?;
@@ -172,17 +175,26 @@ impl Importer {
                         "Предпросмотр закрыт или ещё не готов / No matching ready preview",
                     );
                 };
-                let (added, snap) = {
+                let ((added, folders_added), snap) = {
                     let mut s = guard(store)?;
-                    match s.apply_import_preview(&p, &selected, include_folders) {
-                        Ok(n) => (n, s.snapshot()),
+                    match s.apply_selected_import(&p, &selected, &selected_folders) {
+                        Ok(counts) => (counts, s.snapshot()),
                         Err(e) => return error(bus, request, e),
                     }
                 };
                 bus.send(Event::Snapshot(snap))?;
-                bus.send(Event::Interchange(Outcome::Applied { request, added }))
+                bus.send(Event::Interchange(Outcome::Applied {
+                    request,
+                    added,
+                    folders_added,
+                }))
             }
-            Operation::Export { request, path } => {
+            Operation::Export {
+                request,
+                path,
+                format,
+            } => {
+                use ptsr_model::interchange::ExportFormat;
                 if let Err(e) = self.begin(request) {
                     return error(bus, request, e);
                 }
@@ -193,7 +205,13 @@ impl Importer {
                         "Требуется новый локальный файл / Select a new local file",
                     );
                 }
-                let res = guard(store)?.export_metadata_file(&path);
+                let res = {
+                    let book = guard(store)?;
+                    match format {
+                        ExportFormat::NativeJson => book.export_metadata_file(&path),
+                        ExportFormat::LocalProtected => book.export_protected_file(&path),
+                    }
+                };
                 {
                     let mut c = guard(&self.cache)?;
                     c.current = None;

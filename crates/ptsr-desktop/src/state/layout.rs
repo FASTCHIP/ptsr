@@ -31,6 +31,12 @@ fn split_from(code: u8) -> Option<Split> {
     }
 }
 
+enum Consent<'a> {
+    Ordinary,
+    Telnet(&'a ProfileMeta),
+    Restricted(&'a ProfileMeta),
+}
+
 impl Workspace {
     /// Positions inside `tabs` are unique by construction, which `decode` requires.
     fn saved_layout(&self) -> SavedLayout {
@@ -171,18 +177,18 @@ impl Workspace {
 
     /// Return the endpoint to display for plaintext consent instead of dialing it.
     pub fn connect_pane(&mut self, pane: PaneId) -> Option<ProfileMeta> {
-        self.connect_restored(pane, None)
+        self.connect_restored(pane, Consent::Ordinary)
     }
 
     pub fn confirm_restored_telnet(&mut self, pane: PaneId, approved: &ProfileMeta) {
-        self.connect_restored(pane, Some(approved));
+        self.connect_restored(pane, Consent::Telnet(approved));
     }
 
-    fn connect_restored(
-        &mut self,
-        pane: PaneId,
-        approved: Option<&ProfileMeta>,
-    ) -> Option<ProfileMeta> {
+    pub fn confirm_restored_restricted(&mut self, pane: PaneId, approved: &ProfileMeta) {
+        self.connect_restored(pane, Consent::Restricted(approved));
+    }
+
+    fn connect_restored(&mut self, pane: PaneId, approved: Consent<'_>) -> Option<ProfileMeta> {
         if self.offline || self.active != Some(pane) {
             return None;
         }
@@ -214,21 +220,51 @@ impl Workspace {
         } else {
             None
         };
-        match (target.as_ref(), approved) {
-            (Some(p), None) if p.protocol == Protocol::Telnet => return target,
-            (Some(p), Some(shown))
-                if p.protocol == Protocol::Telnet && p.same_destination(shown) => {}
-            (_, Some(_)) => return None,
-            (_, None) => {}
-        }
         let login = group.login;
         let (cols, rows) = self.geometry;
-        let command = login.command(target.as_ref(), pane, cols, rows);
+        let command = match (target.as_ref(), approved) {
+            (Some(p), Consent::Ordinary) if p.protocol == Protocol::Telnet => return target,
+            (_, Consent::Ordinary) => login.command(target.as_ref(), pane, cols, rows),
+            (Some(p), Consent::Telnet(shown))
+                if p.protocol == Protocol::Telnet && p.same_destination(shown) =>
+            {
+                login.command(Some(p), pane, cols, rows)
+            }
+            (Some(p), Consent::Restricted(shown))
+                if p.protocol == Protocol::Rdp
+                    && p == shown
+                    && group.target.as_ref() == Some(shown) =>
+            {
+                Command::ConnectRdpRestricted {
+                    pane,
+                    target: p.clone(),
+                    cols,
+                    rows,
+                }
+            }
+            _ => {
+                self.notice = self
+                    .snapshot
+                    .settings
+                    .language
+                    .text(
+                        "Профиль изменился. Проверьте подключение.",
+                        "The profile changed. Review the connection.",
+                    )
+                    .into();
+                return None;
+            }
+        };
+        let restricted = matches!(command, Command::ConnectRdpRestricted { .. });
         if !self.send(command) {
             return None;
         }
         let content = match target.as_ref().map(|p| p.protocol) {
-            Some(Protocol::Rdp) => Content::Desktop(Default::default()),
+            Some(Protocol::Rdp) => {
+                let mut desktop = crate::rdp_view::Desktop::default();
+                desktop.no_drive_or_text = restricted;
+                Content::Desktop(Box::new(desktop))
+            }
             _ => Content::Terminal(Box::new(crate::vt::Terminal::new(
                 cols,
                 rows,

@@ -594,8 +594,17 @@ impl Channel {
         vec![format_list(&[FORMAT_TEXT])]
     }
 
+    /// Отменяет только выдачу прежней копии по будущим запросам сервера.
+    /// Встречный запрос текста и разрешения остаются в силе.
+    pub fn withdraw(&mut self) {
+        self.outgoing = None;
+    }
+
     /// Локальный текст, который надо предложить удалённой стороне.
     pub fn offer(&mut self, text: &str) -> Result<(), Refusal> {
+        // Новое предложение отменяет прежнее даже при отказе: поздний запрос
+        // сервера не должен получить предыдущий текст вместо нового.
+        self.withdraw();
         let bytes = text_to_utf16le(text, self.limit).map_err(|e| match e {
             TextError::Empty => Refusal::Empty,
             _ => Refusal::TooLarge,
@@ -700,8 +709,8 @@ impl Channel {
                 vec![reply]
             }
             Msg::FormatDataResponse(ok, data) => {
-                self.request_pending = false;
-                if !ok || !self.formats_ok {
+                // Один запрос допускает один ответ, в том числе отказ.
+                if !std::mem::take(&mut self.request_pending) || !ok || !self.formats_ok {
                     return Vec::new();
                 }
                 if self
@@ -1165,6 +1174,64 @@ mod tests {
     }
 
     #[test]
+    fn withdrawn_text_is_not_announced_on_first_ready() {
+        let mut ch = Channel::new(both());
+        ch.offer("A").unwrap();
+        ch.withdraw();
+        let replies = ch.on_message(&monitor_ready());
+        assert_eq!(replies.len(), 1);
+        assert_eq!(&replies[0][..2], &[7, 0]);
+        let request = format_data_request(FORMAT_TEXT);
+        assert_eq!(
+            ch.on_message(&request),
+            vec![format_data_response(false, &[])]
+        );
+        ch.offer("A").unwrap();
+        assert_eq!(ch.announce(), vec![format_list(&[FORMAT_TEXT])]);
+        assert_eq!(
+            ch.on_message(&request),
+            vec![format_data_response(true, &[65, 0])]
+        );
+    }
+
+    #[test]
+    fn refused_replacement_withdraws_queued_and_announced_text() {
+        let request = format_data_request(FORMAT_TEXT);
+        let over = "a".repeat(MAX_TEXT_BYTES / 2 + 1);
+        for ready in [true, false] {
+            for (text, reason) in [(over.as_str(), Refusal::TooLarge), ("", Refusal::Empty)] {
+                let mut ch = Channel::new(both());
+                ch.offer("A").unwrap();
+                if ready {
+                    assert!(
+                        ch.on_message(&monitor_ready())
+                            .contains(&format_list(&[13]))
+                    );
+                    assert_eq!(
+                        ch.on_message(&request),
+                        vec![format_data_response(true, &[65, 0])]
+                    );
+                }
+                assert_eq!(ch.offer(text), Err(reason));
+                if !ready {
+                    assert_eq!(ch.on_message(&monitor_ready()).len(), 1);
+                }
+                assert!(ch.announce().is_empty(), "stale clipboard offer");
+                assert_eq!(
+                    ch.on_message(&request),
+                    vec![format_data_response(false, &[])]
+                );
+                ch.offer("B").unwrap();
+                assert_eq!(ch.announce(), vec![format_list(&[FORMAT_TEXT])]);
+                assert_eq!(
+                    ch.on_message(&request),
+                    vec![format_data_response(true, &[66, 0])]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn oversized_and_empty_local_text_are_refused() {
         let mut ch = Channel::new(both());
         assert_eq!(ch.offer(""), Err(Refusal::Empty));
@@ -1490,6 +1557,33 @@ mod tests {
         assert_eq!(third, vec![format_list_response(true)]);
         assert!(!ch.awaiting_reply());
         assert_eq!(ch.request_text(), Err(Refusal::NotReady));
+    }
+
+    #[test]
+    fn one_text_request_accepts_only_one_response() {
+        let mut ch = Channel::new(both());
+        ch.on_message(&monitor_ready());
+        ch.on_message(&format_list(&[FORMAT_TEXT]));
+        assert!(ch.awaiting_reply());
+        let reply = |s| format_data_response(true, &text_to_utf16le(s, MAX_TEXT_BYTES).unwrap());
+        ch.on_message(&reply("first"));
+        ch.on_message(&reply("extra"));
+        assert_eq!(ch.take_incoming().as_deref(), Some("first"));
+        ch.on_message(&reply("again"));
+        assert!(ch.take_incoming().is_none());
+        for refused in [
+            format_data_response(false, &[]),
+            format_data_response(true, &[65]),
+        ] {
+            assert_eq!(ch.request_text().unwrap(), format_data_request(FORMAT_TEXT));
+            ch.on_message(&refused);
+            assert!(!ch.awaiting_reply());
+            ch.on_message(&reply("late"));
+            assert!(ch.take_incoming().is_none());
+        }
+        ch.request_text().unwrap();
+        ch.on_message(&reply("fresh"));
+        assert_eq!(ch.take_incoming().as_deref(), Some("fresh"));
     }
 
     #[test]

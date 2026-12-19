@@ -7,6 +7,12 @@ pub enum Source {
     NativeJson,
     MobaBookmarks,
     PuttyReg,
+    LocalProtected,
+}
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ExportFormat {
+    NativeJson,
+    LocalProtected,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
@@ -16,6 +22,7 @@ pub struct Row {
     pub host: String,
     pub port: u16,
     pub username: String,
+    pub tags: Vec<String>,
 }
 pub enum Operation {
     Preview {
@@ -26,7 +33,8 @@ pub enum Operation {
     Apply {
         request: u64,
         selected: Vec<usize>,
-        include_folders: bool,
+        /// Zero-based indices in the matching preview's declared folder list.
+        selected_folders: Vec<usize>,
     },
     Cancel {
         request: u64,
@@ -34,6 +42,7 @@ pub enum Operation {
     Export {
         request: u64,
         path: PathBuf,
+        format: ExportFormat,
     },
 }
 #[derive(Debug)]
@@ -41,12 +50,14 @@ pub enum ResultEvent {
     Preview {
         request: u64,
         rows: Vec<Row>,
-        folders: usize,
+        folders: Vec<String>,
+        folder_tags: std::collections::BTreeMap<String, Vec<String>>,
         skipped: usize,
     },
     Applied {
         request: u64,
         added: usize,
+        folders_added: usize,
     },
     Exported {
         request: u64,
