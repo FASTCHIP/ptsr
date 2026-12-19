@@ -32,6 +32,39 @@ fn default_powershell_draws_its_prompt_and_executes_interactive_input() {
         b"Write-Output ('PTSR_PTY_RESULT_' + (12*17))\r",
     );
 }
+#[cfg(windows)]
+fn wait_for_line(
+    screen: &mut vt100::Parser<ptsr_model::terminal_replies::TerminalReplies>,
+    rx: &mpsc::Receiver<Vec<u8>>,
+    pty: &mut LocalPty,
+    text: &str,
+) {
+    // A prompt or an echo may precede ConPTY's cursor-position request.
+    // Drain the redraw and answer reports before queuing the next input.
+    let until = Instant::now() + Duration::from_secs(8);
+    let quiet = Duration::from_millis(250);
+    loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "local terminal did not settle");
+        let ready = screen.screen().contents().replace('\n', "").contains(text);
+        let wait = if ready {
+            quiet.min(remaining)
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait) {
+            Ok(chunk) => {
+                screen.process(&chunk);
+                let answers = screen.callbacks_mut().take();
+                if !answers.is_empty() {
+                    pty.write_input(&answers).unwrap();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if ready && wait == quiet => return,
+            Err(_) => panic!("local terminal did not finish prompt or input echo"),
+        }
+    }
+}
 fn exercise_shell(shell: LocalShell, commands: &[u8]) {
     let scratch = tempfile::tempdir().unwrap();
     let mut pty = LocalPty::open(
@@ -67,42 +100,20 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
     );
     #[cfg(windows)]
     {
-        let until = Instant::now() + Duration::from_secs(8);
-        while !screen.screen().contents().contains('>') {
-            let chunk = rx
-                .recv_timeout(until.saturating_duration_since(Instant::now()))
-                .expect("initial local shell prompt");
-            screen.process(&chunk);
-            let answers = screen.callbacks_mut().take();
-            if !answers.is_empty() {
-                pty.write_input(&answers).unwrap();
-            }
+        wait_for_line(&mut screen, &rx, &mut pty, ">");
+        if matches!(shell, LocalShell::PlatformDefault) {
+            let line = commands.strip_suffix(b"\r").unwrap();
+            pty.write_input(line).unwrap();
+            wait_for_line(
+                &mut screen,
+                &rx,
+                &mut pty,
+                std::str::from_utf8(line).unwrap(),
+            );
+            pty.write_input(b"\r").unwrap();
+        } else {
+            pty.write_input(commands).unwrap();
         }
-    }
-    #[cfg(windows)]
-    if matches!(shell, LocalShell::PlatformDefault) {
-        // Answer terminal queries during editing before pressing Enter.
-        let line = commands.strip_suffix(b"\r").unwrap();
-        pty.write_input(line).unwrap();
-        let until = Instant::now() + Duration::from_secs(8);
-        while !screen
-            .screen()
-            .contents()
-            .replace('\n', "")
-            .contains(std::str::from_utf8(line).unwrap())
-        {
-            let chunk = rx
-                .recv_timeout(until.saturating_duration_since(Instant::now()))
-                .expect("PowerShell input echo");
-            screen.process(&chunk);
-            let answers = screen.callbacks_mut().take();
-            if !answers.is_empty() {
-                pty.write_input(&answers).unwrap();
-            }
-        }
-        pty.write_input(b"\r").unwrap();
-    } else {
-        pty.write_input(commands).unwrap();
     }
     #[cfg(not(windows))]
     pty.write_input(commands).unwrap();
