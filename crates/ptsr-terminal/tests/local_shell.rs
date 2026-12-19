@@ -66,11 +66,21 @@ fn wait_for_line(
     }
 }
 fn exercise_shell(shell: LocalShell, commands: &[u8]) {
+    let variant = std::env::var("PTSR_LOCAL_PROBE").unwrap_or_default();
+    let commands: &[u8] = if variant == "expr" {
+        b"'PTSR_PTY_RESULT_' + (12*17)\r"
+    } else {
+        commands
+    };
     let scratch = tempfile::tempdir().unwrap();
     let mut pty = LocalPty::open(
         shell,
         TerminalSize::new(80, 24).unwrap(),
-        Some(scratch.path()),
+        if variant == "cwd" {
+            None
+        } else {
+            Some(scratch.path())
+        },
     )
     .unwrap();
     let mut reader = pty.take_output().unwrap();
@@ -90,8 +100,10 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
         }
     });
     let new_size = TerminalSize::new(104, 35).unwrap();
-    pty.resize(new_size).unwrap();
-    assert_eq!(pty.size().unwrap(), new_size);
+    if variant != "late" {
+        pty.resize(new_size).unwrap();
+        assert_eq!(pty.size().unwrap(), new_size);
+    }
     let mut screen = vt100::Parser::new_with_callbacks(
         new_size.rows().try_into().unwrap(),
         new_size.cols().try_into().unwrap(),
@@ -101,9 +113,20 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
     #[cfg(windows)]
     {
         wait_for_line(&mut screen, &rx, &mut pty, ">");
+        if variant == "late" {
+            pty.resize(new_size).unwrap();
+            assert_eq!(pty.size().unwrap(), new_size);
+        }
         if matches!(shell, LocalShell::PlatformDefault) {
             let line = commands.strip_suffix(b"\r").unwrap();
-            pty.write_input(line).unwrap();
+            if variant == "keys" {
+                for ch in line {
+                    pty.write_input(&[*ch]).unwrap();
+                    std::thread::sleep(Duration::from_millis(32));
+                }
+            } else {
+                pty.write_input(line).unwrap();
+            }
             wait_for_line(
                 &mut screen,
                 &rx,
@@ -119,7 +142,7 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
     pty.write_input(commands).unwrap();
     let marker = format!("PTSR_PTY_RESULT_{}", 12 * 17);
     assert!(!String::from_utf8_lossy(commands).contains(&marker));
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(if variant == "long" { 55 } else { 12 });
     let mut transcript = Vec::new();
     while !transcript
         .windows(marker.len())

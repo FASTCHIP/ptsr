@@ -200,9 +200,18 @@ def check(out, offline):
                PTSR_QA_NODE_PTY=str(FIXTURE / 'node_modules/node-pty'))
     run('fixture', node, FIXTURE / 'check-ssh.cjs')
     checks = python_checks()
-    for attempt in range(4):
-        print('PTY control', attempt, flush=True)
-        run(f'probe-{attempt}', cargo, 'test', '--locked', '-p', 'ptsr-terminal', '--test', 'local_shell', 'default_powershell', '--', '--test-threads=1')
+    import time
+    failures = []
+    for variant in ['late','expr','cwd','keys','long']:
+        env['PTSR_LOCAL_PROBE']=variant
+        start=time.monotonic()
+        try:
+            run(f'probe-{variant}', cargo, 'test', '--locked', '-p', 'ptsr-terminal', '--test', 'local_shell', 'default_powershell', '--', '--test-threads=1')
+        except subprocess.CalledProcessError:
+            failures.append(variant)
+        print('PTY result',variant,variant not in failures,round(time.monotonic()-start,2),flush=True)
+    env.pop('PTSR_LOCAL_PROBE')
+    require(not failures, 'PTY control failures: '+str(failures))
     run('fmt', cargo, 'fmt', '--all', '--', '--check')
     run('clippy', cargo, 'clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings')
     seed = run('seed', cargo, 'build', '--locked', '-p', 'ptsr-app', '--example',
