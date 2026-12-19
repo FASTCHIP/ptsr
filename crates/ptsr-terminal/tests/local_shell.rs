@@ -29,58 +29,16 @@ fn interactive_shell_outputs_computed_value_and_resizes() {
 fn default_powershell_draws_its_prompt_and_executes_interactive_input() {
     exercise_shell(
         LocalShell::PlatformDefault,
-        b"Write-Output ('PTSR_PTY_RESULT_' + (12*17))\r",
+        // Test the shell, not cold command discovery on Windows CI.
+        b"'PTSR_PTY_RESULT_' + (12*17)\r",
     );
 }
-#[cfg(windows)]
-fn wait_for_line(
-    screen: &mut vt100::Parser<ptsr_model::terminal_replies::TerminalReplies>,
-    rx: &mpsc::Receiver<Vec<u8>>,
-    pty: &mut LocalPty,
-    text: &str,
-) {
-    // A prompt or an echo may precede ConPTY's cursor-position request.
-    // Drain the redraw and answer reports before queuing the next input.
-    let until = Instant::now() + Duration::from_secs(8);
-    let quiet = Duration::from_millis(250);
-    loop {
-        let remaining = until.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "local terminal did not settle");
-        let ready = screen.screen().contents().replace('\n', "").contains(text);
-        let wait = if ready {
-            quiet.min(remaining)
-        } else {
-            remaining
-        };
-        match rx.recv_timeout(wait) {
-            Ok(chunk) => {
-                screen.process(&chunk);
-                let answers = screen.callbacks_mut().take();
-                if !answers.is_empty() {
-                    pty.write_input(&answers).unwrap();
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) if ready && wait == quiet => return,
-            Err(_) => panic!("local terminal did not finish prompt or input echo"),
-        }
-    }
-}
 fn exercise_shell(shell: LocalShell, commands: &[u8]) {
-    let variant = std::env::var("PTSR_LOCAL_PROBE").unwrap_or_default();
-    let commands: &[u8] = if variant == "expr" {
-        b"'PTSR_PTY_RESULT_' + (12*17)\r"
-    } else {
-        commands
-    };
     let scratch = tempfile::tempdir().unwrap();
     let mut pty = LocalPty::open(
         shell,
         TerminalSize::new(80, 24).unwrap(),
-        if variant == "cwd" {
-            None
-        } else {
-            Some(scratch.path())
-        },
+        Some(scratch.path()),
     )
     .unwrap();
     let mut reader = pty.take_output().unwrap();
@@ -100,10 +58,8 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
         }
     });
     let new_size = TerminalSize::new(104, 35).unwrap();
-    if variant != "late" {
-        pty.resize(new_size).unwrap();
-        assert_eq!(pty.size().unwrap(), new_size);
-    }
+    pty.resize(new_size).unwrap();
+    assert_eq!(pty.size().unwrap(), new_size);
     let mut screen = vt100::Parser::new_with_callbacks(
         new_size.rows().try_into().unwrap(),
         new_size.cols().try_into().unwrap(),
@@ -112,37 +68,48 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
     );
     #[cfg(windows)]
     {
-        wait_for_line(&mut screen, &rx, &mut pty, ">");
-        if variant == "late" {
-            pty.resize(new_size).unwrap();
-            assert_eq!(pty.size().unwrap(), new_size);
-        }
-        if matches!(shell, LocalShell::PlatformDefault) {
-            let line = commands.strip_suffix(b"\r").unwrap();
-            if variant == "keys" {
-                for ch in line {
-                    pty.write_input(&[*ch]).unwrap();
-                    std::thread::sleep(Duration::from_millis(32));
-                }
-            } else {
-                pty.write_input(line).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while !screen.screen().contents().contains('>') {
+            let chunk = rx
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .expect("initial local shell prompt");
+            screen.process(&chunk);
+            let answers = screen.callbacks_mut().take();
+            if !answers.is_empty() {
+                pty.write_input(&answers).unwrap();
             }
-            wait_for_line(
-                &mut screen,
-                &rx,
-                &mut pty,
-                std::str::from_utf8(line).unwrap(),
-            );
-            pty.write_input(b"\r").unwrap();
-        } else {
-            pty.write_input(commands).unwrap();
         }
+    }
+    #[cfg(windows)]
+    if matches!(shell, LocalShell::PlatformDefault) {
+        // Answer terminal queries during editing before pressing Enter.
+        let line = commands.strip_suffix(b"\r").unwrap();
+        pty.write_input(line).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while !screen
+            .screen()
+            .contents()
+            .replace('\n', "")
+            .contains(std::str::from_utf8(line).unwrap())
+        {
+            let chunk = rx
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .expect("PowerShell input echo");
+            screen.process(&chunk);
+            let answers = screen.callbacks_mut().take();
+            if !answers.is_empty() {
+                pty.write_input(&answers).unwrap();
+            }
+        }
+        pty.write_input(b"\r").unwrap();
+    } else {
+        pty.write_input(commands).unwrap();
     }
     #[cfg(not(windows))]
     pty.write_input(commands).unwrap();
     let marker = format!("PTSR_PTY_RESULT_{}", 12 * 17);
     assert!(!String::from_utf8_lossy(commands).contains(&marker));
-    let deadline = Instant::now() + Duration::from_secs(if variant == "long" { 55 } else { 12 });
+    let deadline = Instant::now() + Duration::from_secs(12);
     let mut transcript = Vec::new();
     while !transcript
         .windows(marker.len())
@@ -153,47 +120,9 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
             !remain.is_zero(),
             "owned local PTY did not produce the computed marker"
         );
-        let chunk = rx.recv_timeout(remain).unwrap_or_else(|_| {
-            let raw = String::from_utf8_lossy(&transcript);
-            let drawn = screen.screen().contents();
-            let flags = [
-                "\x1b[6n",
-                "\x1b[c",
-                "PS ",
-                ">",
-                "Write-Output",
-                "PTSR_PTY_RESULT_",
-                "204",
-                "12*17))",
-                "\r\n",
-                "error",
-                "[Y]",
-                "Exception",
-                "\x1b[?",
-                "\x1b[0c",
-                "\x1b[>c",
-                "\x1b]",
-                "\x1b[?6n",
-                "\x1b[5n",
-                "\x1b[?25h",
-                "\x1b[?9001h",
-            ];
-            let mask = |s: &str| {
-                flags
-                    .iter()
-                    .enumerate()
-                    .fold(0u32, |v, (i, x)| v | (u32::from(s.contains(x)) << i))
-            };
-            panic!(
-                "PTY_STATS {} {} {} {} {} {}",
-                u8::from(drawn.contains(&marker)),
-                drawn.lines().count(),
-                raw.matches('\r').count(),
-                transcript.len(),
-                mask(&raw),
-                mask(&drawn)
-            );
-        });
+        let chunk = rx
+            .recv_timeout(remain)
+            .expect("owned local shell stopped before marker");
         screen.process(&chunk);
         let answers = screen.callbacks_mut().take();
         if !answers.is_empty() {

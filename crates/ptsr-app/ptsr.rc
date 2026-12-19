@@ -13,8 +13,8 @@ BEGIN
    VALUE "FileDescription", "Personal Terminal for Sessions and Resources"
    VALUE "InternalName", "ptsr"
    VALUE "OriginalFilename", "PTSR.exe"
-   VALUE "ProductVersion", "0.1.0-alpha.2"
-   VALUE "FileVersion", "0.1.0-alpha.2"
+   VALUE "ProductVersion", "0.1.0-alpha.3"
+   VALUE "FileVersion", "0.1.0-alpha.3"
   END
  END
  BLOCK "VarFileInfo"

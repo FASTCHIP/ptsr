@@ -477,69 +477,21 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
     );
     // ConPTY can ask for a cursor report during interactive line editing.
     // Service replies and wait for the echo before submitting the line.
-    let line = "Write-Output ('PTSRAppProof' + (21*11))";
+    // A cold Write-Output lookup can outlast the event deadline on Server 2022.
+    // Use PowerShell's expression output; the echo cannot contain the answer.
+    let line = "'PTSRAppProof' + (21*11)";
     let mut typed = false;
     let mut sent = false;
     let mut passed = false;
     let mut connected = false;
     let deadline = Instant::now() + Duration::from_secs(15);
-    let mut trace = Vec::new();
-    let mut replies = 0;
     while !passed {
         assert!(Instant::now() < deadline);
-        let next = app
-            .rx
-            .as_ref()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(25))
-            .unwrap_or_else(|_| {
-                let raw = String::from_utf8_lossy(&trace);
-                let drawn = parser.screen().contents();
-                let flags = [
-                    "\x1b[6n",
-                    "\x1b[c",
-                    "PS ",
-                    ">",
-                    "Write-Output",
-                    "PTSRAppProof",
-                    "231",
-                    "21*11))",
-                    "\r\n",
-                    "error",
-                    "[Y]",
-                    "exit 9",
-                    "\x1b[?",
-                    "\x1b[0c",
-                    "\x1b[>c",
-                    "\x1b]",
-                    "\x1b[?6n",
-                    "\x1b[5n",
-                    "\x1b[?25h",
-                    "\x1b[?9001h",
-                ];
-                let mask = |s: &str| {
-                    flags
-                        .iter()
-                        .enumerate()
-                        .fold(0u32, |v, (i, x)| v | (u32::from(s.contains(x)) << i))
-                };
-                panic!(
-                    "PTY_STATS {} {} {} {} {} {}",
-                    u8::from(connected),
-                    u8::from(sent),
-                    replies,
-                    trace.len(),
-                    mask(&raw),
-                    mask(&drawn)
-                );
-            });
-        match next {
+        match app.event() {
             Event::Bytes { pane: 1, bytes } => {
-                trace.extend_from_slice(&bytes);
                 parser.process(&bytes);
                 let reply = parser.callbacks_mut().take();
                 if !reply.is_empty() {
-                    replies += 1;
                     app.send(Command::Input { pane, bytes: reply });
                 }
                 let drawn = parser.screen().contents();

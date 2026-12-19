@@ -170,13 +170,11 @@ def check(out, offline):
         with log.open('xb') as f, (out / (label + '.err')).open('xb') as err:
             result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
                                     env=env, stdout=f, stderr=err if split else subprocess.STDOUT)
-        if result.returncode and (label in ('workspace', 'core') or label.startswith('probe-')):
+        if result.returncode and label in ('workspace', 'core'):
             # Preserve the failure without publishing test stdout or profile data.
             failed = re.findall(r'^test ([A-Za-z0-9_:]+) \.\.\. FAILED$',
                                 log.read_text(encoding='utf-8', errors='replace'), re.M)
             text = log.read_text(encoding='utf-8', errors='replace')
-            stats = re.findall(r'^PTY_STATS (\d{1,8}(?: \d{1,8}){5})$', text, re.M)
-            print('PTY counters:', stats[:1], file=sys.stderr)
             sites = re.findall(r'panicked at (?:[A-Za-z]:)?(?:[^\r\n:]*[/\\])?([A-Za-z0-9_.-]+\.rs:\d+:\d+):', text)
             errors = re.findall(r'\b(?:os error |code: )(\d{1,6})\b', text)
             print(f'{label}: exit={result.returncode} failed tests={failed} '
@@ -200,18 +198,6 @@ def check(out, offline):
                PTSR_QA_NODE_PTY=str(FIXTURE / 'node_modules/node-pty'))
     run('fixture', node, FIXTURE / 'check-ssh.cjs')
     checks = python_checks()
-    import time
-    failures = []
-    for variant in ['late','expr','cwd','keys','long']:
-        env['PTSR_LOCAL_PROBE']=variant
-        start=time.monotonic()
-        try:
-            run(f'probe-{variant}', cargo, 'test', '--locked', '-p', 'ptsr-terminal', '--test', 'local_shell', 'default_powershell', '--', '--test-threads=1')
-        except subprocess.CalledProcessError:
-            failures.append(variant)
-        print('PTY result',variant,variant not in failures,round(time.monotonic()-start,2),flush=True)
-    env.pop('PTSR_LOCAL_PROBE')
-    require(not failures, 'PTY control failures: '+str(failures))
     run('fmt', cargo, 'fmt', '--all', '--', '--check')
     run('clippy', cargo, 'clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings')
     seed = run('seed', cargo, 'build', '--locked', '-p', 'ptsr-app', '--example',
