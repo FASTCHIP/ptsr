@@ -79,6 +79,32 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
             }
         }
     }
+    #[cfg(windows)]
+    if matches!(shell, LocalShell::PlatformDefault) {
+        // Answer terminal queries during editing before pressing Enter.
+        let line = commands.strip_suffix(b"\r").unwrap();
+        pty.write_input(line).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while !screen
+            .screen()
+            .contents()
+            .replace('\n', "")
+            .contains(std::str::from_utf8(line).unwrap())
+        {
+            let chunk = rx
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .expect("PowerShell input echo");
+            screen.process(&chunk);
+            let answers = screen.callbacks_mut().take();
+            if !answers.is_empty() {
+                pty.write_input(&answers).unwrap();
+            }
+        }
+        pty.write_input(b"\r").unwrap();
+    } else {
+        pty.write_input(commands).unwrap();
+    }
+    #[cfg(not(windows))]
     pty.write_input(commands).unwrap();
     let marker = format!("PTSR_PTY_RESULT_{}", 12 * 17);
     assert!(!String::from_utf8_lossy(commands).contains(&marker));

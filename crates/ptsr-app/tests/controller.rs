@@ -475,6 +475,10 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
         0,
         ptsr_model::terminal_replies::TerminalReplies::default(),
     );
+    // ConPTY can ask for a cursor report during interactive line editing.
+    // Service replies and wait for the echo before submitting the line.
+    let line = "Write-Output ('PTSRAppProof' + (21*11))";
+    let mut typed = false;
     let mut sent = false;
     let mut passed = false;
     let mut connected = false;
@@ -489,7 +493,8 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
                     app.send(Command::Input { pane, bytes: reply });
                 }
                 let drawn = parser.screen().contents();
-                if !sent && drawn.contains('>') {
+                if !typed && drawn.contains('>') {
+                    parser.set_size(31_u16.try_into().unwrap(), 102_u16.try_into().unwrap());
                     app.send(Command::Resize {
                         pane,
                         cols: 102,
@@ -497,7 +502,13 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
                     });
                     app.send(Command::Input {
                         pane,
-                        bytes: b"Write-Output ('PTSRAppProof' + (21*11))\r".to_vec(),
+                        bytes: line.as_bytes().to_vec(),
+                    });
+                    typed = true;
+                } else if typed && !sent && drawn.replace('\n', "").contains(line) {
+                    app.send(Command::Input {
+                        pane,
+                        bytes: vec![b'\r'],
                     });
                     sent = true;
                 }

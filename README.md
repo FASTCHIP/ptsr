@@ -1,4 +1,4 @@
-# PTSR · 0.1.0-alpha.2 · исходный код
+# PTSR · 0.1.0-alpha.3 · исходный код
 
 **Персональный Терминал Сессий и Ресурсов** (Personal Terminal for Sessions and Resources) — настольный клиент на Rust. Подключитесь по SSH, откройте SFTP в той же вкладке или выберите RDP для удалённого рабочего стола. Чтобы начать без сервера, откройте локальный терминал.
 
@@ -15,7 +15,7 @@ cargo build --locked --release -p ptsr-app --bin ptsr
 .\target\release\ptsr.exe --version
 ```
 
-В случае ошибки остановитесь на этом шаге. Ожидаемая строка версии: `PTSR 0.1.0-alpha.2 (desktop-preview.2)`. Локальная сборка не является готовым дистрибутивом. Для испытаний SSH отдельно нужны Node.js и npm. Подготовка стенда описана в [qa/fixture](qa/fixture/README.md). Сам клиент не требует Node.js, Electron или FreeRDP.
+В случае ошибки остановитесь на этом шаге. Ожидаемая строка версии: `PTSR 0.1.0-alpha.3 (desktop-preview.3)`. Локальная сборка не является готовым дистрибутивом. Для испытаний SSH отдельно нужны Node.js и npm. Подготовка стенда описана в [qa/fixture](qa/fixture/README.md). Сам клиент не требует Node.js, Electron или FreeRDP.
 
 ## Ограничения
 

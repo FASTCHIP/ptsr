@@ -175,7 +175,7 @@ def check(out, offline):
             failed = re.findall(r'^test ([A-Za-z0-9_:]+) \.\.\. FAILED$',
                                 log.read_text(encoding='utf-8', errors='replace'), re.M)
             text = log.read_text(encoding='utf-8', errors='replace')
-            sites = re.findall(r'panicked at (?:[^\r\n:]*[/\\])?([\w.-]+\.rs:\d+:\d+):', text)
+            sites = re.findall(r'panicked at (?:[A-Za-z]:)?(?:[^\r\n:]*[/\\])?([A-Za-z0-9_.-]+\.rs:\d+:\d+):', text)
             errors = re.findall(r'\b(?:os error |code: )(\d{1,6})\b', text)
             print(f'{label}: exit={result.returncode} failed tests={failed} '
                   f'sites={sites[:10]} codes={errors[:10]}', file=sys.stderr)
