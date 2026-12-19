@@ -131,7 +131,13 @@ def require_canvas_focus(w,n):
     def seen():
         rows=w.command('list');headers=[r for r in rows if r['enabled'] and r['name']==f'Pane {n}']
         if len(headers)!=1 or not foreground_owned(w):return False
-        h=headers[0];views=[r for r in rows if r['enabled'] and r['type']=='ControlType.Custom' and r['w']>=100 and r['h']>=60 and abs(r['x']-h['x'])<=2 and 0<=r['y']-h['y']-h['h']<=h['h']]
+        h=headers[0]
+        # Only the active pane has the session-style menu between header and PTY.
+        bars=[r for r in rows if r['enabled'] and r['name']=='Aa' and abs(r['x']-h['x'])<=2
+              and 0<=r['y']-h['y']-h['h']<=h['h']]
+        if len(bars)!=1:return False
+        h=bars[0]
+        views=[r for r in rows if r['enabled'] and r['type']=='ControlType.Custom' and r['w']>=100 and r['h']>=60 and abs(r['x']-h['x'])<=2 and 0<=r['y']-h['y']-h['h']<=h['h']]
         return len(views)==1 and views[0]['focused'] and sum(bool(r['focused']) for r in rows)==1
     qa.until(seen,12)
 

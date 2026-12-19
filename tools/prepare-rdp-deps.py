@@ -1,4 +1,4 @@
-"""Verify source archives, adjust pinned security dependencies and apply the eframe patch.
+"""Verify source archives, adjust pinned security dependencies and apply the UI patches.
 Re-run with --check before building a release. Never write into a Cargo registry or overwrite a changed tree.
 """
 import argparse
@@ -15,6 +15,7 @@ from urllib.request import urlopen
 ROOT=Path(__file__).resolve().parents[1]
 # Upstream .crate SHA-256 pins; adapters validated against exact original source bytes.
 LOCK={
+      'accesskit_windows':('0.32.1','eff7009f1a532e917d66970a1e80c965140c6cfbbabbdde3d64e5431e6c78e21',()),
       'winit':('0.30.13','a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d',()),
       'virtual-file-transfer':('0.1.0','5d9c42f5d67de3aea82b4e5a29d49cda2411f8d48e434f4a7cbedcb70e01a47c',()),
       'iso7816':('0.1.4', 'cd3c7e91da489667bb054f9cd2f1c60cc2ac4478a899f403d11dbc62189215b0', ()),
@@ -43,6 +44,20 @@ def material(cargo,base,online,name):
             if member.isdir():continue
             p=PurePosixPath(member.name);check(member.isfile() and p.parts[0]==prefix and len(p.parts)>1 and '..' not in p.parts and '\\' not in member.name and ':' not in member.name and not p.is_absolute(),'unsafe archive member')
             key=PurePosixPath(*p.parts[1:]).as_posix();check(key not in files,'duplicate archive member');files[key]=arc.extractfile(member).read()
+    if name == 'accesskit_windows':
+        # In-process Windows UIA provider: report the real owner for every node.
+        source = 'src/node.rs'
+        before = 'e2e558a8f7ce54cd7d5b66e95cd65f42f7ee2533ece0b7796a999348f6640e49'
+        after = '3d6cbbbd5f367d781e9927b9a20eb799205c23563ca0fe304fd8f5148a377f31'
+        check(hashlib.sha256(files[source]).hexdigest() == before, 'unexpected AccessKit source')
+        marker = b'                    UIA_FrameworkIdPropertyId => result = state.toolkit_name().into(),'
+        check(files[source].count(marker) == 1, 'AccessKit property adapter drift')
+        arm = b'                    UIA_ProcessIdPropertyId => result = (std::process::id() as i32).into(),\n'
+        files[source] = files[source].replace(marker, arm + marker)
+        check(hashlib.sha256(files[source]).hexdigest() == after, 'unexpected patched AccessKit bytes')
+        files.pop('.cargo_vcs_info.json', None)
+        files['PTSR-PATCH.md'] = (b'accesskit_windows 0.32.1 (MIT OR Apache-2.0). PTSR modifies src/node.rs '
+                                  b'to expose the in-process provider PID on the root and its descendants.\n')
     if name == 'winit':
         expected = {'src/platform_impl/windows/definitions.rs': '9f07fd874b923be2689f4845dbdaa43825f245f95339300866e2a8da32964788', 'src/platform_impl/windows/drop_handler.rs': 'a130830db0d6a41d0f62b80740e12a4c5c6fb11f345dcb44c6b64f7e99ac3090'}
         with tempfile.TemporaryDirectory() as tmp:

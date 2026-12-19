@@ -6,7 +6,7 @@ Keep ci-rust.py and windows-tests.json beside this script. Review changes
 in test names, targets and skip reasons before updating the inventory;
 never regenerate it blindly from the output of the job under test.
 The output directory must be new, outside the checkout. --offline requires
-preseeded Cargo and npm caches, including the five pinned patch inputs.
+preseeded Cargo and npm caches, including the six pinned patch inputs.
 This does not run the GUI seed, ignored tests or the release qualification.
 """
 import argparse
@@ -178,7 +178,7 @@ def check(out, offline):
     prep = (sys.executable, '-I', '-B', ROOT / 'tools/prepare-rdp-deps.py')
     run('prepare', *prep, *([] if offline else ['--download']))
     verified = run('verify', *prep, '--check')
-    require(json.loads(verified.read_bytes())['verified_packages'] == 5, 'patch set mismatch')
+    require(json.loads(verified.read_bytes())['verified_packages'] == 6, 'patch set mismatch')
     identity = runpy.run_path(str(Path(__file__).with_name('ci-desktop.py')))
     before = identity['source_id'](ROOT)
     check_fixture_lock(json.loads((FIXTURE / 'package-lock.json').read_bytes()))

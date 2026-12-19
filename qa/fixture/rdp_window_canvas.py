@@ -24,7 +24,37 @@ def aim(api, w, io, frame, remote):
     io.foreground()
 
 
+def current_frame(api, w, io, reference):
+    # The settings modal can change the layout. Use the same peer tile and
+    # re-measure the live viewport, not a pre-modal screen coordinate.
+    grid = reference['grid']
+    def measure():
+        value = api.frame(io, w, *grid)
+        return dict(value[1], grid=grid) if value else None
+    first = api.wait(measure, 'missing RGB reference before gesture', 6)
+    def stable():
+        value = measure()
+        return value if value and value['canvas_uia_px'] == first['canvas_uia_px'] else None
+    return api.wait(stable, 'unstable live canvas before gesture', 6)
+
+
 def native_release(api, w, io, peer, args, home, frame, session_start):
+    frame = current_frame(api, w, io, frame)
+    def establish(cursor, remote):
+        aim(api, w, io, frame, remote)
+        # Prove the remote pointer has settled at the stationary cursor after
+        # foreground activation, before starting the held-input transaction.
+        start = len(peer.events())
+        other = (remote[0] + (18 if remote[0] < 512 else -18), remote[1])
+        io.pointer(*api.point(frame, *other))
+        api.wait(lambda: api.match_mouse(peer.events(start), MOVE, *other),
+                 'pointer control after activation failed', 5)
+        start = len(peer.events())
+        io.pointer(*cursor)
+        api.wait(lambda: api.match_mouse(peer.events(start), MOVE, *remote),
+                 'pointer did not settle on the active canvas', 5)
+        api.require(cursor_at_primary() == cursor and api.desktop(w, focused=True),
+                    'activation control lost focus or stationary pointer')
     other_home = home.parent/'focus-target-home'
     other_env = api.qa.child_env(other_home)
     # No seed, no saved endpoints or credentials, no RDP connection in this instance.
@@ -39,7 +69,7 @@ def native_release(api, w, io, peer, args, home, frame, session_start):
         cursor = cursor_at_primary()
         remote = tuple(round((c-o)/frame['scale']) for c,o in zip(cursor, frame['origin_screen']))
         api.require(all(6 <= a < b-6 for a,b in zip(remote,REMOTE)), 'stationary pointer outside RGB-verified image')
-        aim(api, w, io, frame, remote)
+        establish(cursor, remote)
         api.require(cursor_at_primary() == cursor, 'system pointer moved before hold')
         tail = len(peer.events())
         io.half_key(ord('D'), True)
@@ -76,12 +106,15 @@ def native_release(api, w, io, peer, args, home, frame, session_start):
         api.require(after and after[:2] == before and sorted(after[2:]) == sorted(['QA_SCANCODE 32 32768', up]),
                     f'held inputs were not released exactly once at the last remote position: {after}')
         # Reacquire main while the second instance remains alive, then check the next gestures.
-        aim(api, w, io, frame, remote)
+        establish(cursor, remote)
         tail = len(peer.events())
         io.key(ord('D'))
         io.click_point(*cursor)
         api.peer_wait(peer, tail, 'QA_SCANCODE 32 32768')
-        api.peer_wait(peer, tail, up)
+        try:
+            api.peer_wait(peer, tail, up)
+        except RuntimeError as err:
+            raise RuntimeError(f'{err}; control edges={input_edges(peer.events(tail))}') from err
         refocused = input_edges(peer.events(tail))
         api.require(refocused == ['QA_SCANCODE 32 0', 'QA_SCANCODE 32 32768', down, up],
                     f'input control after foreground restore failed: {refocused}')
@@ -214,6 +247,7 @@ def resized_canvas(api, w, io, peer, evidence, before, session_start):
     io.begin_gesture()
     api.require(not u.IsZoomed(io.h) and not u.IsIconic(io.h), 'resize needs an owned normal window')
     monitor, dpi, work = monitor_info(api, io)
+    before = current_frame(api, w, io, before)
     initial = outer_rect(api, io)
     l, t, r, b = work
     large = (l+16, t+16, r-l-32, b-t-32)
