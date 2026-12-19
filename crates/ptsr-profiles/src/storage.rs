@@ -21,7 +21,20 @@ pub(crate) fn reparse(metadata: &Metadata) -> bool {
     }
 }
 
-pub(crate) fn locked_directory(path: &Path) -> Result<(std::path::PathBuf, File)> {
+pub(crate) struct DirectoryLock {
+    _file: File,
+}
+
+#[cfg(unix)]
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent spawn may briefly hold another descriptor for the same
+        // open file description until exec. End our lock at the guard boundary.
+        let _ = self._file.unlock();
+    }
+}
+
+pub(crate) fn locked_directory(path: &Path) -> Result<(std::path::PathBuf, DirectoryLock)> {
     fs::create_dir_all(path)?;
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || reparse(&meta) {
@@ -44,7 +57,7 @@ pub(crate) fn locked_directory(path: &Path) -> Result<(std::path::PathBuf, File)
     }
     let lock = options.open(lock_path)?;
     match lock.try_lock() {
-        Ok(()) => Ok((path, lock)),
+        Ok(()) => Ok((path, DirectoryLock { _file: lock })),
         Err(TryLockError::WouldBlock) => Err(Error::InUse),
         Err(TryLockError::Error(e)) => Err(e.into()),
     }
@@ -137,4 +150,19 @@ pub(crate) fn replace_bytes(
     #[cfg(unix)]
     let _ = File::open(root).and_then(|dir| dir.sync_all());
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn directory_lock_ends_with_owner_even_if_another_descriptor_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, owner) = locked_directory(dir.path()).unwrap();
+    let duplicate = owner._file.try_clone().unwrap();
+    assert!(matches!(locked_directory(dir.path()), Err(Error::InUse)));
+    drop(owner);
+    let (_, next) = locked_directory(dir.path()).unwrap();
+    drop(duplicate);
+    assert!(matches!(locked_directory(dir.path()), Err(Error::InUse)));
+    drop(next);
+    locked_directory(dir.path()).unwrap();
 }

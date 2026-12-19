@@ -5,7 +5,6 @@ use ptsr_model::{
 use std::{
     collections::HashSet,
     fmt,
-    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -30,7 +29,7 @@ const KEYS_FILE: &str = "keys-v1.txt";
 /// Never expose the store or its transport-only method directly to UI/IPC.
 pub struct Store {
     root: PathBuf,
-    _lock: File,
+    _lock: storage::DirectoryLock,
     db: Database,
     shelf: macros::Shelf,
     rdp: rdp::Trust,

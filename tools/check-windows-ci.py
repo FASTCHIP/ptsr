@@ -168,8 +168,18 @@ def check(out, offline):
         print('checking', label, flush=True)
         log = out / (label + '.log')
         with log.open('xb') as f, (out / (label + '.err')).open('xb') as err:
-            subprocess.run(cmd, check=True, cwd=ROOT, stdin=subprocess.DEVNULL,
-                           env=env, stdout=f, stderr=err if split else subprocess.STDOUT)
+            result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
+                                    env=env, stdout=f, stderr=err if split else subprocess.STDOUT)
+        if result.returncode and label in ('workspace', 'core'):
+            # Preserve the failure without publishing test stdout or profile data.
+            failed = re.findall(r'^test ([A-Za-z0-9_:]+) \.\.\. FAILED$',
+                                log.read_text(encoding='utf-8', errors='replace'), re.M)
+            text = log.read_text(encoding='utf-8', errors='replace')
+            sites = re.findall(r'panicked at (?:[^\r\n:]*[/\\])?([\w.-]+\.rs:\d+:\d+):', text)
+            errors = re.findall(r'\b(?:os error |code: )(\d{1,6})\b', text)
+            print(f'{label}: exit={result.returncode} failed tests={failed} '
+                  f'sites={sites[:10]} codes={errors[:10]}', file=sys.stderr)
+        result.check_returncode()
         return log
 
     arch = run('node', node, '-p', 'process.platform + ":" + process.arch')
