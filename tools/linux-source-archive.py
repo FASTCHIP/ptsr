@@ -78,6 +78,14 @@ def files():
                 raise ValueError('review stream test modules before packaging')
             tests = crate / 'src/windows/stream/tests'
             selected.update(src for src in rust if src.parent != tests)
+        elif name == 'accesskit_windows':
+            # Keep the upstream test module in the prepared crate, not in RPM Source0.
+            if (path != '.cargo-vendor/accesskit_windows-0.32.1'
+                    or package['package']['version'] != '0.32.1'
+                    or '\n#[cfg(test)]\nmod tests;' not in (crate / 'src/lib.rs').read_text(encoding='utf8')):
+                raise ValueError('review AccessKit test modules before packaging')
+            tests = crate / 'src/tests'
+            selected.update(src for src in rust if not src.is_relative_to(tests))
         else:
             selected.update(rust)
         for extra in ('build.rs', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'PTSR-PATCH.md'):
