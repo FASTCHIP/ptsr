@@ -477,7 +477,9 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
     );
     // ConPTY can ask for a cursor report during interactive line editing.
     // Service replies and wait for the echo before submitting the line.
-    let line = "Write-Output ('PTSRAppProof' + (21*11))";
+    // A cold Write-Output lookup can outlast the event deadline on Server 2022.
+    // Use PowerShell's expression output; the echo cannot contain the answer.
+    let line = "'PTSRAppProof' + (21*11)";
     let mut typed = false;
     let mut sent = false;
     let mut passed = false;

@@ -29,7 +29,8 @@ fn interactive_shell_outputs_computed_value_and_resizes() {
 fn default_powershell_draws_its_prompt_and_executes_interactive_input() {
     exercise_shell(
         LocalShell::PlatformDefault,
-        b"Write-Output ('PTSR_PTY_RESULT_' + (12*17))\r",
+        // Test the shell, not cold command discovery on Windows CI.
+        b"'PTSR_PTY_RESULT_' + (12*17)\r",
     );
 }
 fn exercise_shell(shell: LocalShell, commands: &[u8]) {
