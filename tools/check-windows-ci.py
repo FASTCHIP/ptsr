@@ -170,7 +170,7 @@ def check(out, offline):
         with log.open('xb') as f, (out / (label + '.err')).open('xb') as err:
             result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
                                     env=env, stdout=f, stderr=err if split else subprocess.STDOUT)
-        if result.returncode and label in ('workspace', 'core'):
+        if result.returncode and (label in ('workspace', 'core') or label.startswith('probe-')):
             # Preserve the failure without publishing test stdout or profile data.
             failed = re.findall(r'^test ([A-Za-z0-9_:]+) \.\.\. FAILED$',
                                 log.read_text(encoding='utf-8', errors='replace'), re.M)
@@ -200,6 +200,9 @@ def check(out, offline):
                PTSR_QA_NODE_PTY=str(FIXTURE / 'node_modules/node-pty'))
     run('fixture', node, FIXTURE / 'check-ssh.cjs')
     checks = python_checks()
+    for attempt in range(4):
+        print('PTY control', attempt, flush=True)
+        run(f'probe-{attempt}', cargo, 'test', '--locked', '-p', 'ptsr-terminal', '--test', 'local_shell', 'default_powershell', '--', '--test-threads=1')
     run('fmt', cargo, 'fmt', '--all', '--', '--check')
     run('clippy', cargo, 'clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings')
     seed = run('seed', cargo, 'build', '--locked', '-p', 'ptsr-app', '--example',

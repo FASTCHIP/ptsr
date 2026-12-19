@@ -119,9 +119,47 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
             !remain.is_zero(),
             "owned local PTY did not produce the computed marker"
         );
-        let chunk = rx
-            .recv_timeout(remain)
-            .expect("owned local shell stopped before marker");
+        let chunk = rx.recv_timeout(remain).unwrap_or_else(|_| {
+            let raw = String::from_utf8_lossy(&transcript);
+            let drawn = screen.screen().contents();
+            let flags = [
+                "\x1b[6n",
+                "\x1b[c",
+                "PS ",
+                ">",
+                "Write-Output",
+                "PTSR_PTY_RESULT_",
+                "204",
+                "12*17))",
+                "\r\n",
+                "error",
+                "[Y]",
+                "Exception",
+                "\x1b[?",
+                "\x1b[0c",
+                "\x1b[>c",
+                "\x1b]",
+                "\x1b[?6n",
+                "\x1b[5n",
+                "\x1b[?25h",
+                "\x1b[?9001h",
+            ];
+            let mask = |s: &str| {
+                flags
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |v, (i, x)| v | (u32::from(s.contains(x)) << i))
+            };
+            panic!(
+                "PTY_STATS {} {} {} {} {} {}",
+                u8::from(drawn.contains(&marker)),
+                drawn.lines().count(),
+                raw.matches('\r').count(),
+                transcript.len(),
+                mask(&raw),
+                mask(&drawn)
+            );
+        });
         screen.process(&chunk);
         let answers = screen.callbacks_mut().take();
         if !answers.is_empty() {
