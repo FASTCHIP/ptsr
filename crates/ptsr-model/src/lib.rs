@@ -878,6 +878,17 @@ pub enum Command {
     StopRdpDrive {
         pane: PaneId,
     },
+    /// The desktop binds operations to the screen it actually has attached.
+    RdpDisplay {
+        pane: PaneId,
+        screen: rdp::ScreenId,
+        action: rdp::DisplayAction,
+    },
+    /// Request a complete monitor topology through Display Control.
+    RdpLayout {
+        pane: PaneId,
+        layout: rdp::display::Layout,
+    },
     RdpInput {
         pane: PaneId,
         events: Vec<rdp::Input>,
@@ -1472,6 +1483,8 @@ impl fmt::Debug for Command {
             Self::AnswerTrust { .. } => "AnswerTrust",
             Self::AnswerPassword { .. } => "AnswerPassword",
             Self::AnswerKeyFile { .. } => "AnswerKeyFile",
+            Self::RdpDisplay { .. } => "RdpDisplay",
+            Self::RdpLayout { .. } => "RdpLayout",
             Self::RdpInput { .. } => "RdpInput",
             Self::StopRdpText { .. } => "StopRdpText",
             Self::StopRdpDrive { .. } => "StopRdpDrive",

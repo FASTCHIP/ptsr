@@ -1,6 +1,9 @@
 //! Bounded window-to-controller mailbox. Only the consumer waits for work.
+use crate::rdp::{DisplayAction, ScreenId};
 use crate::{Command, PaneId};
 
+#[cfg(test)]
+mod p7_display;
 #[cfg(test)]
 mod tests;
 use std::{
@@ -45,7 +48,41 @@ enum Pane {
 }
 
 #[derive(Default)]
+struct DisplayState {
+    current: Option<ScreenId>,
+    dropped: usize,
+}
+
+/// One per graphical route. Never hold across IO, event publication or await.
+#[derive(Clone, Default)]
+pub struct DisplayGate(Arc<Mutex<DisplayState>>);
+
+impl DisplayGate {
+    pub fn activate(&self, screen: ScreenId) {
+        let mut state = self.0.lock().unwrap();
+        state.current = Some(screen);
+        state.dropped = 0;
+    }
+
+    pub fn disconnect(&self) {
+        self.0.lock().unwrap().current = None;
+    }
+
+    pub fn take_dropped(&self) -> usize {
+        std::mem::take(&mut self.0.lock().unwrap().dropped)
+    }
+
+    /// Only perform a nonblocking enqueue here. Disconnect must serialize
+    /// with the send itself, not just with the identity check before it.
+    pub fn admit<T>(&self, screen: &ScreenId, enqueue: impl FnOnce() -> T) -> Option<T> {
+        let state = self.0.lock().unwrap();
+        (state.current.as_ref() == Some(screen)).then(enqueue)
+    }
+}
+
+#[derive(Default)]
 struct Queue {
+    displays: BTreeMap<PaneId, DisplayGate>,
     fifo: VecDeque<Command>,
     // Close slots are reserved when opens enter the FIFO, never on cancellation.
     panes: BTreeMap<PaneId, Pane>,
@@ -54,6 +91,16 @@ struct Queue {
 }
 
 impl Queue {
+    fn reclaim_stale(&mut self) {
+        self.fifo.retain(|command| match command {
+            Command::RdpDisplay { pane, screen, .. } => self
+                .displays
+                .get(pane)
+                .is_some_and(|gate| gate.admit(screen, || ()).is_some()),
+            _ => true,
+        });
+    }
+
     fn cancel(&mut self, pane: PaneId, input_rejected: bool) {
         match self.panes.get_mut(&pane) {
             Some(Pane::Opening) => {
@@ -117,6 +164,8 @@ fn target(c: &Command) -> Option<PaneId> {
         | Command::AnswerInteractive { pane, .. }
         | Command::AnswerKeyFile { pane, .. }
         | Command::RdpInput { pane, .. }
+        | Command::RdpDisplay { pane, .. }
+        | Command::RdpLayout { pane, .. }
         | Command::StopRdpText { pane }
         | Command::StopRdpDrive { pane }
         | Command::StopRdpPrinter { pane }
@@ -180,7 +229,60 @@ impl CommandSender {
             self.0.wake.notify_one();
             return Ok(());
         }
+        if q.fifo.len() == self.0.capacity {
+            q.reclaim_stale();
+        }
         let full = q.fifo.len() == self.0.capacity;
+        // Native UI always supplies the attached screen. Headless callers
+        // using the original API capture the route here, never at dequeue.
+        let display = match &command {
+            Command::RdpInput { pane, .. }
+            | Command::RdpResize { pane, .. }
+            | Command::RdpLayout { pane, .. }
+            | Command::RdpDisplay { pane, .. } => q.displays.get(pane).cloned(),
+            _ => None,
+        };
+        let mut state = display.as_ref().map(|gate| gate.0.lock().unwrap());
+        if let Some(state) = state.as_mut() {
+            if target(&command).and_then(|pane| q.panes.get(&pane)) != Some(&Pane::Live) {
+                return Err(SubmitError::PaneClosed);
+            }
+            let Some(current) = &state.current else {
+                if matches!(command, Command::RdpDisplay { .. }) {
+                    return Err(SubmitError::PaneClosed);
+                }
+                state.dropped = state.dropped.saturating_add(1);
+                return Ok(());
+            };
+            command = match command {
+                Command::RdpInput { pane, events } => Command::RdpDisplay {
+                    pane,
+                    screen: current.clone(),
+                    action: DisplayAction::Input(events),
+                },
+                Command::RdpResize {
+                    pane,
+                    width,
+                    height,
+                } => Command::RdpDisplay {
+                    pane,
+                    screen: current.clone(),
+                    action: DisplayAction::Resize { width, height },
+                },
+                Command::RdpLayout { pane, layout } => Command::RdpDisplay {
+                    pane,
+                    screen: current.clone(),
+                    action: DisplayAction::Layout(layout.into()),
+                },
+                Command::RdpDisplay { ref screen, .. } if screen == current => command,
+                _ => return Err(SubmitError::PaneClosed),
+            };
+        } else if matches!(
+            command,
+            Command::RdpDisplay { .. } | Command::RdpLayout { .. }
+        ) {
+            return Err(SubmitError::PaneClosed);
+        }
         if let Command::AnswerInteractive { pane, answers, .. } = &mut command {
             if !matches!(q.panes.get(pane), Some(Pane::Live)) {
                 return Err(SubmitError::PaneClosed);
@@ -197,7 +299,13 @@ impl CommandSender {
             // Trim only the outer container; do not reallocate or copy any secret string.
             *answers = std::mem::take(answers).into_boxed_slice().into_vec();
         }
-        if let Command::RdpInput { pane, events } = &mut command {
+        if let Command::RdpInput { pane, events }
+        | Command::RdpDisplay {
+            pane,
+            action: DisplayAction::Input(events),
+            ..
+        } = &mut command
+        {
             if !matches!(q.panes.get(pane), Some(Pane::Live)) {
                 return Err(SubmitError::PaneClosed);
             }
@@ -247,6 +355,15 @@ impl Drop for CommandSender {
 }
 
 impl CommandReceiver {
+    pub fn register_display(&self, pane: PaneId) -> DisplayGate {
+        let mut q = self.0.queue.lock().unwrap();
+        let gate = DisplayGate::default();
+        if q.panes.get(&pane) == Some(&Pane::Live) {
+            q.displays.insert(pane, gate.clone());
+        }
+        gate
+    }
+
     pub fn recv(&self) -> Delivery {
         let mut q = self.0.queue.lock().unwrap();
         loop {
@@ -259,7 +376,9 @@ impl CommandReceiver {
 
     /// Releases the coalescing close slot once no controller route exists.
     pub fn retire(&self, pane: PaneId) {
-        self.0.queue.lock().unwrap().panes.remove(&pane);
+        let mut q = self.0.queue.lock().unwrap();
+        q.panes.remove(&pane);
+        q.displays.remove(&pane);
     }
 }
 

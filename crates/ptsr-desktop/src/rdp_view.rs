@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 use ptsr_model::{
     Language, PaneId,
-    rdp::{Button, Input, Screen, metrics::Reading},
+    rdp::{Button, Input, Screen, display::DisplayPoint, display::Layout, metrics::Reading},
 };
 use std::collections::BTreeSet;
 
@@ -20,6 +20,8 @@ enum Presentation {
 #[derive(Default)]
 pub(crate) struct Desktop {
     screen: Option<Screen>,
+    attached_id: Option<ptsr_model::rdp::ScreenId>,
+    screen_seen: bool,
     presentation: Presentation,
     image: Option<(TextureHandle, (u16, u16))>,
     input: Capture,
@@ -284,21 +286,34 @@ impl Desktop {
     /// viewport was already served". `shrink_only` is a view preference, not
     /// session state, so it survives.
     ///
-    /// The state publishes exactly one `Event::RdpScreen` per connect, so this
-    /// runs once per session; calling it per frame would drop the planner and
-    /// the input capture on every frame.
+    /// Reactivation republishes the same shared Screen with a new generation.
+    /// Keep channel state and the last attempted viewport in that case.
     fn attach(&mut self, screen: Screen) {
         if screen.activation_expired() {
             return;
         }
-        self.detach();
+        if self
+            .screen
+            .as_ref()
+            .is_some_and(|s| s.same_session(&screen))
+        {
+            self.image = None;
+            self.input.forget_held();
+        } else {
+            self.detach();
+        }
+        self.attached_id = Some(screen.id());
         self.screen = Some(screen);
+        self.screen_seen = true;
     }
 
     // The app drains its queue after egui has already sampled RawInput. Until
     // this image has been painted, that input belongs to a different surface.
     pub fn attach_queued(&mut self, screen: Screen) {
         if screen.activation_expired() {
+            return;
+        }
+        if self.attached_id.as_ref() == Some(&screen.id()) {
             return;
         }
         self.attach(screen);
@@ -312,10 +327,34 @@ impl Desktop {
         }
     }
 
+    pub fn screen_id(&self) -> Option<ptsr_model::rdp::ScreenId> {
+        self.attached_id.clone()
+    }
+
+    pub fn current_layout(&self) -> Layout {
+        self.screen
+            .as_ref()
+            .and_then(Screen::layout)
+            .or_else(|| {
+                self.screen
+                    .as_ref()
+                    .and_then(Screen::dimensions)
+                    .map(|(w, h)| Layout::single(w, h))
+            })
+            .unwrap_or_else(|| Layout::single(1024, 768))
+    }
+
+    /// Whether a retired session had attached a surface; unbound input after
+    /// that belongs to the dead screen and must not reach the next one.
+    pub fn screen_seen(&self) -> bool {
+        self.screen_seen
+    }
+
     /// Retire the dead session before the next Connected can paint it.
     /// Keep pane preferences, input focus and any pending print job.
     pub fn detach(&mut self) {
         self.screen = None;
+        self.attached_id = None;
         self.image = None;
         self.input.forget_held();
         self.resize.lost();
@@ -401,12 +440,15 @@ impl Desktop {
     }
 
     pub fn release(&mut self) -> Vec<Input> {
-        // Tab switches can release a drag before show() sees a smaller surface.
+        // Tab switches can release a drag after a layout change. Clamp to a
+        // current confirmed panel, not into an internal hole.
         if self.input.buttons.contains(&true)
-            && let Some(size) = self.screen.as_ref().and_then(Screen::dimensions)
+            && let Some((x, y)) = self
+                .screen
+                .as_ref()
+                .and_then(|screen| screen.clamp_point(self.input.last.0, self.input.last.1))
         {
-            self.input.last.0 = self.input.last.0.min(size.0 - 1);
-            self.input.last.1 = self.input.last.1.min(size.1 - 1);
+            self.input.last = (x, y);
         }
         self.input.release()
     }
@@ -427,19 +469,37 @@ impl Desktop {
     }
 
     pub fn show(&mut self, ui: &mut Ui, pane: PaneId, lang: Language, enabled: bool) -> Shown {
+        let layout = self.screen.as_ref().and_then(Screen::layout);
+        let generation = self.screen.as_ref().map_or(0, |screen| screen.generation());
         let changes = self
             .screen
             .as_ref()
-            .map(|screen| screen.take_damage(self.image.as_ref().map(|(_, size)| *size)))
+            .zip(self.attached_id.as_ref())
+            .map(|(screen, id)| {
+                screen.take_damage_for(id, self.image.as_ref().map(|(_, size)| *size))
+            })
             .unwrap_or_default();
+        if self.screen.as_ref().map(Screen::id) != self.attached_id {
+            self.image = None;
+            self.input.forget_held();
+            ui.ctx().request_repaint();
+            return Shown::default();
+        }
         if !changes.is_empty() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
         for (size, offset, frame) in changes {
             // Even a clipped or disabled pane can release a held button below.
-            self.input.last.0 = self.input.last.0.min(size.0 - 1);
-            self.input.last.1 = self.input.last.1.min(size.1 - 1);
+            if let Some(layout) = layout
+                && layout.size() == size
+                && let Some(point) = layout.clamp_to_panel(self.input.last.0, self.input.last.1)
+            {
+                self.input.last = (point.canvas_x, point.canvas_y);
+            } else {
+                self.input.last.0 = self.input.last.0.min(size.0 - 1);
+                self.input.last.1 = self.input.last.1.min(size.1 - 1);
+            }
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [usize::from(frame.width), usize::from(frame.height)],
                 &frame.rgba,
@@ -480,12 +540,41 @@ impl Desktop {
             self.shrink_only
                 .then(|| ui.ctx().pixels_per_point().recip()),
         );
-        ui.painter().image(
-            texture.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        if let Some(layout) = layout.filter(|layout| layout.size() == *size) {
+            // Draw each confirmed panel from its canvas slice. Internal holes
+            // (for example after removing a Quad panel) stay black instead of
+            // showing stale pixels from a previous topology.
+            let (min_left, min_top, ..) = layout.bounds();
+            let source = Vec2::new(f32::from(size.0), f32::from(size.1));
+            for panel in layout.panels().iter().copied() {
+                let x0 = (panel.left - min_left) as f32;
+                let y0 = (panel.top - min_top) as f32;
+                let x1 = x0 + f32::from(panel.width());
+                let y1 = y0 + f32::from(panel.height());
+                let dst = Rect::from_min_max(
+                    Pos2::new(
+                        rect.min.x + rect.width() * (x0 / source.x),
+                        rect.min.y + rect.height() * (y0 / source.y),
+                    ),
+                    Pos2::new(
+                        rect.min.x + rect.width() * (x1 / source.x),
+                        rect.min.y + rect.height() * (y1 / source.y),
+                    ),
+                );
+                let uv = Rect::from_min_max(
+                    Pos2::new(x0 / source.x, y0 / source.y),
+                    Pos2::new(x1 / source.x, y1 / source.y),
+                );
+                ui.painter().image(texture.id(), dst, uv, Color32::WHITE);
+            }
+        } else {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
         // Only measured numbers reach this caption; before that it says so.
         let galley = ui.painter().layout_no_wrap(
             caption(self.reading, lang),
@@ -533,7 +622,8 @@ impl Desktop {
             return self.inactive_frame(ui);
         }
         let inputs = if matches!(self.presentation, Presentation::Live) {
-            self.input.frame(&response, *size)
+            self.input
+                .frame_at(&response, *size, layout.as_ref(), generation)
         } else {
             // Keep existing focus, but never capture a stale down (or its
             // eventual up). Aggregate modifiers can outlive the raw events.
@@ -624,17 +714,66 @@ fn fit(bounds: Rect, size: (u16, u16), limit: Option<f32>) -> Rect {
     )
 }
 
+#[cfg(test)]
 fn pixel(rect: Rect, size: (u16, u16), pos: Pos2, clamp: bool) -> Option<(u16, u16)> {
+    let point = display_point(rect, size, None, 0, pos, clamp)?;
+    Some((point.canvas_x, point.canvas_y))
+}
+
+/// D1 point contract: map a UI point through the confirmed panel generation.
+/// Points in internal holes are refused; clamped drags land on the nearest panel.
+pub(crate) fn display_point(
+    rect: Rect,
+    size: (u16, u16),
+    layout: Option<&Layout>,
+    generation: u64,
+    pos: Pos2,
+    clamp: bool,
+) -> Option<DisplayPoint> {
     if !clamp && !rect.contains(pos) {
         return None;
     }
-    let d = (pos - rect.min) / rect.size();
-    let axis = |value: f32, len: u16| {
-        (value * f32::from(len))
-            .floor()
-            .clamp(0.0, f32::from(len - 1)) as u16
+    // Invert the exact edge expression used by the texture meshes. Dividing
+    // by the scale and flooring can round the last point before a seam up
+    // to the next panel. At equality the pixel on the right/bottom owns it.
+    let axis = |value: f32, origin: f32, span: f32, len: u16| {
+        let (mut low, mut high) = (0, len);
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            let edge = origin + span * (f32::from(mid) / f32::from(len));
+            if value < edge {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        low
     };
-    Some((axis(d.x, size.0), axis(d.y, size.1)))
+    let canvas_x = axis(pos.x, rect.min.x, rect.width(), size.0);
+    let canvas_y = axis(pos.y, rect.min.y, rect.height(), size.1);
+    if let Some(layout) = layout.filter(|layout| layout.size() == size) {
+        let point = if clamp {
+            layout.clamp_to_panel(canvas_x, canvas_y)?
+        } else {
+            layout.at(canvas_x, canvas_y)?
+        };
+        return Some(DisplayPoint {
+            generation,
+            panel: point.panel,
+            x: point.x,
+            y: point.y,
+            canvas_x: point.canvas_x,
+            canvas_y: point.canvas_y,
+        });
+    }
+    Some(DisplayPoint {
+        generation,
+        panel: 1,
+        x: canvas_x,
+        y: canvas_y,
+        canvas_x,
+        canvas_y,
+    })
 }
 
 #[derive(Default)]
@@ -654,6 +793,101 @@ struct Capture {
 }
 const BUTTONS: [Button; 3] = [Button::Left, Button::Right, Button::Middle];
 const MODIFIERS: [u8; 3] = [0x1d, 0x2a, 0x38]; // Ctrl, Shift, Alt (egui exposes aggregate state).
+
+#[test]
+fn p7_display_scaled_canvas_edges_seams_and_letterbox() {
+    let bounds = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1024.0, 900.0));
+    let size = (2048, 1536);
+    let image = fit(bounds, size, None);
+    let at = |x, y| pixel(image, size, Pos2::new(x, y), false);
+    assert_eq!(at(0.0, 65.0), None);
+    assert_eq!(at(0.0, 66.0), Some((0, 0)));
+    assert_eq!(at(511.75, 449.75), Some((1023, 767)));
+    assert_eq!(at(512.0, 450.0), Some((1024, 768)));
+    assert_eq!(at(1023.75, 833.75), Some((2047, 1535)));
+    assert_eq!(at(512.0, 835.0), None);
+}
+
+#[test]
+fn p7_display_point_contract_gap_panel_scaling_release_and_rendering() {
+    use ptsr_model::rdp::display::{Grid, Plan, Scale};
+    let quad = Plan::new(
+        Grid::Quad,
+        3,
+        [Scale::Native, Scale::Medium, Scale::Large, Scale::Double],
+    )
+    .unwrap()
+    .layout();
+    let removed = quad.remove(1).unwrap();
+    let bounds = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1024.0, 768.0));
+    let size = (2048u16, 1536u16);
+    let image = fit(bounds, size, None);
+    // The upper-left quadrant is a hole after removing panel #1.
+    let at = |x, y| display_point(image, size, Some(&removed), 42, Pos2::new(x, y), false);
+    assert_eq!(at(50.0, 50.0), None);
+    let top_right = at(700.0, 50.0).expect("top-right panel");
+    assert_eq!(top_right.generation, 42);
+    assert_eq!(top_right.panel, 2);
+    assert_eq!((top_right.canvas_x, top_right.canvas_y), (1400, 100));
+    assert_eq!((top_right.x, top_right.y), (376, 100));
+    let bottom_left = at(100.0, 650.0).expect("bottom-left panel");
+    assert_eq!(bottom_left.panel, 3);
+    assert_eq!((bottom_left.x, bottom_left.y), (200, 532));
+    let primary = at(900.0, 700.0).expect("primary panel");
+    assert_eq!(primary.panel, 4);
+    // A clamped drag into the hole lands on a real panel, never in the gap.
+    let clamped = display_point(image, size, Some(&removed), 42, Pos2::new(50.0, 50.0), true)
+        .expect("clamped panel point");
+    assert!(removed.at(clamped.canvas_x, clamped.canvas_y).is_some());
+
+    // Per-panel drawing submits one texture slice per confirmed panel; the
+    // hole remains background rather than accepting stale pixels.
+    let ctx = egui::Context::default();
+    let mut view = Desktop::default();
+    let screen = Screen::default();
+    screen.replace_layout(removed);
+    let mut rgba = vec![0u8; usize::from(size.0) * usize::from(size.1) * 4];
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = (i % 251) as u8;
+        px[3] = 255;
+    }
+    assert!(screen.update(size.0, size.1, &rgba));
+    view.attach(screen.clone());
+    let out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+            ..Default::default()
+        },
+        |ui| {
+            view.show(ui, 1, Language::En, true);
+        },
+    );
+    let texture = view.image.as_ref().unwrap().0.id();
+    fn count_meshes(shape: &egui::Shape, texture: egui::TextureId) -> usize {
+        match shape {
+            egui::Shape::Vec(items) => items.iter().map(|s| count_meshes(s, texture)).sum(),
+            egui::Shape::Mesh(mesh) if mesh.texture_id == texture => 1,
+            _ => 0,
+        }
+    }
+    let meshes: usize = out
+        .shapes
+        .iter()
+        .map(|s| count_meshes(&s.shape, texture))
+        .sum();
+    assert_eq!(meshes, 3, "one draw slice per remaining panel");
+
+    // A held button released after the layout changed is clamped to a current
+    // panel rather than left in the hole.
+    view.input.buttons[0] = true;
+    view.input.last = (100, 100);
+    let released = view.release();
+    assert!(released.iter().any(|input| matches!(
+        input,
+        Input::Button { down: false, x, y, .. }
+            if screen.display_point(*x, *y).is_some()
+    )));
+}
 
 fn window_focused(input: &egui::InputState) -> bool {
     input.focused
@@ -680,7 +914,18 @@ impl Capture {
         self.wheel_remainder = [0.; 2];
     }
 
+    #[cfg(test)]
     fn frame(&mut self, response: &Response, size: (u16, u16)) -> Vec<Input> {
+        self.frame_at(response, size, None, 0)
+    }
+
+    fn frame_at(
+        &mut self,
+        response: &Response,
+        size: (u16, u16),
+        layout: Option<&Layout>,
+        generation: u64,
+    ) -> Vec<Input> {
         let mut out = Vec::new();
         let mut retain_focus = false;
         let was_active = self.active;
@@ -699,7 +944,7 @@ impl Capture {
                 self.wheel_remainder = [0.; 2];
             }
             for event in &input.events {
-                self.event(response.rect, size, event, &mut out);
+                self.event_at(response.rect, size, layout, generation, event, &mut out);
             }
             // Focus by UIA or Tab takes effect after the event that initiated it.
             if gained_focus && !self.active && !input.pointer.any_pressed() {
@@ -741,7 +986,20 @@ impl Capture {
         out
     }
 
+    #[cfg(test)]
     fn event(&mut self, rect: Rect, size: (u16, u16), event: &Event, out: &mut Vec<Input>) {
+        self.event_at(rect, size, None, 0, event, out);
+    }
+
+    fn event_at(
+        &mut self,
+        rect: Rect,
+        size: (u16, u16),
+        layout: Option<&Layout>,
+        generation: u64,
+        event: &Event,
+        out: &mut Vec<Input>,
+    ) {
         // Never clamp a missing coordinate to an arbitrary remote pixel.
         let event = match event {
             Event::PointerMoved(pos) | Event::PointerButton { pos, .. }
@@ -760,8 +1018,16 @@ impl Capture {
                     self.wheel_remainder = [0.; 2];
                 }
                 if self.active
-                    && let Some((x, y)) = pixel(rect, size, pos, self.buttons.iter().any(|b| *b))
+                    && let Some(point) = display_point(
+                        rect,
+                        size,
+                        layout,
+                        generation,
+                        pos,
+                        self.buttons.iter().any(|b| *b),
+                    )
                 {
+                    let (x, y) = (point.canvas_x, point.canvas_y);
                     // A burst of pointer events needs only its most recent move (preserve button/key ordering).
                     if matches!(out.last(), Some(Input::Move { .. })) {
                         out.pop();
@@ -782,7 +1048,7 @@ impl Capture {
                 modifiers,
             } => {
                 self.pointer = Some(pos);
-                if pixel(rect, size, pos, false).is_none() {
+                if display_point(rect, size, layout, generation, pos, false).is_none() {
                     if pressed {
                         out.extend(self.release());
                         return;
@@ -801,7 +1067,9 @@ impl Capture {
                 }
                 if self.active && self.buttons[index] != pressed {
                     self.sync_modifiers(modifiers, out);
-                    let (x, y) = pixel(rect, size, pos, true).expect("clamped position");
+                    let point = display_point(rect, size, layout, generation, pos, true)
+                        .expect("clamped position");
+                    let (x, y) = (point.canvas_x, point.canvas_y);
                     self.last = (x, y);
                     self.buttons[index] = pressed;
                     out.push(Input::Button {
@@ -825,7 +1093,11 @@ impl Capture {
                 if phase == Cancel {
                     return;
                 }
-                if let Some((x, y)) = self.pointer.and_then(|pos| pixel(rect, size, pos, false)) {
+                if let Some(point) = self
+                    .pointer
+                    .and_then(|pos| display_point(rect, size, layout, generation, pos, false))
+                {
+                    let (x, y) = (point.canvas_x, point.canvas_y);
                     self.sync_modifiers(modifiers, out);
                     self.last = (x, y);
                     let factor = match unit {
@@ -1046,6 +1318,541 @@ fn scancode(key: Key) -> Option<(u8, bool)> {
 mod tests {
     use super::*;
     use crate::rdp_resize::Decision;
+
+    #[test]
+    fn d4_display_confirmed_resize_mesh_sequence() {
+        confirmed_resize_mesh_sequence(false);
+    }
+
+    #[test]
+    fn d4_display_single_after_resize_without_intermediate_bitmap() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        use ptsr_model::rdp::{LayoutEdit, LayoutSelection};
+        let ctx = egui::Context::default();
+        let screen = Screen::default();
+        let mut view = Desktop::default();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let draw = |view: &mut Desktop, time, width, height| {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                ..Default::default()
+            };
+            let mut resize = None;
+            let out = ctx.run_ui(input, |ui| {
+                let shown = view.show(ui, 1, Language::En, true);
+                resize = shown.resize.or(resize);
+            });
+            (resize, out)
+        };
+        screen.replace_layout(Layout::default()).unwrap();
+        assert!(screen.update(1024, 768, &[1, 1, 1, 255].repeat(1024 * 768)));
+        view.attach_queued(screen.clone());
+        assert_eq!(draw(&mut view, 0.0, 402.0, 401.0).0, None);
+        assert_eq!(draw(&mut view, 0.5, 402.0, 401.0).0, Some((402, 401)));
+        let small = quad.resize_to(402, 401).unwrap();
+        screen.replace_layout(small).unwrap();
+        assert!(screen.update(402, 401, &[7, 8, 9, 255].repeat(402 * 401)));
+        view.attach_queued(screen.clone());
+        assert_eq!(draw(&mut view, 1.0, 402.0, 401.0).0, None);
+        let old = view.image.as_ref().unwrap().0.id();
+        assert_eq!(draw(&mut view, 4.0, 1280.0, 800.0).0, None);
+        assert_eq!(draw(&mut view, 5.0, 1280.0, 800.0).0, None);
+        assert_eq!(draw(&mut view, 6.0, 1280.0, 800.0).0, Some((1280, 800)));
+        assert_eq!(view.displayed_size(), Some((402, 401)));
+        assert_eq!(screen.display_point(202, 201).unwrap().panel, 4);
+        let queued = LayoutSelection::relative(view.current_layout(), LayoutEdit::Single).unwrap();
+        assert_eq!(queued.target().size(), (402, 401));
+        let mut large = quad.resize_to(1280, 800).unwrap();
+        {
+            screen.replace_layout(large).unwrap();
+            view.attach_queued(screen.clone());
+            assert!(screen.dimensions().is_none());
+            large = queued
+                .edit
+                .unwrap()
+                .apply(screen.layout().unwrap())
+                .unwrap();
+            assert_eq!(large, Layout::single(1280, 800));
+        }
+        let generation = screen.replace_layout(large).unwrap();
+        view.attach_queued(screen.clone());
+        let mut data = [0, 0, 0, 255].repeat(1280 * 800);
+        let marks = [1, 2, 3, 4].map(|id| [id, 55, 66, 255]);
+        for (i, mark) in marks.iter().enumerate() {
+            let offset = ((399 + i / 2) * 1280 + 639 + i % 2) * 4;
+            data[offset..offset + 4].copy_from_slice(mark);
+        }
+        data[4 * (1280 * 800 - 1)..].copy_from_slice(&[171, 81, 3, 255]);
+        assert!(screen.update(1280, 800, &data));
+        let (resize, out) = draw(&mut view, 7.0, 1280.0, 800.0);
+        assert_eq!(resize, None);
+        let id = view.image.as_ref().unwrap().0.id();
+        assert_ne!(id, old);
+        let (_, upload) = out
+            .textures_delta
+            .set
+            .iter()
+            .find(|(k, _)| *k == id)
+            .unwrap();
+        let egui::ImageData::Color(image) = &upload.image;
+        assert_eq!(image.size, [1280, 800]);
+        let bounds: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(image.pixels[1280 * 800 - 1].to_array(), [171, 81, 3, 255]);
+        assert_eq!(screen.display_point(1279, 799).unwrap().panel, 1);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        for (i, mark) in marks.iter().enumerate() {
+            let x = 639 + i % 2;
+            let y = 399 + i / 2;
+            let pos = Pos2::new(x as f32, y as f32);
+            assert_eq!(bounds[0], rect);
+            let point =
+                display_point(rect, large.size(), Some(&large), generation, pos, false).unwrap();
+            assert_eq!(Some(point), screen.display_point(x as u16, y as u16));
+            assert_eq!(point.panel, 1);
+            assert_eq!(image.pixels[y * 1280 + x].to_array(), *mark);
+        }
+        for time in [8.0, 15.0, 60.0] {
+            assert_eq!(draw(&mut view, time, 1280.0, 800.0).0, None);
+        }
+    }
+
+    #[test]
+    fn d4_display_primary_after_resize_without_intermediate_bitmap() {
+        confirmed_resize_mesh_sequence(true);
+    }
+
+    fn confirmed_resize_mesh_sequence(change_primary: bool) {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        use ptsr_model::rdp::{LayoutEdit, LayoutSelection};
+        let ctx = egui::Context::default();
+        let screen = Screen::default();
+        let mut view = Desktop::default();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let draw = |view: &mut Desktop, time, width, height| {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                ..Default::default()
+            };
+            let mut resize = None;
+            let out = ctx.run_ui(input, |ui| {
+                let shown = view.show(ui, 1, Language::En, true);
+                resize = shown.resize.or(resize);
+            });
+            (resize, out)
+        };
+        screen.replace_layout(Layout::default()).unwrap();
+        assert!(screen.update(1024, 768, &[1, 1, 1, 255].repeat(1024 * 768)));
+        view.attach_queued(screen.clone());
+        assert_eq!(draw(&mut view, 0.0, 402.0, 401.0).0, None);
+        assert_eq!(draw(&mut view, 0.5, 402.0, 401.0).0, Some((402, 401)));
+        let small = quad.resize_to(402, 401).unwrap();
+        screen.replace_layout(small).unwrap();
+        assert!(screen.update(402, 401, &[7, 8, 9, 255].repeat(402 * 401)));
+        view.attach_queued(screen.clone());
+        assert_eq!(draw(&mut view, 1.0, 402.0, 401.0).0, None);
+        let old = view.image.as_ref().unwrap().0.id();
+        assert_eq!(draw(&mut view, 4.0, 1280.0, 800.0).0, None);
+        assert_eq!(draw(&mut view, 5.0, 1280.0, 800.0).0, None);
+        assert_eq!(draw(&mut view, 6.0, 1280.0, 800.0).0, Some((1280, 800)));
+        assert_eq!(view.displayed_size(), Some((402, 401)));
+        assert_eq!(screen.display_point(202, 201).unwrap().panel, 4);
+        let queued =
+            LayoutSelection::relative(view.current_layout(), LayoutEdit::Primary(2)).unwrap();
+        assert_eq!(queued.target().size(), (402, 401));
+        let mut large = quad.resize_to(1280, 800).unwrap();
+        if change_primary {
+            screen.replace_layout(large).unwrap();
+            view.attach_queued(screen.clone());
+            assert!(screen.dimensions().is_none());
+            large = queued
+                .edit
+                .unwrap()
+                .apply(screen.layout().unwrap())
+                .unwrap();
+            let primary = large.primary().unwrap();
+            assert_eq!((primary.id, primary.left, primary.top), (2, 0, 0));
+        }
+        let generation = screen.replace_layout(large).unwrap();
+        view.attach_queued(screen.clone());
+        let mut data = [0, 0, 0, 255].repeat(1280 * 800);
+        let marks = [1, 2, 3, 4].map(|id| [id, 55, 66, 255]);
+        for (i, mark) in marks.iter().enumerate() {
+            let offset = ((399 + i / 2) * 1280 + 639 + i % 2) * 4;
+            data[offset..offset + 4].copy_from_slice(mark);
+        }
+        assert!(screen.update(1280, 800, &data));
+        let (resize, out) = draw(&mut view, 7.0, 1280.0, 800.0);
+        assert_eq!(resize, None);
+        let id = view.image.as_ref().unwrap().0.id();
+        assert_ne!(id, old);
+        let (_, upload) = out
+            .textures_delta
+            .set
+            .iter()
+            .find(|(k, _)| *k == id)
+            .unwrap();
+        let egui::ImageData::Color(image) = &upload.image;
+        assert_eq!(image.size, [1280, 800]);
+        let bounds: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bounds.len(), 4);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        for (i, mark) in marks.iter().enumerate() {
+            let x = 639 + i % 2;
+            let y = 399 + i / 2;
+            let pos = Pos2::new(x as f32, y as f32);
+            let origin = Pos2::new((i % 2 * 640) as f32, (i / 2 * 400) as f32);
+            assert_eq!(bounds[i], Rect::from_min_size(origin, rect.size() / 2.0));
+            let point =
+                display_point(rect, large.size(), Some(&large), generation, pos, false).unwrap();
+            assert_eq!(Some(point), screen.display_point(x as u16, y as u16));
+            assert_eq!(point.panel, mark[0]);
+            assert_eq!(image.pixels[y * 1280 + x].to_array(), *mark);
+        }
+        for time in [8.0, 15.0, 60.0] {
+            assert_eq!(draw(&mut view, time, 1280.0, 800.0).0, None);
+        }
+    }
+
+    #[test]
+    fn d4_display_same_canvas_mesh_and_receiver() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let ctx = egui::Context::default();
+        let mut view = Desktop::default();
+        let mut screen = Screen::default();
+        let single = Layout::single(1280, 800);
+        let fitted = |grid, primary| {
+            Plan::new(grid, primary, Scale::ALL)
+                .unwrap()
+                .layout()
+                .resize_to(1280, 800)
+                .unwrap()
+        };
+        let pair = fitted(Grid::Across, 1);
+        let four = fitted(Grid::Quad, 3);
+        let moved = four.with_primary(2).unwrap();
+        let mut previous = None;
+        for (index, layout) in [single, pair, four, moved, moved, single]
+            .into_iter()
+            .enumerate()
+        {
+            if index == 5 {
+                screen = Screen::default();
+            }
+            let generation = screen.replace_layout(layout).unwrap();
+            view.attach_queued(screen.clone());
+            assert!(view.displayed_size().is_none());
+            let mut data = [0, 0, 0, 255].repeat(1280 * 800);
+            let owners = match layout.len() {
+                1 => [1, 1, 1, 1],
+                2 => [1, 2, 1, 2],
+                _ => [1, 2, 3, 4],
+            };
+            for (i, owner) in owners.into_iter().enumerate() {
+                let offset = ((399 + i / 2) * 1280 + 639 + i % 2) * 4;
+                data[offset] = owner;
+                data[offset + 1] = index as u8;
+            }
+            assert!(screen.update(1280, 800, &data));
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(933.0, 715.0))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.25);
+            let out = ctx.run_ui(input, |ui| {
+                view.show(ui, 1, Language::En, true);
+            });
+            let (texture, size) = view.image.as_ref().unwrap();
+            assert_eq!(*size, (1280, 800));
+            let id = texture.id();
+            assert_ne!(previous.replace(id), Some(id));
+            let (_, delta) = out
+                .textures_delta
+                .set
+                .iter()
+                .find(|(k, _)| *k == id)
+                .unwrap();
+            let egui::ImageData::Color(image) = &delta.image;
+            assert_eq!(image.size, [1280, 800]);
+            let meshes: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.texture_id == id => Some(m),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(meshes.len(), layout.len());
+            let rect = meshes
+                .iter()
+                .fold(Rect::NOTHING, |r, m| r.union(m.calc_bounds()));
+            let seam = rect.center();
+            for (i, mesh) in meshes.iter().enumerate() {
+                let bounds = mesh.calc_bounds();
+                let right = i % 2 == 1;
+                let bottom = i >= 2;
+                assert_eq!(bounds.left(), if right { seam.x } else { rect.left() });
+                assert_eq!(bounds.top(), if bottom { seam.y } else { rect.top() });
+                assert_eq!(
+                    bounds.right(),
+                    if !right && layout.len() > 1 {
+                        seam.x
+                    } else {
+                        rect.right()
+                    }
+                );
+                assert_eq!(
+                    bounds.bottom(),
+                    if !bottom && layout.len() == 4 {
+                        seam.y
+                    } else {
+                        rect.bottom()
+                    }
+                );
+                for v in &mesh.vertices {
+                    assert_eq!(v.pos, rect.min + rect.size() * v.uv.to_vec2());
+                }
+            }
+            for (i, owner) in owners.into_iter().enumerate() {
+                let pos = Pos2::new(
+                    if i % 2 == 0 {
+                        seam.x.next_down()
+                    } else {
+                        seam.x
+                    },
+                    if i < 2 { seam.y.next_down() } else { seam.y },
+                );
+                let point =
+                    display_point(rect, *size, Some(&layout), generation, pos, false).unwrap();
+                let x = 639 + i % 2;
+                let y = 399 + i / 2;
+                assert_eq!(Some(point), screen.display_point(x as u16, y as u16));
+                assert_eq!(point.panel, owner);
+                assert_eq!(
+                    image.pixels[y * 1280 + x].to_array(),
+                    [owner, index as u8, 0, 255]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn d4_display_fractional_seams() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        for w in (1202..1400).step_by(4) {
+            let layout = quad.resize_to(w, 801).unwrap();
+            let (left, top, ..) = layout.bounds();
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let rect = fit(
+                    Rect::from_min_size(Pos2::new(13.5, 19.25), Vec2::new(1091.0, 773.0) / scale),
+                    layout.size(),
+                    None,
+                );
+                let x = rect.min.x + rect.width() * (-left as f32 / f32::from(w));
+                let y = rect.min.y + rect.height() * (-top as f32 / 801.0);
+                let at = |x, y| {
+                    display_point(
+                        rect,
+                        layout.size(),
+                        Some(&layout),
+                        7,
+                        Pos2::new(x, y),
+                        false,
+                    )
+                    .unwrap()
+                };
+                let main = at(x, y);
+                assert_eq!((main.panel, main.x, main.y), (4, 0, 0), "{w} at {scale}");
+                assert_eq!(at(x.next_down(), y).panel, 3);
+                assert_eq!(at(x, y.next_down()).panel, 2);
+                assert_eq!(at(x.next_down(), y.next_down()).panel, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn d4_display_headless_refusal_cycle() {
+        let ctx = egui::Context::default();
+        let mut view = Desktop::default();
+        let screen = Screen::default();
+        let layout = Layout::default();
+        let draw = |view: &mut Desktop, time: f64| {
+            let mut input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 640.0))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.25);
+            let mut resize = None;
+            let _ = ctx.run_ui(input, |ui| {
+                let shown = view.show(ui, 1, Language::En, true);
+                resize = shown.resize.or(resize);
+            });
+            resize
+        };
+        let activate = |view: &mut Desktop, screen: &Screen| {
+            screen.replace_layout(layout).unwrap();
+            assert!(screen.update(1024, 768, &[22, 33, 44, 255].repeat(1024 * 768)));
+            view.attach_queued(screen.clone());
+        };
+        activate(&mut view, &screen);
+        assert_eq!(draw(&mut view, 0.0), None);
+        assert_eq!(draw(&mut view, 0.5), Some((1280, 800)));
+        activate(&mut view, &screen);
+        for t in [1.0, 1.5, 6.0, 12.0] {
+            assert_eq!(draw(&mut view, t), None);
+        }
+        activate(&mut view, &Screen::default());
+        assert_eq!(draw(&mut view, 12.1), None);
+        assert_eq!(draw(&mut view, 12.6), Some((1280, 800)));
+    }
+
+    #[test]
+    fn d4_display_refused_viewport_and_fresh_session() {
+        use ptsr_model::rdp::{DriveAccess, clipboard::Policy};
+        let screen = Screen::default();
+        let mut view = Desktop::default();
+        let layout = Layout::single(1024, 768);
+        let size = layout.size();
+        let viewport = (1280, 800);
+        screen.replace_layout(layout).unwrap();
+        view.attach_queued(screen.clone());
+        let policy = Policy {
+            to_remote: true,
+            to_local: false,
+        };
+        view.set_text_access(policy, true);
+        view.set_drive_access(Some(DriveAccess::ReadOnlyFolder));
+        assert_eq!(view.resize.observe(viewport, size, 0.0), Decision::Wait);
+        assert_eq!(
+            view.resize.observe(viewport, size, 0.5),
+            Decision::Send(1280, 800)
+        );
+        let old = view.screen_id();
+        screen.replace_layout(layout).unwrap();
+        assert!(screen.update(1024, 768, &[12, 34, 56, 255].repeat(1024 * 768)));
+        assert!(view.screen_id() == old && old != Some(screen.id()));
+        view.attach_queued(screen.clone());
+        assert!(view.screen_id() == Some(screen.id()));
+        assert_eq!(view.text_access(), Some((policy, true)));
+        assert_eq!(view.drive_access(), Some(DriveAccess::ReadOnlyFolder));
+        for now in [1.0, 1.5, 6.0, 12.0] {
+            assert_eq!(
+                view.resize
+                    .observe(viewport, screen.dimensions().unwrap(), now),
+                Decision::Wait
+            );
+        }
+        let fresh = Screen::default();
+        fresh.replace_layout(layout).unwrap();
+        view.attach_queued(fresh);
+        assert!(view.drive_access().is_none() && view.text_access().is_none());
+        assert_eq!(view.resize.observe(viewport, size, 12.1), Decision::Wait);
+        assert_eq!(
+            view.resize.observe(viewport, size, 12.6),
+            Decision::Send(1280, 800)
+        );
+    }
+
+    #[test]
+    fn d4_display_quad_texture_corners_and_seam() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let layout = Plan::new(Grid::Quad, 3, Scale::ALL)
+            .unwrap()
+            .layout()
+            .resize_to(400, 400)
+            .unwrap();
+        let ctx = egui::Context::default();
+        let screen = Screen::default();
+        screen.replace_layout(layout).unwrap();
+        let mut view = Desktop::default();
+        view.attach_queued(screen.clone());
+        let draw = |view: &mut Desktop| {
+            ctx.run_ui(Default::default(), |ui| {
+                view.show(ui, 1, Language::En, true);
+            })
+        };
+        let corners = [0, 399, 399 * 400, 400 * 400 - 1];
+        let mut frame = [0, 0, 0, 255].repeat(400 * 400);
+        for (i, offset) in corners.into_iter().enumerate() {
+            frame[4 * offset] = 50 * (i as u8 + 1);
+        }
+        assert!(screen.update(400, 400, &frame));
+        let out = draw(&mut view);
+        let id = view.image.as_ref().unwrap().0.id();
+        let (_, full) = out
+            .textures_delta
+            .set
+            .iter()
+            .find(|(k, _)| *k == id)
+            .unwrap();
+        let egui::ImageData::Color(image) = &full.image;
+        assert_eq!(
+            corners.map(|offset| image.pixels[offset].r()),
+            [50, 100, 150, 200]
+        );
+        assert_eq!(
+            out.shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == id))
+                .count(),
+            4
+        );
+        frame.fill(97);
+        assert_eq!(
+            screen.paint(400, 400, &frame, [199, 199, 200, 200]),
+            Some(true)
+        );
+        let changed = draw(&mut view);
+        let (_, delta) = changed
+            .textures_delta
+            .set
+            .iter()
+            .find(|(k, _)| *k == id)
+            .unwrap();
+        let egui::ImageData::Color(tile) = &delta.image;
+        assert_eq!(delta.pos, Some([199, 199]));
+        assert_eq!(tile.size, [2, 2]);
+        assert!(
+            tile.pixels
+                .iter()
+                .all(|p| p.to_array() == [97, 97, 97, 255])
+        );
+        screen
+            .replace_layout(layout.with_primary(1).unwrap())
+            .unwrap();
+        assert!(screen.update(400, 400, &frame));
+        let _ = draw(&mut view);
+        assert!(view.image.is_none());
+        view.attach_queued(screen);
+        let _ = draw(&mut view);
+        assert_ne!(view.image.as_ref().unwrap().0.id(), id);
+    }
 
     #[test]
     fn texture_damage_preserves_gaps_and_replaces_undrained_resizes() {

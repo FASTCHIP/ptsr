@@ -2,13 +2,15 @@
 use crate::clipboard::{Bridge, Offered, Peer, System};
 use crate::routing::{Expected, Lane, Op, Reply, SharedStore, cancelled, guard};
 use anyhow::{Result, anyhow, bail};
+#[cfg(test)]
+use ptsr_model::rdp::display::Layout;
 use ptsr_model::rdp::reconnect::{Decision, Policy};
-use ptsr_model::rdp::{DriveAccess, Nla, NlaPackage};
+use ptsr_model::rdp::{DriveAccess, LayoutSelection, Nla, NlaPackage};
 use ptsr_model::{Event, ProfileMeta, Protocol, SecretText, Stage, rdp::Screen};
 use ptsr_profiles::{RDP_SHARE_DOS_NAME, Store};
 use ptsr_rdp::{
     peer,
-    session::{ClipboardSend, Desktop, Failure, Resize, Step},
+    session::{ClipboardSend, Desktop, DisplayEvent, Failure, LayoutRequest, Resize, Step},
 };
 use std::{
     net::{Shutdown, TcpStream},
@@ -51,11 +53,34 @@ fn refresh_login(store: &Store, p: &mut ProfileMeta) -> Result<()> {
     let saved = saved_destination(store, p)?;
     p.rdp_options.clipboard.to_remote &= saved.rdp_options.clipboard.to_remote;
     p.rdp_options.clipboard.to_local &= saved.rdp_options.clipboard.to_local;
+    refresh_display(
+        &mut p.rdp_options,
+        &mut p.resolution,
+        saved.rdp_options.dual_monitor,
+        saved.resolution,
+    );
     Ok(())
 }
-/// Monotonic per-pane requests, independent of the transient input queue.
+
+// Reconnect can lose consent but must not silently acquire a new topology.
+fn refresh_display(
+    options: &mut ptsr_model::rdp::Options,
+    resolution: &mut ptsr_model::rdp::Resolution,
+    allowed: bool,
+    saved: ptsr_model::rdp::Resolution,
+) {
+    options.dual_monitor &= allowed && resolution.layout() == saved.layout();
+    if !options.dual_monitor {
+        *resolution = resolution.single();
+    }
+}
+/// Shared pane controls. Only the display gate is renewed on retry;
+/// text and drive stops remain monotonic for the entire pane.
 #[derive(Default)]
 pub(crate) struct Stops {
+    pub display: ptsr_model::command_queue::DisplayGate,
+    #[cfg(test)]
+    pub probe: Option<mpsc::UnboundedSender<p7_display_delivery::Attempt>>,
     pub text: std::sync::atomic::AtomicBool,
     pub drive: std::sync::atomic::AtomicBool,
     pub printer: std::sync::atomic::AtomicBool,
@@ -169,6 +194,10 @@ fn failure_text(lane: &Lane, f: Failure) -> String {
             "Не удалось открыть рабочий стол RDP.",
             "RDP desktop activation failed."
         ).to_owned(),
+        Failure::Display => lane.text(
+            "Сервер не подтвердил расположение мониторов. Выберите один экран и войдите снова.",
+            "Server did not confirm the monitor layout. Select one display and sign in again."
+        ).to_owned(),
         Failure::Graphics => lane.text(
             "Ошибка графики RDP или неподдерживаемый размер.",
             "RDP graphics failed or the desktop size is unsupported."
@@ -177,6 +206,42 @@ fn failure_text(lane: &Lane, f: Failure) -> String {
         Failure::Transport => lane.text("Соединение RDP прервано.", "RDP transport disconnected.").to_owned(),
     }
 }
+#[cfg(test)]
+mod p7_display;
+#[cfg(test)]
+pub(crate) mod p7_display_delivery;
+
+#[test]
+fn p7_display_profile_roundtrip_and_invalid_primary() {
+    use ptsr_model::rdp::display::{Grid, Plan, Scale};
+    use ptsr_model::rdp::{Options, Resolution};
+    let plan = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap();
+    let selected = Resolution::HdPlus.with_plan(plan);
+    let mut value = serde_json::to_value(selected).unwrap();
+    let restored = serde_json::from_value::<Resolution>(value.clone()).unwrap();
+    assert_eq!(restored, selected);
+    assert_eq!(restored.single(), Resolution::HdPlus);
+    value["Displays"]["plan"]["primary"] = serde_json::json!(4);
+    assert!(serde_json::from_value::<Resolution>(value).is_err());
+    assert!(!serde_json::from_str::<Options>("{}").unwrap().dual_monitor);
+    let legacy: Resolution = serde_json::from_str(r#""1024x768""#).unwrap();
+    assert_eq!(legacy.plan().grid(), Grid::Across);
+    let mut options = Options {
+        dual_monitor: true,
+        ..Default::default()
+    };
+    let mut retry = restored;
+    refresh_display(&mut options, &mut retry, true, selected);
+    assert!(options.dual_monitor && retry == selected);
+    refresh_display(&mut options, &mut retry, false, selected);
+    assert!(!options.dual_monitor && retry == Resolution::HdPlus);
+    refresh_display(&mut options, &mut retry, true, legacy);
+    assert!(!options.dual_monitor);
+    options.dual_monitor = true;
+    refresh_display(&mut options, &mut retry, true, selected);
+    assert!(!options.dual_monitor);
+}
+
 /// A pane message that must not rewrite the stage: the session is still alive.
 fn tell(lane: &Lane, message: String) -> Result<()> {
     lane.bus.emit_blocking(
@@ -303,56 +368,244 @@ impl DriveReport {
         Some(DriveNotice::Unconfirmed(state))
     }
 }
+// Admission and consumption can straddle a reactivation. Check at dequeue,
+// on the same thread that advances the decoder, before any effects.
+fn stale_display(op: &Op, current: &ptsr_model::rdp::ScreenId) -> bool {
+    match op {
+        Op::Rdp((id, _)) | Op::RdpResize { screen: id, .. } | Op::RdpLayout((id, _)) => {
+            id != current
+        }
+        _ => false,
+    }
+}
+
 /// The desktop can be active before Display Control opens. Hold only the latest
 /// target for this login. Replacing it must not extend the wait indefinitely.
+#[derive(Clone, Copy)]
+enum PendingRequest {
+    Resize(u16, u16),
+    Layout(LayoutSelection),
+}
+
+enum RequestOutcome {
+    Waiting,
+    Refused(String),
+    DeliveryError,
+}
+
 #[derive(Default)]
 struct PendingResize {
-    target: Option<((u16, u16), Instant)>,
-    reported: bool,
+    target: Option<(PendingRequest, Instant)>,
+    waiting: Option<Instant>,
+    replacing_grid: bool,
 }
 
 impl PendingResize {
-    fn replace(&mut self, width: u16, height: u16, now: Instant) {
+    fn consume(
+        &mut self,
+        op: Op,
+        screen: &ptsr_model::rdp::ScreenId,
+        now: Instant,
+    ) -> Result<Option<Vec<ptsr_model::rdp::Input>>> {
+        if stale_display(&op, screen) {
+            return Ok(None);
+        }
+        match op {
+            Op::Rdp((_, events)) => return Ok(Some(events)),
+            Op::RdpResize { width, height, .. } => self.replace_resize(width, height, now),
+            Op::RdpLayout((_, selection)) => self.replace_layout(*selection, now),
+            _ => bail!("Incorrect RDP input type"),
+        }
+        Ok(None)
+    }
+
+    fn replace(&mut self, request: PendingRequest, now: Instant) {
         // A new decision after expiry gets its own window, even if the worker
         // was in a blocking read at the deadline. Allow for the 5 s UI cooldown.
         let deadline = match self.target {
             Some((_, deadline)) if now < deadline => deadline,
             _ => now + Duration::from_secs(10),
         };
-        self.target = Some(((width, height), deadline));
+        self.target = Some((request, deadline));
     }
 
-    fn flush(&mut self, desktop: &mut Desktop, lane: &Lane) -> Result<()> {
-        let Some(((width, height), deadline)) = self.target else {
-            return Ok(());
+    fn replace_resize(&mut self, width: u16, height: u16, now: Instant) {
+        let request = match self.target {
+            Some((PendingRequest::Layout(mut selection), deadline)) if now < deadline => {
+                selection.viewport = Some((width, height));
+                PendingRequest::Layout(selection)
+            }
+            _ => PendingRequest::Resize(width, height),
         };
-        let result = match desktop.display_control_ready() {
-            _ if Instant::now() >= deadline => Resize::Unavailable,
-            Some(false) => return Ok(()),
-            Some(true) => desktop.request_resize(width, height),
-            None => Resize::Unavailable,
-        };
-        // Never replay a socket write, even on failure. Only a new frame
-        // confirms the requested dimensions, not the result of this call.
+        self.replace(request, now);
+    }
+
+    fn replace_layout(&mut self, selection: impl Into<LayoutSelection>, now: Instant) {
+        let mut selection = selection.into();
+        // Only the unsent target owns a viewport. A request already handed to
+        // the writer (including a refusal) must never seed another selection.
+        if selection.viewport.is_none()
+            && let Some((previous, deadline)) = self.target
+            && now < deadline
+        {
+            selection.viewport = match previous {
+                PendingRequest::Resize(w, h) => Some((w, h)),
+                PendingRequest::Layout(previous) => previous.viewport,
+            };
+        }
+        self.replace(PendingRequest::Layout(selection), now);
+    }
+
+    fn clear(&mut self) {
         self.target = None;
-        if self.reported {
+        self.waiting = None;
+        self.replacing_grid = false;
+    }
+
+    fn activated(&mut self, now: Instant, event: Option<DisplayEvent>) {
+        // A server alternative or an accepted preset invalidates the old panel
+        // identities. Keep an independent unsent viewport, not a stale edit.
+        let changed_grid = match event {
+            Some(DisplayEvent::Confirmed { .. }) => self.replacing_grid,
+            Some(DisplayEvent::Refused { .. }) => false,
+            Some(DisplayEvent::Alternative { .. }) | None => true,
+        };
+        if changed_grid
+            && let Some((PendingRequest::Layout(selection), deadline)) = self.target
+            && !selection.replaces_grid()
+        {
+            self.target = selection
+                .viewport
+                .map(|(w, h)| (PendingRequest::Resize(w, h), deadline));
+        }
+        self.reactivated(now);
+    }
+
+    fn reactivated(&mut self, now: Instant) {
+        self.replacing_grid = false;
+        // Only a decision already accepted by this worker while waiting
+        // may follow the completed request. A spontaneous reset retires it.
+        if self.waiting.take().is_none() {
+            self.clear();
+        } else if let Some((_, deadline)) = &mut self.target {
+            *deadline = now + Duration::from_secs(10);
+        }
+    }
+
+    // At most one request may await a finalization. Consume the target before
+    // invoking the writer: neither refusal nor delivery failure is replayable.
+    fn send_ready(
+        &mut self,
+        now: Instant,
+        send: impl FnOnce(PendingRequest) -> RequestOutcome,
+    ) -> Option<RequestOutcome> {
+        if self.waiting.is_some() {
+            return None;
+        }
+        let (request, _) = self.target.take()?;
+        let outcome = send(request);
+        if matches!(outcome, RequestOutcome::Waiting) {
+            self.waiting = Some(now + Duration::from_secs(10));
+            self.replacing_grid = matches!(request, PendingRequest::Layout(s) if s.replaces_grid());
+        }
+        Some(outcome)
+    }
+
+    fn flush(&mut self, desktop: &mut Desktop, lane: &Lane, now: Instant) -> Result<()> {
+        if let Some(deadline) = self.waiting {
+            if now >= deadline {
+                self.reactivated(now);
+                desktop.cancel_pending_layout();
+                tell(
+                    lane,
+                    lane.text(
+                        "Сервер не подтвердил новую схему; оставлена прежняя.",
+                        "Server did not confirm the new layout; the previous one stays active.",
+                    ),
+                )?;
+            }
             return Ok(());
         }
-        let message = match result {
-            Resize::Sent => return Ok(()),
-            Resize::Unavailable => lane.text(
-                "Не удалось отправить запрос размера через Display Control.",
-                "Could not send the resize request over Display Control.",
-            ),
-            Resize::Invalid(error) => {
-                lane.text(
-                    "Запрос изменения размера отклонён: ",
-                    "Resize request rejected: ",
-                ) + &error.to_string()
-            }
+        let Some((_, deadline)) = self.target else {
+            return Ok(());
         };
-        self.reported = true;
-        tell(lane, message)
+        if now >= deadline {
+            self.clear();
+            tell(
+                lane,
+                lane.text(
+                    "Не удалось отправить запрос схемы через Display Control.",
+                    "Could not send the layout request over Display Control.",
+                ),
+            )?;
+            return Ok(());
+        }
+        match desktop.display_control_ready() {
+            Some(true) => {}
+            Some(false) => return Ok(()),
+            None => {
+                self.clear();
+                tell(
+                    lane,
+                    lane.text(
+                        "Не удалось отправить запрос схемы через Display Control.",
+                        "Could not send the layout request over Display Control.",
+                    ),
+                )?;
+                return Ok(());
+            }
+        }
+        let Some(outcome) = self.send_ready(now, |request| match request {
+            PendingRequest::Layout(selection) => match desktop.request_selection(selection) {
+                LayoutRequest::Waiting => RequestOutcome::Waiting,
+                LayoutRequest::Refused(error) => {
+                    RequestOutcome::Refused(error.message().to_owned())
+                }
+                LayoutRequest::DeliveryError => RequestOutcome::DeliveryError,
+            },
+            PendingRequest::Resize(width, height) => match desktop.request_resize(width, height) {
+                Resize::Sent => RequestOutcome::Waiting,
+                Resize::Unavailable => RequestOutcome::DeliveryError,
+                Resize::Invalid(error) => RequestOutcome::Refused(error.to_string()),
+            },
+        }) else {
+            return Ok(());
+        };
+        match outcome {
+            RequestOutcome::Waiting => {
+                tell(
+                    lane,
+                    lane.text(
+                        "Ожидание подтверждения новой схемы…",
+                        "Waiting for the server to confirm the new layout…",
+                    ),
+                )?;
+            }
+            RequestOutcome::Refused(error) => {
+                tell(
+                    lane,
+                    format!(
+                        "{} {}; {}",
+                        lane.text("Новая схема отклонена:", "The new layout was refused:"),
+                        error,
+                        lane.text("оставлена прежняя.", "the previous layout stays active.")
+                    ),
+                )?;
+            }
+            RequestOutcome::DeliveryError => {
+                if desktop.is_closed() {
+                    return Ok(()); // The worker routes transport loss through cut.
+                }
+                tell(
+                    lane,
+                    lane.text(
+                        "Не удалось доставить схему через Display Control; оставлена прежняя.",
+                        "Could not deliver the layout over Display Control; the previous layout stays active.",
+                    ),
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -587,7 +840,16 @@ impl<'a> NlaAttempt<'a> {
         Ok(start())
     }
 
+    #[cfg(test)]
     async fn publish(self, confirmed: ptsr_rdp::Protocol) -> Result<(Screen, Arc<NlaPackage>)> {
+        self.publish_ready(confirmed, |_| {}).await
+    }
+
+    async fn publish_ready(
+        self,
+        confirmed: ptsr_rdp::Protocol,
+        before_publish: impl FnOnce(&Screen),
+    ) -> Result<(Screen, Arc<NlaPackage>)> {
         alive(self.lane)?;
         if !matches!(
             (self.mode, confirmed),
@@ -598,21 +860,31 @@ impl<'a> NlaAttempt<'a> {
         ) {
             return Err(failure(self.lane, Failure::Unconfirmed));
         }
-        publish_activation(self.lane, confirmed).await
+        publish_screen(self.lane, confirmed, before_publish).await
     }
 }
 
 /// Publish the confirmed mechanism with the screen, returning the session's
 /// strong owner of that mechanism. The status event precedes the screen.
+#[cfg(test)]
 async fn publish_activation(
     lane: &Lane,
     mechanism: ptsr_rdp::Protocol,
+) -> Result<(Screen, Arc<NlaPackage>)> {
+    publish_screen(lane, mechanism, |_| {}).await
+}
+
+async fn publish_screen(
+    lane: &Lane,
+    mechanism: ptsr_rdp::Protocol,
+    before_publish: impl FnOnce(&Screen),
 ) -> Result<(Screen, Arc<NlaPackage>)> {
     let package = Arc::new(match mechanism {
         ptsr_rdp::Protocol::Ntlm => NlaPackage::Ntlm,
         ptsr_rdp::Protocol::Kerberos => NlaPackage::Kerberos,
     });
     let screen = Screen::activated(&package);
+    before_publish(&screen);
     lane.connected().await?;
     lane.publish(Event::RdpScreen {
         pane: lane.id,
@@ -756,6 +1028,28 @@ fn pin_trust(
     Ok(())
 }
 
+#[cfg(test)]
+async fn show(
+    lane: &Lane,
+    policy: &mut Policy,
+    stops: &Stops,
+    layout: Option<Layout>,
+) -> Result<Screen> {
+    let screen = Screen::default();
+    if let Some(layout) = layout {
+        screen.replace_layout(layout);
+    }
+    stops.display.activate(screen.id());
+    lane.connected().await?;
+    policy.settled();
+    lane.publish(Event::RdpScreen {
+        pane: lane.id,
+        screen: screen.clone(),
+    })
+    .await?;
+    Ok(screen)
+}
+
 /// One connection attempt from the first byte to the last frame. Every attempt
 /// is a brand-new TCP connection, a fresh certificate check and a fresh login:
 /// a retry never reuses a socket.
@@ -768,6 +1062,10 @@ async fn session(
     pcm: &crate::PcmFactory,
     grant: Option<crate::LoginGrant>,
 ) -> Result<End> {
+    #[cfg(test)]
+    if let Some(probe) = &login.stops.probe {
+        return p7_display_delivery::attempt(probe, lane, ops, policy, &login.stops).await;
+    }
     if login.profile.username.trim().is_empty() {
         bail!(lane.text(
             "Укажите пользователя в профиле RDP.",
@@ -922,7 +1220,13 @@ async fn session(
             )),
             _ => failure(lane, e),
         })?;
-    let (screen, _active_package) = attempt.publish(desktop.mechanism()).await?;
+    let layout = desktop.layout();
+    let (screen, _active_package) = attempt
+        .publish_ready(desktop.mechanism(), |screen| {
+            screen.replace_layout(layout);
+            stops.display.activate(screen.id());
+        })
+        .await?;
     // A login that reached the desktop resets the automatic retry budget.
     policy.settled();
     // Report this login's policy even when no clipboard channel was requested.
@@ -945,6 +1249,20 @@ async fn session(
             .lock()
             .map_err(|_| anyhow!("RDP input channel poisoned"))?;
         let mut resize = PendingResize::default();
+        let mut last_screen = screen.id();
+        let initial_layout = desktop.layout();
+        if p.rdp_options.dual_monitor || initial_layout.len() > 1 {
+            let (w, h) = desktop.size();
+            let count = initial_layout.len();
+            let primary = initial_layout.primary().map_or(1, |panel| panel.id);
+            tell(
+                &own,
+                own.text(
+                    &format!("Схема подтверждена: {count}, {w} × {h}, основной #{primary}. DPI запрошен, не подтверждён."),
+                    &format!("Layout confirmed: {count} displays, {w} × {h}, primary #{primary}. DPI requested, not confirmed."),
+                ),
+            )?;
+        }
         // The redirected disk is reported only from the channel's own handshake
         // state and from a frame that actually arrived: a session with no drive
         // never produces a claim, and a drive the server did not confirm is
@@ -964,20 +1282,15 @@ async fn session(
             }
             for _ in 0..8 {
                 match ops.try_recv() {
-                    Ok(Op::Rdp(events)) => {
+                    Ok(op) => {
+                        let Some(events) = resize.consume(op, &last_screen, Instant::now())? else {
+                            continue;
+                        };
                         if let Err(e) = desktop.input(&events) {
                             return Ok(cut(&own, e));
                         }
                         cadence.sent(Instant::now());
                     }
-                    Ok(Op::RdpResize { width, height }) => {
-                        // Display Control currently sends one monitor. Do not replace
-                        // the fixed pair requested at login when the tab changes size.
-                        if !p.rdp_options.dual_monitor {
-                            resize.replace(width, height, Instant::now());
-                        }
-                    }
-                    Ok(_) => bail!("Incorrect RDP input type"),
                     Err(mpsc::error::TryRecvError::Disconnected) => return Ok(End::Closed),
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
@@ -1023,11 +1336,76 @@ async fn session(
                     &own.stop,
                 )?;
             }
-            resize.flush(&mut desktop, &own)?;
+            resize.flush(&mut desktop, &own, Instant::now())?;
+            if desktop.is_closed() {
+                return Ok(cut(&own, Failure::Transport));
+            }
             let step = match desktop.advance(&screen) {
                 Ok(step) => step,
                 Err(e) => return Ok(cut(&own, e)),
             };
+            // Every activation boundary rotates the Screen generation. Renew the
+            // input gate before republishing so old operations cannot retarget.
+            let current_screen = screen.id();
+            let display_event = desktop.take_display_event();
+            if current_screen != last_screen {
+                last_screen = current_screen.clone();
+                stops.display.activate(current_screen);
+                resize.activated(Instant::now(), display_event);
+                own.bus.emit_blocking(
+                    Event::RdpScreen {
+                        pane,
+                        screen: screen.clone(),
+                    },
+                    &own.stop,
+                )?;
+            }
+            if let Some(event) = display_event {
+                match event {
+                    DisplayEvent::Alternative { layout } => {
+                        let (w, h) = layout.size();
+                        let n = layout.len();
+                        tell(&own, own.text(
+                            &format!("Сервер применил другую схему: {n} панелей, {w} × {h}. DPI неизвестен."),
+                            &format!("Server applied another layout: {n} displays, {w} × {h}. DPI unknown."),
+                        ))?;
+                    }
+                    DisplayEvent::Confirmed { layout, .. } => {
+                        let (w, h) = desktop.size();
+                        let primary = layout.primary().map_or(1, |panel| panel.id);
+                        tell(
+                            &own,
+                            own.text(
+                                &format!(
+                                    "Схема подтверждена: {} панелей, {w} × {h}, основная #{primary}. DPI запрошен, не подтверждён.",
+                                    layout.len()
+                                ),
+                                &format!(
+                                    "Layout confirmed: {} displays, {w} × {h}, primary #{primary}. DPI requested, not confirmed.",
+                                    layout.len()
+                                ),
+                            ),
+                        )?;
+                    }
+                    DisplayEvent::Refused { reason, .. } => {
+                        tell(
+                            &own,
+                            own.text(
+                                &format!(
+                                    "Сервер не подтвердил схему ({}). Оставлена прежняя: {} панелей.",
+                                    reason.message(),
+                                    desktop.layout().len()
+                                ),
+                                &format!(
+                                    "Server did not confirm the layout ({}). Previous layout stays active: {} displays.",
+                                    reason.message(),
+                                    desktop.layout().len()
+                                ),
+                            ),
+                        )?;
+                    }
+                }
+            }
             match step {
                 Step::Closed => return Ok(End::Closed),
                 Step::Idle => {}
@@ -1135,7 +1513,7 @@ pub(crate) async fn run(
     let mut policy = Policy::new(ATTEMPTS);
     let ops = Arc::new(Mutex::new(ops));
     loop {
-        match session(
+        let outcome = session(
             lane,
             store.clone(),
             &mut login,
@@ -1144,8 +1522,13 @@ pub(crate) async fn run(
             &pcm,
             grant.take(),
         )
-        .await
-        {
+        .await;
+        // No enqueue for this screen can finish after this barrier. The
+        // bounded inbox (32 slots) is drained before another screen opens.
+        login.stops.display.disconnect();
+        lane.ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        match outcome {
             Ok(End::Closed) => {
                 return Ok(lane.text("Соединение RDP закрыто.", "RDP connection closed."));
             }
@@ -1187,7 +1570,7 @@ pub(crate) async fn run(
                     // Anything typed while the link was down belongs to a session
                     // that no longer exists: it is dropped here so the next login
                     // cannot replay a keystroke meant for the dead desktop.
-                    let dropped = discard(&ops);
+                    let dropped = discard(&ops).saturating_add(login.stops.display.take_dropped());
                     if dropped > 0 {
                         lane.publish(lane.state(
                             Stage::Connecting,
@@ -1229,6 +1612,522 @@ fn discard(ops: &Arc<Mutex<mpsc::Receiver<Op>>>) -> usize {
 #[cfg(test)]
 mod nla;
 #[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn d4_display_single_survives_wait_and_retires_old_panel_ids() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        use ptsr_model::rdp::{DisplayAction, LayoutEdit};
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let small = quad.resize_to(402, 401).unwrap();
+        let large = quad.resize_to(1280, 800).unwrap();
+        let now = Instant::now();
+        let screen = Screen::default();
+        screen.replace_layout(small).unwrap();
+        let id = screen.id();
+        let mut pending = PendingResize::default();
+        pending.replace_resize(1280, 800, now);
+        assert!(matches!(
+            pending.send_ready(now, |_| RequestOutcome::Waiting),
+            Some(RequestOutcome::Waiting)
+        ));
+        let single = LayoutSelection::relative(small, LayoutEdit::Single).unwrap();
+        pending
+            .consume(
+                Op::display(id.clone(), DisplayAction::Layout(single)),
+                &id,
+                now,
+            )
+            .unwrap();
+        assert!(pending.send_ready(now, |_| unreachable!()).is_none());
+        let generation = screen.replace_layout(large).unwrap();
+        pending.activated(
+            now,
+            Some(DisplayEvent::Confirmed {
+                layout: large,
+                generation,
+            }),
+        );
+        assert!(matches!(
+            pending.send_ready(now, |request| {
+                let PendingRequest::Layout(selection) = request else {
+                    panic!()
+                };
+                assert_eq!(selection, single);
+                assert_eq!(selection.viewport, None);
+                assert_eq!(
+                    selection
+                        .edit
+                        .unwrap()
+                        .apply(screen.layout().unwrap())
+                        .unwrap(),
+                    ptsr_model::rdp::display::Layout::single(1280, 800)
+                );
+                RequestOutcome::Waiting
+            }),
+            Some(RequestOutcome::Waiting)
+        ));
+        let old_edit = LayoutSelection::relative(large, LayoutEdit::Primary(2)).unwrap();
+        pending.replace_layout(old_edit, now);
+        let one = ptsr_model::rdp::display::Layout::single(1280, 800);
+        let generation = screen.replace_layout(one).unwrap();
+        pending.activated(
+            now,
+            Some(DisplayEvent::Confirmed {
+                layout: one,
+                generation,
+            }),
+        );
+        assert!(pending.send_ready(now, |_| unreachable!()).is_none());
+        pending.replace_resize(1024, 768, now);
+        pending.replace_layout(single, now);
+        assert!(
+            matches!(pending.target,Some((PendingRequest::Layout(x),_)) if x.viewport==Some((1024,768)))
+        );
+    }
+
+    #[test]
+    fn d4_display_relative_selection_consumed_while_resize_waits() {
+        use ptsr_model::rdp::display::{Grid, LayoutError, Plan, Scale};
+        use ptsr_model::rdp::{DisplayAction, LayoutEdit};
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let small = quad.resize_to(402, 401).unwrap();
+        let large = quad.resize_to(1280, 800).unwrap();
+        let pair = Plan::new(Grid::Across, 0, Scale::ALL).unwrap().layout();
+        let now = Instant::now();
+        for (replacement, answer) in [(false, large), (false, small), (false, pair), (true, pair)] {
+            let screen = Screen::default();
+            screen.replace_layout(small).unwrap();
+            let id = screen.id();
+            let mut pending = PendingResize::default();
+            let initial = if replacement {
+                DisplayAction::Layout(pair.into())
+            } else {
+                DisplayAction::Resize {
+                    width: 1280,
+                    height: 800,
+                }
+            };
+            pending
+                .consume(Op::display(id.clone(), initial), &id, now)
+                .unwrap();
+            let first = pending.send_ready(now, |request| {
+                if replacement {
+                    assert!(matches!(request, PendingRequest::Layout(s) if s == pair.into()));
+                } else {
+                    assert!(matches!(request, PendingRequest::Resize(1280, 800)));
+                }
+                RequestOutcome::Waiting
+            });
+            assert!(matches!(first, Some(RequestOutcome::Waiting)));
+            let edit = LayoutSelection::relative(small, LayoutEdit::Primary(2)).unwrap();
+            let op = |owner| Op::display(owner, DisplayAction::Layout(edit));
+            let other = Screen::default();
+            other.replace_layout(small).unwrap();
+            pending.consume(op(other.id()), &id, now).unwrap();
+            assert!(pending.target.is_none());
+            pending.consume(op(id.clone()), &id, now).unwrap();
+            assert!(matches!(pending.target, Some((PendingRequest::Layout(s), _)) if s == edit));
+            assert!(pending.send_ready(now, |_| unreachable!()).is_none());
+            let generation = screen.replace_layout(answer).unwrap();
+            let event = if answer == small {
+                DisplayEvent::Refused {
+                    requested: large,
+                    reason: LayoutError::NotConfirmed,
+                }
+            } else if answer == pair && !replacement {
+                DisplayEvent::Alternative { layout: pair }
+            } else {
+                DisplayEvent::Confirmed {
+                    layout: answer,
+                    generation,
+                }
+            };
+            let at = now + Duration::from_secs(2);
+            pending.activated(at, Some(event));
+            if answer != pair {
+                let result = pending.send_ready(at, |request| {
+                    let PendingRequest::Layout(selection) = request else {
+                        panic!()
+                    };
+                    assert_eq!(selection, edit);
+                    let next = selection
+                        .edit
+                        .unwrap()
+                        .apply(screen.layout().unwrap())
+                        .unwrap();
+                    assert_eq!(next, answer.with_primary(2).unwrap());
+                    RequestOutcome::Waiting
+                });
+                assert!(matches!(result, Some(RequestOutcome::Waiting)));
+                assert!(pending.target.is_none());
+            }
+            pending.consume(op(id), &screen.id(), at).unwrap();
+            assert!(pending.target.is_none());
+            assert!(pending.send_ready(at, |_| unreachable!()).is_none());
+        }
+    }
+
+    #[test]
+    fn d4_display_immediate_selection_then_plain_resize() {
+        use ptsr_model::rdp::DisplayAction;
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let screen = Screen::default();
+        screen.replace_layout(Layout::default()).unwrap();
+        let mut pending = PendingResize::default();
+        let now = Instant::now();
+        let selection = LayoutSelection {
+            basis: Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout(),
+            edit: None,
+            viewport: Some((402, 401)),
+        };
+        let op = Op::display(screen.id(), DisplayAction::Layout(selection));
+        pending.consume(op, &screen.id(), now).unwrap();
+        let outcome = pending.send_ready(now, |request| {
+            assert!(matches!(request, PendingRequest::Layout(sent) if sent == selection));
+            RequestOutcome::Waiting
+        });
+        assert!(matches!(outcome, Some(RequestOutcome::Waiting)));
+        screen.replace_layout(selection.target()).unwrap();
+        pending.reactivated(now + Duration::from_secs(1));
+        let later = now + Duration::from_secs(6);
+        let resize = DisplayAction::Resize {
+            width: 1280,
+            height: 800,
+        };
+        pending
+            .consume(Op::display(screen.id(), resize), &screen.id(), later)
+            .unwrap();
+        let outcome = pending.send_ready(later, |request| {
+            assert!(matches!(request, PendingRequest::Resize(1280, 800)));
+            RequestOutcome::Refused(String::new())
+        });
+        assert!(matches!(outcome, Some(RequestOutcome::Refused(_))));
+        assert!(pending.send_ready(later, |_| unreachable!()).is_none());
+        assert_eq!(screen.layout(), Some(selection.target()));
+    }
+
+    #[test]
+    fn d4_display_grouped_and_separate_queue_after_refusal() {
+        use ptsr_model::Command;
+        use ptsr_model::command_queue::{Delivery, SubmitError, channel};
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let pair = Plan::new(Grid::Across, 1, Scale::ALL).unwrap().layout();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let expected = quad.resize_to(1280, 800).unwrap();
+        for (grouped, resize_first) in [(false, true), (false, false), (true, false)] {
+            let (tx, rx) = channel(1);
+            // Only establish queue bookkeeping. The opening packet is discarded here.
+            tx.send(Command::OpenLocal {
+                pane: 1,
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+            assert!(matches!(
+                rx.recv(),
+                Delivery::Command(Command::OpenLocal { .. })
+            ));
+            let gate = rx.register_display(1);
+            let screen = Screen::default();
+            let single = Layout::default();
+            screen.replace_layout(single).unwrap();
+            let id = screen.id();
+            gate.activate(id.clone());
+            let now = Instant::now();
+            let mut pending = PendingResize::default();
+            let deliver = |pending: &mut PendingResize, cmd, seconds| {
+                tx.send(cmd).unwrap();
+                let Delivery::Command(Command::RdpDisplay {
+                    pane,
+                    screen,
+                    action,
+                }) = rx.recv()
+                else {
+                    panic!("expected a bound display command");
+                };
+                assert_eq!(pane, 1);
+                assert!(screen == id);
+                let at = now + Duration::from_secs(seconds);
+                let op = Op::display(screen, action);
+                assert!(pending.consume(op, &id, at).unwrap().is_none());
+            };
+            deliver(
+                &mut pending,
+                Command::RdpLayout {
+                    pane: 1,
+                    layout: pair,
+                },
+                0,
+            );
+            pending.send_ready(now, |request| {
+                assert!(matches!(request, PendingRequest::Layout(l) if l == pair.into()));
+                RequestOutcome::Waiting
+            });
+            let selection = LayoutSelection {
+                basis: quad,
+                edit: None,
+                viewport: grouped.then_some((402, 401)),
+            };
+            let resize = |width, height| Command::RdpResize {
+                pane: 1,
+                width,
+                height,
+            };
+            if resize_first {
+                deliver(&mut pending, resize(1280, 800), 1);
+                let deadline = pending.target.unwrap().1;
+                deliver(&mut pending, selection.command(1, id.clone()), 6);
+                assert_eq!(pending.target.unwrap().1, deadline);
+            } else {
+                deliver(&mut pending, selection.command(1, id.clone()), 1);
+                if !grouped {
+                    deliver(&mut pending, resize(402, 401), 1);
+                }
+                assert!(
+                    matches!(pending.target, Some((PendingRequest::Layout(l), _))
+                    if l.basis == quad && l.target() == quad.resize_to(402, 401).unwrap())
+                );
+                deliver(&mut pending, resize(1280, 800), 6);
+            }
+            let end = now + Duration::from_secs(7);
+            assert!(pending.send_ready(end, |_| unreachable!()).is_none());
+            screen.replace_layout(single).unwrap();
+            gate.activate(screen.id());
+            pending.reactivated(end);
+            assert!(matches!(
+                tx.send(selection.command(1, id.clone())),
+                Err(SubmitError::PaneClosed)
+            ));
+            let result = pending.send_ready(end, |request| {
+                let PendingRequest::Layout(selection) = request else {
+                    panic!("lost Quad");
+                };
+                assert_eq!(selection.basis, quad);
+                assert_eq!(selection.viewport, Some((1280, 800)));
+                let actual = selection.target();
+                assert_eq!(actual.bounds(), (-640, -400, 639, 399));
+                assert_eq!(actual, expected);
+                assert_eq!(actual.at(640, 400).unwrap().panel, 4);
+                RequestOutcome::Refused(String::new())
+            });
+            assert!(matches!(result, Some(RequestOutcome::Refused(_))));
+            assert!(pending.send_ready(end, |_| unreachable!()).is_none());
+            assert_eq!(screen.layout(), Some(single));
+            assert!(pending.target.is_none());
+        }
+    }
+
+    #[test]
+    fn d4_display_waiting_latest_viewport_owns_seam() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let screen = Screen::default();
+        let single = Layout::default();
+        screen.replace_layout(single).unwrap();
+        let id = screen.id();
+        let now = Instant::now();
+        let pair = Plan::new(Grid::Across, 1, Scale::ALL).unwrap().layout();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let mut pending = PendingResize::default();
+        pending.replace_layout(pair, now);
+        pending.send_ready(now, |_| RequestOutcome::Waiting);
+        pending
+            .consume(Op::RdpLayout((id.clone(), Box::new(quad.into()))), &id, now)
+            .unwrap();
+        for (seconds, width, height) in [(1, 402, 401), (6, 1280, 800)] {
+            let at = now + Duration::from_secs(seconds);
+            pending
+                .consume(
+                    Op::RdpResize {
+                        screen: id.clone(),
+                        width,
+                        height,
+                    },
+                    &id,
+                    at,
+                )
+                .unwrap();
+            assert!(pending.send_ready(at, |_| unreachable!()).is_none());
+        }
+        // The pair was refused; the separately selected Quad is still queued.
+        screen.replace_layout(single).unwrap();
+        let end = now + Duration::from_secs(7);
+        pending.reactivated(end);
+        let result = pending.send_ready(end, |request| {
+            let PendingRequest::Layout(selection) = request else {
+                panic!("lost explicit Quad");
+            };
+            assert_eq!(selection.basis, quad);
+            let layout = selection.target();
+            assert_eq!(layout.size(), (1280, 800));
+            assert_eq!(layout.bounds(), (-640, -400, 639, 399));
+            assert_eq!(layout, quad.resize_to(1280, 800).unwrap());
+            RequestOutcome::Refused(String::new())
+        });
+        assert!(matches!(result, Some(RequestOutcome::Refused(_))));
+        assert!(pending.send_ready(end, |_| unreachable!()).is_none());
+        assert_eq!(screen.layout(), Some(single));
+    }
+
+    #[test]
+    fn d4_display_dequeue_and_serialized_decisions() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let screen = Screen::default();
+        let pair = Plan::new(Grid::Across, 0, Scale::ALL).unwrap().layout();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        screen.replace_layout(Layout::default()).unwrap();
+        let id = screen.id();
+        let now = Instant::now();
+        let mut pending = PendingResize::default();
+        pending
+            .consume(Op::RdpLayout((id.clone(), Box::new(pair.into()))), &id, now)
+            .unwrap();
+        let sent = pending.send_ready(now, |request| {
+            assert!(matches!(request, PendingRequest::Layout(l) if l == pair.into()));
+            RequestOutcome::Waiting
+        });
+        assert!(matches!(sent, Some(RequestOutcome::Waiting)));
+        let deadline = now + Duration::from_secs(10);
+        pending
+            .consume(Op::RdpLayout((id.clone(), Box::new(quad.into()))), &id, now)
+            .unwrap();
+        let resize = || Op::RdpResize {
+            screen: id.clone(),
+            width: 1280,
+            height: 800,
+        };
+        pending.consume(resize(), &id, now).unwrap();
+        assert_eq!(pending.waiting, Some(deadline));
+        assert!(
+            pending
+                .send_ready(now, |_| panic!("overwrote the pair"))
+                .is_none()
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        for op in [
+            Op::Rdp((id.clone(), vec![])),
+            Op::RdpLayout((id.clone(), Box::new(pair.into()))),
+            resize(),
+        ] {
+            tx.try_send(op).unwrap();
+        }
+        screen.replace_layout(pair).unwrap();
+        pending.reactivated(now);
+        let live = screen.id();
+        while let Ok(op) = rx.try_recv() {
+            assert!(pending.consume(op, &live, now).unwrap().is_none());
+        }
+        assert!(pending.waiting.is_none());
+        assert!(
+            matches!(pending.target, Some((PendingRequest::Layout(l), _)) if l.target() == quad.resize_to(1280, 800).unwrap())
+        );
+        assert!(
+            pending
+                .consume(Op::Rdp((live.clone(), vec![])), &live, now)
+                .unwrap()
+                .is_some()
+        );
+        let refused = pending.send_ready(now, |request| {
+            assert!(matches!(request, PendingRequest::Layout(l) if l.target().len() == 4));
+            RequestOutcome::Refused(String::new())
+        });
+        assert!(matches!(refused, Some(RequestOutcome::Refused(_))));
+        assert!(
+            pending
+                .send_ready(now, |_| panic!("retried refusal"))
+                .is_none()
+        );
+        pending.replace_layout(pair, now);
+        let failed = pending.send_ready(now, |_| RequestOutcome::DeliveryError);
+        assert!(matches!(failed, Some(RequestOutcome::DeliveryError)));
+        assert!(
+            pending
+                .send_ready(now, |_| panic!("retried write"))
+                .is_none()
+        );
+        pending.replace_layout(quad, now);
+        pending.reactivated(now);
+        assert!(pending.target.is_none());
+    }
+
+    #[test]
+    fn d4_display_unsent_viewport_expires_and_explicit_size_wins() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let now = Instant::now();
+        let mut pending = PendingResize::default();
+        pending.replace_resize(1280, 800, now);
+        let deadline = pending.target.unwrap().1;
+        pending.replace_layout(quad, deadline);
+        let (request, renewed) = pending.target.unwrap();
+        assert!(matches!(request, PendingRequest::Layout(l) if l == quad.into()));
+        assert_eq!(renewed, deadline + Duration::from_secs(10));
+        pending.replace_resize(1024, 768, deadline);
+        let newer = LayoutSelection {
+            basis: quad,
+            edit: None,
+            viewport: Some((1280, 800)),
+        };
+        pending.replace_layout(newer, deadline);
+        pending.replace_layout(quad.with_primary(2).unwrap(), deadline);
+        assert_eq!(pending.target.unwrap().1, renewed);
+        let outcome = pending.send_ready(deadline, |request| {
+            let PendingRequest::Layout(selected) = request else {
+                panic!()
+            };
+            assert_eq!(selected.viewport, newer.viewport);
+            assert_eq!(selected.target().primary().unwrap().id, 2);
+            RequestOutcome::Refused(String::new())
+        });
+        assert!(matches!(outcome, Some(RequestOutcome::Refused(_))));
+        assert!(pending.send_ready(deadline, |_| unreachable!()).is_none());
+        pending.replace_layout(quad, deadline);
+        assert!(matches!(pending.target, Some((PendingRequest::Layout(l), _)) if l == quad.into()));
+        pending.replace_resize(1280, 800, deadline);
+        pending.clear();
+        pending.replace_layout(quad, deadline);
+        assert!(matches!(pending.target, Some((PendingRequest::Layout(l), _)) if l == quad.into()));
+    }
+
+    #[test]
+    fn deferred_target_replacement_keeps_its_window_and_returns_on_clear() {
+        let now = Instant::now();
+        let mut pending = PendingResize::default();
+        pending.replace_resize(800, 600, now);
+        let deadline = pending.target.expect("target").1;
+        assert_eq!(deadline, now + Duration::from_secs(10));
+        // Replacing the target before the window closes must not extend it.
+        let layout = Layout::from_plan(
+            ptsr_model::rdp::display::Plan::new(
+                ptsr_model::rdp::display::Grid::Across,
+                0,
+                ptsr_model::rdp::display::Scale::ALL,
+            )
+            .unwrap(),
+        );
+        pending.replace_layout(layout, now + Duration::from_secs(5));
+        let (request, kept) = pending.target.expect("replacement target");
+        assert_eq!(kept, deadline);
+        let expected = LayoutSelection {
+            basis: layout,
+            edit: None,
+            viewport: Some((800, 600)),
+        };
+        assert!(matches!(request, PendingRequest::Layout(got) if got == expected));
+        pending.waiting = Some(now + Duration::from_secs(10));
+        pending.clear();
+        assert!(pending.target.is_none() && pending.waiting.is_none());
+        // After expiry, a new target gets a fresh window.
+        pending.replace_resize(700, 500, deadline + Duration::from_secs(1));
+        assert_eq!(
+            pending.target.expect("fresh target").1,
+            deadline + Duration::from_secs(11)
+        );
+    }
+}
+
+#[cfg(test)]
 mod retry_tests {
     use super::*;
     use ptsr_model::Language;
@@ -1257,6 +2156,7 @@ mod retry_tests {
         for failure in [
             Failure::Credssp,
             Failure::Activation,
+            Failure::Display,
             Failure::Graphics,
             Failure::Input,
         ] {
@@ -1329,11 +2229,14 @@ mod retry_tests {
     }
 
     fn key(down: bool) -> Op {
-        Op::Rdp(vec![ptsr_model::rdp::Input::Key {
-            code: 30,
-            extended: false,
-            down,
-        }])
+        Op::Rdp((
+            Screen::default().id(),
+            vec![ptsr_model::rdp::Input::Key {
+                code: 30,
+                extended: false,
+                down,
+            }],
+        ))
     }
 
     #[test]
@@ -1342,6 +2245,7 @@ mod retry_tests {
             key(true),
             key(false),
             Op::RdpResize {
+                screen: Screen::default().id(),
                 width: 800,
                 height: 600,
             },

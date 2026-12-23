@@ -524,7 +524,11 @@ impl ProfileForm {
             self.draft.username = user;
         }
         if let Some(resolution) = params.resolution {
-            self.draft.resolution = resolution;
+            self.draft.resolution = if self.draft.rdp_options.dual_monitor {
+                self.draft.resolution.with_single(resolution)
+            } else {
+                resolution
+            };
         }
         let o = &mut self.draft.rdp_options;
         if let Some(depth) = params.depth {

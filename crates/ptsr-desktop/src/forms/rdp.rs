@@ -1,5 +1,6 @@
 //! Protocol-specific RDP pages. The outer form owns Save and Cancel.
 use super::*;
+mod display;
 #[cfg(test)]
 mod nla;
 impl ProfileForm {
@@ -15,20 +16,18 @@ impl ProfileForm {
             ui.checkbox(
                 &mut self.draft.rdp_options.dual_monitor,
                 t(
-                    "Запросить два виртуальных монитора рядом",
-                    "Request two virtual monitors side by side",
+                    "Запрашивать несколько виртуальных мониторов",
+                    "Request multiple virtual monitors",
                 ),
             );
             if self.draft.rdp_options.dual_monitor {
-                ui.strong(t(
-                    "Запрос: 2 × (1024 × 768), фиксированный размер 2048 × 768",
-                    "Request: 2 × (1024 × 768), fixed desktop 2048 × 768",
-                ));
+                display::edit(ui, lang, &mut self.draft.resolution);
                 ui.small(t(
-                    "Без поддержки на сервере возможен один широкий экран.",
-                    "The server may provide one wide display instead.",
+                    "Без подтверждения схемы вход отменяется. Сервер может изменить DPI.",
+                    "Login stops without layout confirmation. The server may override DPI.",
                 ));
             } else {
+                self.draft.resolution = self.draft.resolution.single();
                 ui.strong(t(
                     "Разрешение удалённого рабочего стола",
                     "Remote desktop resolution",

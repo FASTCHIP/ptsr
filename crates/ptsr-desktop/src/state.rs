@@ -776,6 +776,63 @@ impl Workspace {
         std::sync::Arc::downgrade(&self.tx)
     }
     pub fn send(&mut self, command: Command) -> bool {
+        // The controller may already have reconnected while its UI events
+        // are pending. Bind to the attached surface, never the latest route.
+        let command = if matches!(&*self.tx, CommandSink::Controller(_)) {
+            use ptsr_model::rdp::DisplayAction;
+            let screen = |pane| -> Option<ptsr_model::rdp::ScreenId> {
+                let tab = self.tab(pane)?;
+                let Content::Desktop(view) = &tab.content else {
+                    return None;
+                };
+                view.screen_id()
+            };
+            let stale = |pane| {
+                self.tab(pane).is_some_and(
+                    |tab| matches!(&tab.content, Content::Desktop(view) if view.screen_seen()),
+                )
+            };
+            match command {
+                Command::RdpInput { pane, events } => match screen(pane) {
+                    Some(screen) => Command::RdpDisplay {
+                        pane,
+                        screen,
+                        action: DisplayAction::Input(events),
+                    },
+                    None if stale(pane) => return false,
+                    None => Command::RdpInput { pane, events },
+                },
+                Command::RdpResize {
+                    pane,
+                    width,
+                    height,
+                } => match screen(pane) {
+                    Some(screen) => Command::RdpDisplay {
+                        pane,
+                        screen,
+                        action: DisplayAction::Resize { width, height },
+                    },
+                    None if stale(pane) => return false,
+                    None => Command::RdpResize {
+                        pane,
+                        width,
+                        height,
+                    },
+                },
+                Command::RdpLayout { pane, layout } => match screen(pane) {
+                    Some(screen) => Command::RdpDisplay {
+                        pane,
+                        screen,
+                        action: DisplayAction::Layout(layout.into()),
+                    },
+                    None if stale(pane) => return false,
+                    None => Command::RdpLayout { pane, layout },
+                },
+                other => other,
+            }
+        } else {
+            command
+        };
         let Some(command) = self.route_mux_input(command) else {
             return false;
         };
@@ -1227,6 +1284,27 @@ impl Workspace {
             width,
             height,
         })
+    }
+    /// Ask a live session for a complete monitor topology through the same
+    /// screen-bound queue path as input.
+    pub fn send_rdp_layout(
+        &mut self,
+        pane: PaneId,
+        selection: ptsr_model::rdp::LayoutSelection,
+    ) -> bool {
+        let Some(screen) = self.tab(pane).and_then(|tab| {
+            if tab.protocol == Some(Protocol::Rdp)
+                && tab.stage == Stage::Connected
+                && let Content::Desktop(view) = &tab.content
+            {
+                view.screen_id()
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
+        self.send(selection.command(pane, screen))
     }
     pub fn reconnect_rdp(&mut self, pane: PaneId) {
         self.retry_rdp(pane, None);

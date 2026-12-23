@@ -218,16 +218,43 @@ impl FileOp {
 }
 pub(crate) enum Op {
     Mux(u64, ptsr_model::mux::Request),
-    Rdp(Vec<ptsr_model::rdp::Input>),
+    Rdp((ptsr_model::rdp::ScreenId, Vec<ptsr_model::rdp::Input>)),
     /// Ask the Display Control channel to switch the remote desktop size.
     RdpResize {
+        screen: ptsr_model::rdp::ScreenId,
         width: u16,
         height: u16,
     },
+    /// Ask the Display Control channel for a complete monitor topology.
+    RdpLayout(
+        (
+            ptsr_model::rdp::ScreenId,
+            Box<ptsr_model::rdp::LayoutSelection>,
+        ),
+    ),
     Input(Vec<u8>),
     Resize(TerminalSize),
     File(FileOp),
 }
+
+impl Op {
+    pub(crate) fn display(
+        screen: ptsr_model::rdp::ScreenId,
+        action: ptsr_model::rdp::DisplayAction,
+    ) -> Self {
+        use ptsr_model::rdp::DisplayAction;
+        match action {
+            DisplayAction::Input(events) => Self::Rdp((screen, events)),
+            DisplayAction::Resize { width, height } => Self::RdpResize {
+                screen,
+                width,
+                height,
+            },
+            DisplayAction::Layout(selection) => Self::RdpLayout((screen, Box::new(selection))),
+        }
+    }
+}
+
 pub(crate) enum Reply {
     Jump(ptsr_model::JumpStep, Option<String>, bool),
     Trust {

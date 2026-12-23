@@ -1945,6 +1945,8 @@ mod icon_tests;
 #[cfg(test)]
 mod nla_tests;
 #[cfg(test)]
+mod p7_display;
+#[cfg(test)]
 mod rdp_pins_tests;
 #[cfg(test)]
 mod rdp_tests;

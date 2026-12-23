@@ -457,6 +457,74 @@ fn initial_slots_open_once_in_either_order() {
     assert!(fresh.claim(2) && !fresh.claim(1));
 }
 
+// Borrow the delivery queue only while dispatching. The loop must remain
+// its sole owner so it can close admission before signalling worker shutdown.
+struct Dispatch<'a> {
+    runtime: &'a Runtime,
+    commands: &'a CommandReceiver,
+    #[cfg(test)]
+    display_probe: Option<aq::UnboundedSender<rdp::p7_display_delivery::Attempt>>,
+}
+
+impl<'a> Dispatch<'a> {
+    fn new(runtime: &'a Runtime, commands: &'a CommandReceiver) -> Self {
+        Self {
+            runtime,
+            commands,
+            #[cfg(test)]
+            display_probe: None,
+        }
+    }
+
+    fn display(&self, id: PaneId, graphical: bool) -> command_queue::DisplayGate {
+        if graphical {
+            self.commands.register_display(id)
+        } else {
+            Default::default()
+        }
+    }
+}
+
+#[test]
+fn d4_display_dispatch_borrows_live_queue_until_shutdown() {
+    use command_queue::SubmitError;
+    use ptsr_model::rdp::{DisplayAction, Screen};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (tx, rx) = command_queue::channel(2);
+    // Establish the pane slot in memory only; never execute the opening command.
+    tx.send(Command::OpenLocal {
+        pane: 1,
+        cols: 80,
+        rows: 24,
+    })
+    .unwrap();
+    assert!(matches!(
+        rx.recv(),
+        Delivery::Command(Command::OpenLocal { .. })
+    ));
+    let gate = Dispatch::new(&runtime, &rx).display(1, true);
+    let screen = Screen::default();
+    let resize = || Command::RdpResize {
+        pane: 1,
+        width: 810,
+        height: 590,
+    };
+    gate.activate(screen.id());
+    tx.send(resize()).unwrap();
+    assert!(matches!(
+        rx.recv(),
+        Delivery::Command(Command::RdpDisplay {
+            pane: 1,
+            screen: id,
+            action: DisplayAction::Resize { width: 810, height: 590 },
+        }) if id == screen.id()
+    ));
+    drop(rx);
+    assert!(matches!(tx.send(resize()), Err(SubmitError::Disconnected)));
+}
+
 struct Controller {
     importer: interchange::Importer,
     panes: HashMap<PaneId, Route>,
@@ -517,7 +585,7 @@ fn drive_loop(rt: Runtime, commands: CommandReceiver, app: &mut Controller) -> R
             } => app.close(pane, input_rejected),
             Delivery::Command(command) => {
                 let opening = command_queue::opening(&command);
-                let result = app.command(&rt, command);
+                let result = app.dispatch(&Dispatch::new(&rt, &commands), command);
                 if let Some(pane) = opening
                     && !app.panes.contains_key(&pane)
                 {
@@ -621,14 +689,25 @@ impl Controller {
             .context("Вкладка уже закрыта / Tab closed")
     }
     fn input(&self, id: PaneId, op: Op) -> Result<()> {
+        self.enqueue(id, op, None)
+    }
+    fn enqueue(&self, id: PaneId, op: Op, screen: Option<ptsr_model::rdp::ScreenId>) -> Result<()> {
         let r = self.route(id)?;
-        if r.graphical != matches!(&op, Op::Rdp(_) | Op::RdpResize { .. }) {
+        if r.graphical != screen.is_some() {
             bail!("Неверный тип ввода / Wrong input type for this pane");
         }
-        if !r.ready.load(Ordering::Acquire) {
-            bail!("Вкладка не подключена / Tab not connected");
-        }
-        r.tx.try_send(op).map_err(|err| {
+        let sent = if let Some(screen) = screen {
+            let Some(sent) = r.stops.display.admit(&screen, || r.tx.try_send(op)) else {
+                return Ok(());
+            };
+            sent
+        } else {
+            if !r.ready.load(Ordering::Acquire) {
+                bail!("Вкладка не подключена / Tab not connected");
+            }
+            r.tx.try_send(op)
+        };
+        sent.map_err(|err| {
             // Never strand a pressed key after a graphical input overflow. Do not retry inputs.
             if r.graphical && matches!(err, aq::error::TrySendError::Full(_)) {
                 r.halt.send_replace(true);
@@ -656,7 +735,7 @@ impl Controller {
     }
     fn spawn(
         &mut self,
-        rt: &Runtime,
+        rt: &Dispatch<'_>,
         id: PaneId,
         profile: Requested,
         cols: u16,
@@ -719,12 +798,15 @@ impl Controller {
         // transport and must also exclude any one-shot device from setup.
         let grant = if restricted { None } else { explicit.or(grant) };
         let stops = Arc::new(rdp::Stops {
+            display: rt.display(id, graphical),
+            #[cfg(test)]
+            probe: rt.display_probe.clone(),
             drive: AtomicBool::new(restricted),
             text: AtomicBool::new(restricted),
             printer: AtomicBool::new(restricted),
         });
         let worker_stops = stops.clone();
-        let task = rt.spawn(async move {
+        let task = rt.runtime.spawn(async move {
             let end = match meta {
                 Some(p) if p.protocol == Protocol::Rdp => {
                     rdp::run(&lane, store, p, ops, pcm, grant, worker_stops).await
@@ -781,7 +863,7 @@ impl Controller {
     }
     fn opening(
         &mut self,
-        rt: &Runtime,
+        rt: &Dispatch<'_>,
         id: PaneId,
         p: Requested,
         cols: u16,
@@ -801,7 +883,13 @@ impl Controller {
             }),
         }
     }
+    #[cfg(test)]
     fn command(&mut self, rt: &Runtime, c: Command) -> Result<()> {
+        // Standalone controller tests have no running delivery loop.
+        let (_tx, commands) = command_queue::channel(1);
+        self.dispatch(&Dispatch::new(rt, &commands), c)
+    }
+    fn dispatch(&mut self, rt: &Dispatch<'_>, c: Command) -> Result<()> {
         match c {
             Command::SaveKeys(text) => {
                 let (result, record) = {
@@ -983,7 +1071,9 @@ impl Controller {
             Command::ClearRdpShare { request, profile } => {
                 self.share_reply(request, profile, |store, id| Ok(store.clear_rdp_share(id)?))
             }
-            Command::Interchange(op) => self.importer.handle(rt, &self.bus, &self.store, op),
+            Command::Interchange(op) => {
+                self.importer.handle(rt.runtime, &self.bus, &self.store, op)
+            }
             Command::OpenLocal { pane, cols, rows } => {
                 self.opening(rt, pane, Requested::Local, cols, rows)
             }
@@ -1125,12 +1215,18 @@ impl Controller {
                 stop.store(true, Ordering::Release);
                 Ok(())
             }
-            Command::RdpInput { pane, events } => self.input(pane, Op::Rdp(events)),
-            Command::RdpResize {
+            Command::RdpDisplay {
                 pane,
-                width,
-                height,
-            } => self.input(pane, Op::RdpResize { width, height }),
+                screen,
+                action,
+            } => {
+                let op = Op::display(screen.clone(), action);
+                self.enqueue(pane, op, Some(screen))
+            }
+            // A raw packet queued before route registration has no desktop.
+            Command::RdpInput { .. } | Command::RdpResize { .. } | Command::RdpLayout { .. } => {
+                Ok(())
+            }
             Command::Mux {
                 pane,
                 epoch,
