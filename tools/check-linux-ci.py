@@ -78,9 +78,9 @@ def suite(key, binary, out, record_output):
         folder.mkdir(mode=0o700)
         env['XDG_' + name] = str(folder)
 
-    def run(*options):
+    def run(*options, timeout=120):
         return sp.run([binary, *options], cwd=home, env=env, stdin=sp.DEVNULL,
-                      capture_output=True, timeout=120)
+                      capture_output=True, timeout=timeout)
 
     listing = run('--list', '--format', 'terse')
     names = listing.stdout.decode().splitlines()
@@ -88,7 +88,9 @@ def suite(key, binary, out, record_output):
             and all(name.endswith(': test') for name in names), 'invalid test list: ' + key)
     expected = {name[:-6] for name in names}
     check_cases(key, expected)
-    result = run('--test-threads=2')
+    # This budget covers the entire binary, not an individual test. The
+    # desktop suite renders hundreds of frames on shared, CPU-only runners.
+    result = run('--test-threads=2', timeout=600 if key == 'ptsr-desktop' else 120)
     rows = re.findall(r'^test (\S+) \.\.\. (ok|ignored.*|FAILED)$', result.stdout.decode(), re.M)
     bad = [name for name, status in rows if status != 'ok' and (key, name, status) != SKIP]
     require(not bad and result.returncode == 0 and len(rows) == len(names)
