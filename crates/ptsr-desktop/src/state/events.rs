@@ -14,6 +14,18 @@ impl Workspace {
                 }
             }
             Event::Interchange(result) => self.exchange.receive(result),
+            Event::PeripheralOffers { offers, .. } => {
+                let offers = offers.for_desktop();
+                for tab in &self.tabs {
+                    if let Content::Desktop(view) = &tab.content
+                        && let Some(device) = &view.device
+                        && !offers.offers(device.descriptor())
+                    {
+                        device.withdraw(offers.support(device.kind()).missing_refusal());
+                    }
+                }
+                self.peripheral_offers = offers;
+            }
             Event::Layout(text) => {
                 if !self.restored {
                     if !text.is_empty() && layout::decode(&text).is_none() {
@@ -238,6 +250,12 @@ impl Workspace {
                     tab.stage = stage;
                     tab.message = message;
                     reached_connected = stage == Stage::Connected;
+                    if matches!(stage, Stage::Closed | Stage::Failed)
+                        && let Content::Desktop(view) = &tab.content
+                        && let Some(device) = &view.device
+                    {
+                        device.finish();
+                    }
                     if tab.ended() || tab.stage == Stage::Connected {
                         tab.clear_interactive_prompt();
                         self.challenges.retain(|c| c.pane() != pane);

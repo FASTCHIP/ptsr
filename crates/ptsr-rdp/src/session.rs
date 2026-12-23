@@ -6,6 +6,7 @@ pub mod clipboard;
 mod input;
 mod printer;
 pub use printer::PrintSink;
+pub mod peripheral;
 pub mod rdpdr;
 mod reader;
 pub use reader::ReaderSource;

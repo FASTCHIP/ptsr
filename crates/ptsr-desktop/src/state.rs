@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) enum RdpOnce {
+    Peripheral(ptsr_model::rdp::peripheral::Descriptor),
     Audio {
         playback: bool,
         capture: bool,
@@ -587,6 +588,7 @@ pub(crate) struct Workspace {
     pub editors: Vec<crate::editor::Editor>,
     pub exchange: crate::exchange::Exchange,
     pub snapshot: Snapshot,
+    pub peripheral_offers: ptsr_model::rdp::peripheral::Offers,
     pub book_epoch: u64,
     pub ready: bool,
     pub offline: bool,
@@ -662,6 +664,7 @@ impl Workspace {
             editors: Vec::new(),
             exchange: crate::exchange::Exchange::default(),
             snapshot: Snapshot::default(),
+            peripheral_offers: ptsr_model::rdp::peripheral::Offers::default(),
             book_epoch: 0,
             ready: false,
             offline: false,
@@ -838,6 +841,7 @@ impl Workspace {
         } = &command
         {
             self.revoke_login_print(*pane);
+            self.revoke_peripheral_login(*pane);
             self.stop_rdp_login_audio(*pane);
             #[cfg(test)]
             if let Some(probe) = self.before_audio_cancel_send.take() {
@@ -944,6 +948,7 @@ impl Workspace {
         false
     }
     fn cancel_consumed_answer(&mut self, pane: PaneId) {
+        self.revoke_peripheral_login(pane);
         // The dialog consumed its answer; the mailbox reserves capacity for Close.
         self.revoke_login_print(pane);
         self.stop_rdp_login_audio(pane);
@@ -1131,6 +1136,37 @@ impl Workspace {
     fn open_with_mode(&mut self, profile: Option<ProfileMeta>, login: SshLogin) {
         self.open_session(profile, login, None);
     }
+    pub fn confirm_peripheral_once(
+        &mut self,
+        target: ProfileMeta,
+        descriptor: ptsr_model::rdp::peripheral::Descriptor,
+    ) {
+        if !self.peripheral_offers.offers(&descriptor) {
+            self.notice = self
+                .snapshot
+                .settings
+                .language
+                .text(
+                    "Устройство недоступно. Подключение отменено.",
+                    "Device unavailable. Connection cancelled.",
+                )
+                .into();
+            return;
+        }
+        self.confirm_rdp_once(target, RdpOnce::Peripheral(descriptor));
+    }
+    pub fn refresh_peripheral_offers(&mut self) {
+        self.send(Command::QueryPeripheralOffers { request: 0 });
+    }
+    fn revoke_peripheral_login(&self, pane: PaneId) {
+        if let Some(tab) = self.tab(pane)
+            && tab.can_authenticate()
+            && let Content::Desktop(view) = &tab.content
+            && let Some(device) = &view.device
+        {
+            device.finish();
+        }
+    }
     pub fn confirm_rdp_once(&mut self, target: ProfileMeta, once: RdpOnce) {
         if self.offline || target.protocol != Protocol::Rdp || self.profile() != Some(&target) {
             self.notice = self
@@ -1280,6 +1316,9 @@ impl Workspace {
         if view.print.is_some() {
             return;
         }
+        if let Some(device) = &view.device {
+            device.finish();
+        }
         // Manual retries may tighten the pane policy, never relax it.
         let mode = (approved.is_some() || view.no_drive_or_text).then_some(RdpOnce::NoDriveOrText);
         let Some(replacement) = self.queue_tab(Some(&profile), SshLogin::Standard, mode) else {
@@ -1333,6 +1372,7 @@ impl Workspace {
     }
     pub fn cancel_rdp_login(&mut self, pane: PaneId) {
         self.revoke_login_print(pane);
+        self.revoke_peripheral_login(pane);
         if let Some(tab) = self
             .tab_mut(pane)
             .filter(|tab| tab.protocol == Some(Protocol::Rdp) && tab.can_authenticate())
@@ -1377,7 +1417,9 @@ impl Workspace {
         let mut audio_choice = None;
         let mut tone = None;
         let mut reader_requested = std::sync::Weak::new();
-        let no_drive_or_text = matches!(once, Some(RdpOnce::NoDriveOrText));
+        let mut device = None;
+        let no_drive_or_text =
+            matches!(once, Some(RdpOnce::NoDriveOrText | RdpOnce::Peripheral(_)));
         let command = if let Some(once) = once {
             let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
             match once {
@@ -1405,6 +1447,18 @@ impl Workspace {
                     cols,
                     rows,
                 },
+                RdpOnce::Peripheral(descriptor) => {
+                    let (control, permit) = descriptor.allow_once();
+                    device = Some(control);
+                    Command::ConnectPeripheralOnce {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        descriptor,
+                        permit,
+                    }
+                }
                 RdpOnce::Reader => {
                     let requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     reader_requested = std::sync::Arc::downgrade(&requested);
@@ -1492,6 +1546,7 @@ impl Workspace {
                 desktop.tone = tone;
                 desktop.no_drive_or_text = no_drive_or_text;
                 desktop.reader_requested = reader_requested;
+                desktop.device = device;
                 Content::Desktop(Box::new(desktop))
             } else {
                 Content::Terminal(Box::new(crate::vt::Terminal::new(

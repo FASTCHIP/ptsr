@@ -5,6 +5,16 @@ mod audio_headless;
 mod audio_shutdown;
 mod clipboard;
 mod interchange;
+#[cfg(test)]
+mod peripheral_tests;
+mod peripherals;
+#[cfg(feature = "desktop")]
+use peripherals::start_desktop_with_peripherals;
+use peripherals::{PeripheralSetup, denies_extras, publish_peripheral_offers};
+pub use peripherals::{
+    start_desktop_local, start_with_peripheral_backend, start_with_peripheral_backend_policy,
+};
+pub use ptsr_rdp::session::peripheral::PeripheralBackend;
 #[cfg(feature = "desktop")]
 mod launch;
 mod rdp;
@@ -64,6 +74,11 @@ enum LoginGrant {
     Audio(Audio),
     Printer(Box<dyn PrintSink>),
     Reader(Box<dyn ReaderSource>),
+    Peripheral {
+        backend: Arc<dyn PeripheralBackend>,
+        descriptor: ptsr_model::rdp::peripheral::Descriptor,
+        permit: ptsr_model::rdp::peripheral::Permit,
+    },
 }
 struct RdpSetup {
     playback: PcmFactory,
@@ -183,6 +198,13 @@ fn start_with_setup(
     profile_dir: &Path,
     rdp_setup: RdpSetup,
 ) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_adapters(profile_dir, rdp_setup, PeripheralSetup::default())
+}
+fn start_with_adapters(
+    profile_dir: &Path,
+    rdp_setup: RdpSetup,
+    peripherals: PeripheralSetup,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
     let store = Store::open(profile_dir)?;
     let (tx, commands) = command_queue::channel(COMMAND_CAPACITY);
     let (events, rx) = mpsc::sync_channel(128);
@@ -210,6 +232,7 @@ fn start_with_setup(
     bus.send(forward_reply(&forwards))?;
     // And for the saved key descriptions: same rule, same reason.
     bus.send(Event::Keys(store.keys()))?;
+    publish_peripheral_offers(&bus, &peripherals, None)?;
     let rt = Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -225,7 +248,7 @@ fn start_with_setup(
                 Arc::new(Mutex::new(store)),
                 forwards,
                 layout,
-                rdp_setup,
+                (rdp_setup, peripherals),
             )
         })?;
     Ok((tx, rx, Backend(thread)))
@@ -474,7 +497,7 @@ fn drive(
     store: SharedStore,
     forwards: Option<String>,
     layout: Option<String>,
-    rdp_setup: RdpSetup,
+    (rdp_setup, peripherals): (RdpSetup, PeripheralSetup),
 ) -> Result<()> {
     let mut app = Controller {
         rdp_setup,
@@ -490,10 +513,20 @@ fn drive(
         bus,
         store,
     };
-    drive_loop(rt, commands, &mut app)
+    drive_with_peripherals(rt, commands, &mut app, &peripherals)
 }
 
+#[cfg(test)]
 fn drive_loop(rt: Runtime, commands: CommandReceiver, app: &mut Controller) -> Result<()> {
+    drive_with_peripherals(rt, commands, app, &PeripheralSetup::default())
+}
+
+fn drive_with_peripherals(
+    rt: Runtime,
+    commands: CommandReceiver,
+    app: &mut Controller,
+    peripherals: &PeripheralSetup,
+) -> Result<()> {
     loop {
         let next = commands.recv();
         let closing = match &next {
@@ -517,7 +550,7 @@ fn drive_loop(rt: Runtime, commands: CommandReceiver, app: &mut Controller) -> R
             } => app.close(pane, input_rejected),
             Delivery::Command(command) => {
                 let opening = command_queue::opening(&command);
-                let result = app.command(&rt, command);
+                let result = app.command_with_peripherals(&rt, command, peripherals);
                 if let Some(pane) = opening
                     && !app.panes.contains_key(&pane)
                 {
@@ -718,10 +751,11 @@ impl Controller {
         // Bind both denials before spawning the worker. They outlive the first
         // transport and must also exclude any one-shot device from setup.
         let grant = if restricted { None } else { explicit.or(grant) };
+        let deny_extras = denies_extras(restricted, grant.as_ref());
         let stops = Arc::new(rdp::Stops {
-            drive: AtomicBool::new(restricted),
-            text: AtomicBool::new(restricted),
-            printer: AtomicBool::new(restricted),
+            drive: AtomicBool::new(deny_extras),
+            text: AtomicBool::new(deny_extras),
+            printer: AtomicBool::new(deny_extras),
         });
         let worker_stops = stops.clone();
         let task = rt.spawn(async move {
@@ -787,11 +821,17 @@ impl Controller {
         cols: u16,
         rows: u16,
     ) -> Result<()> {
-        if !self.ids.claim(id) {
-            return Err(anyhow!(
-                "Повторный идентификатор вкладки / Duplicate tab ID"
-            ));
-        }
+        self.ids.claim_once(id)?;
+        self.open_claimed(rt, id, p, cols, rows)
+    }
+    fn open_claimed(
+        &mut self,
+        rt: &Runtime,
+        id: PaneId,
+        p: Requested,
+        cols: u16,
+        rows: u16,
+    ) -> Result<()> {
         match self.spawn(rt, id, p, cols, rows) {
             Ok(()) => Ok(()),
             Err(e) => self.bus.send(Event::State {
@@ -801,7 +841,16 @@ impl Controller {
             }),
         }
     }
+    #[cfg(test)]
     fn command(&mut self, rt: &Runtime, c: Command) -> Result<()> {
+        self.command_with_peripherals(rt, c, &PeripheralSetup::default())
+    }
+    fn command_with_peripherals(
+        &mut self,
+        rt: &Runtime,
+        c: Command,
+        peripherals: &PeripheralSetup,
+    ) -> Result<()> {
         match c {
             Command::SaveKeys(text) => {
                 let (result, record) = {
@@ -1005,6 +1054,30 @@ impl Controller {
                 cols,
                 rows,
             } => self.opening(rt, pane, Requested::RdpRestricted(target), cols, rows),
+            Command::QueryPeripheralOffers { request } => {
+                publish_peripheral_offers(&self.bus, peripherals, Some(request))
+            }
+            Command::ConnectPeripheralOnce {
+                pane,
+                target,
+                cols,
+                rows,
+                descriptor,
+                permit,
+            } => {
+                let Some(grant) = self.ids.admit_peripheral(
+                    pane,
+                    peripherals,
+                    descriptor,
+                    permit,
+                    &self.bus,
+                    || Ok(guard(&self.store)?.snapshot().settings.language),
+                )?
+                else {
+                    return Ok(());
+                };
+                self.open_claimed(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
+            }
             Command::ConnectPrintOnce {
                 pane,
                 target,

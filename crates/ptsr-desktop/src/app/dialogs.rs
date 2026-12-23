@@ -395,6 +395,19 @@ impl PtsrApp {
                         DialogAction::ConnectOnce
                     } else { DialogAction::Stay }
                 }
+                Dialog::Peripheral { profile, selected } => {
+                    if super::peripherals::consent(
+                        ui,
+                        lang,
+                        profile,
+                        &self.ws.peripheral_offers,
+                        selected,
+                    ) {
+                        DialogAction::ConnectOnce
+                    } else {
+                        DialogAction::Stay
+                    }
+                }
                 Dialog::ReaderOnce(profile) => {
                     ui.heading(t("Проверка считывателя RDP", "RDP reader check"));
                     ui.label(format!("{} — {}@{}:{}", profile.name, profile.username, profile.host, profile.port));
@@ -1182,6 +1195,10 @@ impl PtsrApp {
                 Dialog::RdpRestricted(target) => self
                     .ws
                     .confirm_rdp_once(target, crate::state::RdpOnce::NoDriveOrText),
+                Dialog::Peripheral {
+                    profile,
+                    selected: Some(descriptor),
+                } => self.ws.confirm_peripheral_once(profile, descriptor),
                 Dialog::ReaderOnce(target) => self
                     .ws
                     .confirm_rdp_once(target, crate::state::RdpOnce::Reader),

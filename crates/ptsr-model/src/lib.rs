@@ -717,6 +717,19 @@ pub enum Command {
         cols: u16,
         rows: u16,
     },
+    /// Refresh the catalog without granting access.
+    QueryPeripheralOffers {
+        request: u64,
+    },
+    /// One exact instance, one pane, one attempt.
+    ConnectPeripheralOnce {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        descriptor: rdp::peripheral::Descriptor,
+        permit: rdp::peripheral::Permit,
+    },
     /// Offer only the fixed virtual reader for this attempt. A request is not a receipt.
     ConnectReaderOnce {
         pane: PaneId,
@@ -1184,6 +1197,10 @@ pub enum Event {
         pane: PaneId,
         access: Option<rdp::DriveAccess>,
     },
+    PeripheralOffers {
+        request: u64,
+        offers: rdp::peripheral::Offers,
+    },
     /// What the drive channel of one profile's session actually did. The store's
     /// grant says what would be redirected; this says whether the server
     /// confirmed it. `folder` is the grant the session itself used, so a verdict
@@ -1460,6 +1477,8 @@ impl fmt::Debug for Command {
             Self::ConnectChecked { .. } => "ConnectChecked",
             Self::ConnectPrintOnce { .. } => "ConnectPrintOnce",
             Self::ConnectRdpRestricted { .. } => "ConnectRdpRestricted",
+            Self::QueryPeripheralOffers { .. } => "QueryPeripheralOffers",
+            Self::ConnectPeripheralOnce { .. } => "ConnectPeripheralOnce",
             Self::ConnectReaderOnce { .. } => "ConnectReaderOnce",
             Self::ConnectToneOnce { .. } => "ConnectToneOnce",
             Self::ConnectDuplexOnce { .. } => "ConnectDuplexOnce",
@@ -1538,6 +1557,7 @@ impl fmt::Debug for Event {
             Self::RdpMessage { .. } => "RdpMessage",
             Self::RdpMetrics { .. } => "RdpMetrics",
             Self::RdpTextAccess { .. } => "RdpTextAccess",
+            Self::PeripheralOffers { .. } => "PeripheralOffers",
             Self::RdpDriveAccess { .. } => "RdpDriveAccess",
             Self::RdpDrive { .. } => "RdpDrive",
             Self::Mux { .. } => "Mux",

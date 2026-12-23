@@ -35,6 +35,9 @@ pub(crate) struct Desktop {
     pub text_stop_requested: bool,
     pub drive_stop_requested: bool,
     pub delivery: Option<crate::rdp_delivery::Delivery>,
+    /// Observer and revocation handle for the one granted peripheral. Present
+    /// only on a login the user approved in the peripheral consent dialog.
+    pub device: Option<ptsr_model::rdp::peripheral::Control>,
     pub print: Option<PrintJob>,
     print_stage: ptsr_model::rdp::PrintStage,
     print_notice: Option<PrintNotice>,
@@ -328,7 +331,13 @@ impl Desktop {
     /// Keep the local job and receipt across transport teardown, not the grant.
     pub(crate) fn reset_after_session(&mut self) {
         let waiting = matches!(self.print, Some(PrintJob::Waiting(_)));
+        // The backend can exit before the receiver. End permission now,
+        // retaining the observer for the original refusal and the print job.
+        if let Some(device) = self.device.as_ref() {
+            device.finish();
+        }
         *self = Self {
+            device: self.device.take(),
             no_drive_or_text: self.no_drive_or_text,
             print: self.print.take(),
             print_stage: self.print_stage,

@@ -756,6 +756,61 @@ fn pin_trust(
     Ok(())
 }
 
+/// Validates the backend, the exact descriptor and its one-shot permission
+/// before any socket is opened, then builds the standard RDPDR smart-card
+/// device. Other transports are refused: this build must not invent a channel
+/// or present a fake adapter as a standard device.
+fn prepare_peripheral(
+    lane: &Lane,
+    backend: Arc<dyn ptsr_rdp::session::peripheral::PeripheralBackend>,
+    descriptor: &ptsr_model::rdp::peripheral::Descriptor,
+    permit: ptsr_model::rdp::peripheral::Permit,
+) -> Result<ptsr_rdp::session::Rdpdr> {
+    use ptsr_model::rdp::peripheral::Refusal;
+    use ptsr_rdp::session::peripheral::{Redirected, bind_desktop};
+    let (descriptor, permit, source) = bind_desktop(backend, descriptor, permit)
+        .and_then(Redirected::into_smart_card)
+        .map_err(|refusal| {
+            anyhow!(match refusal {
+                Refusal::Unavailable => lane.text(
+                    "Устройство больше не предлагается адаптером периферии.",
+                    "The peripheral adapter no longer offers this device.",
+                ),
+                Refusal::Mismatch => lane.text(
+                    "Описание устройства не совпадает с выданным разрешением.",
+                    "The device descriptor does not match its permission.",
+                ),
+                Refusal::Revoked => lane.text(
+                    "Разрешение на устройство уже отозвано.",
+                    "The device permission was already revoked.",
+                ),
+                Refusal::Unsupported => lane.text(
+                    "Адаптер не предоставляет стандартный канал RDP для этого устройства.",
+                    "The adapter has no standard RDP transport for this device.",
+                ),
+                Refusal::Denied => lane.text(
+                    "Адаптер отклонил устройство.",
+                    "The adapter denied the device.",
+                ),
+                Refusal::ServerDenied => lane.text(
+                    "Сервер отклонил устройство или не объявил поддержку SCARD.",
+                    "The server denied the device or omitted SCARD support.",
+                ),
+                Refusal::AdapterError => lane.text(
+                    "Адаптер периферии завершил устройство с ошибкой.",
+                    "The peripheral adapter failed the device.",
+                ),
+                Refusal::Policy => lane.text(
+                    "Политика запрещает этот тип периферии.",
+                    "Policy forbids this peripheral kind.",
+                ),
+            })
+        })?;
+    Ok(ptsr_rdp::session::Rdpdr::smartcard(
+        descriptor, permit, source,
+    ))
+}
+
 /// One connection attempt from the first byte to the last frame. Every attempt
 /// is a brand-new TCP connection, a fresh certificate check and a fresh login:
 /// a retry never reuses a socket.
@@ -768,6 +823,20 @@ async fn session(
     pcm: &crate::PcmFactory,
     grant: Option<crate::LoginGrant>,
 ) -> Result<End> {
+    // A peripheral consent is consumed before any socket or trust prompt: a
+    // stale descriptor, revoked permission or backend without a standard
+    // transport must fail without touching the network.
+    let mut grant = grant;
+    let mut peripheral = None;
+    if matches!(grant, Some(crate::LoginGrant::Peripheral { .. }))
+        && let Some(crate::LoginGrant::Peripheral {
+            backend,
+            descriptor,
+            permit,
+        }) = grant.take()
+    {
+        peripheral = Some(prepare_peripheral(lane, backend, &descriptor, permit)?);
+    }
     if login.profile.username.trim().is_empty() {
         bail!(lane.text(
             "Укажите пользователя в профиле RDP.",
@@ -886,13 +955,21 @@ async fn session(
     }
     let clipboard = p.rdp_options.clipboard;
     use ptsr_rdp::session::{Audio, Rdpdr};
-    let (device, audio) = match grant {
-        Some(crate::LoginGrant::Reader(source)) => (Some(Rdpdr::reader(source)), None),
-        Some(crate::LoginGrant::Printer(sink)) => {
-            (Some(Rdpdr::printer_with_drive(sink, share)), None)
+    let (device, audio) = if let Some(device) = peripheral {
+        // A device attempt is isolated from drive, text and audio.
+        (Some(device), None)
+    } else {
+        match grant {
+            Some(crate::LoginGrant::Reader(source)) => (Some(Rdpdr::reader(source)), None),
+            Some(crate::LoginGrant::Printer(sink)) => {
+                (Some(Rdpdr::printer_with_drive(sink, share)), None)
+            }
+            Some(crate::LoginGrant::Audio(audio)) => (share.map(Rdpdr::new), Some(audio)),
+            Some(crate::LoginGrant::Peripheral { .. }) => {
+                bail!("peripheral consent was not prepared before connect")
+            }
+            None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
         }
-        Some(crate::LoginGrant::Audio(audio)) => (share.map(Rdpdr::new), Some(audio)),
-        None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
     };
     let nla = p.rdp_options.nla;
     let user = p.username;
@@ -1931,5 +2008,575 @@ mod entry_tests {
             1,
             "a permitted login must dial exactly once through the same entry point"
         );
+    }
+
+    struct FakePeripheralLink;
+
+    impl ptsr_rdp::session::peripheral::SyntheticLink for FakePeripheralLink {
+        fn kind(&self) -> ptsr_model::rdp::peripheral::Kind {
+            ptsr_model::rdp::peripheral::Kind::Usb
+        }
+        fn exchange(&mut self, _: &[u8]) -> Result<Vec<u8>, ptsr_model::rdp::peripheral::Refusal> {
+            Ok(b"USB:TEST-01".to_vec())
+        }
+    }
+
+    struct FakeReader;
+
+    impl ptsr_rdp::session::ReaderSource for FakeReader {
+        fn name(&mut self) -> &str {
+            "PTSR Reader"
+        }
+    }
+
+    struct Backend {
+        catalog: ptsr_model::rdp::peripheral::Catalog,
+        transport: ptsr_model::rdp::peripheral::Support,
+    }
+
+    impl ptsr_rdp::session::peripheral::PeripheralBackend for Backend {
+        fn supports_scard(&self) -> bool {
+            true
+        }
+        fn support(
+            &self,
+            _: ptsr_model::rdp::peripheral::Kind,
+        ) -> ptsr_model::rdp::peripheral::Support {
+            self.transport
+        }
+        fn catalog(&self) -> ptsr_model::rdp::peripheral::Catalog {
+            self.catalog.clone()
+        }
+        fn open(
+            &self,
+            descriptor: &ptsr_model::rdp::peripheral::Descriptor,
+            _: &ptsr_model::rdp::peripheral::Permit,
+        ) -> Result<ptsr_rdp::session::peripheral::Link, ptsr_model::rdp::peripheral::Refusal>
+        {
+            match descriptor.kind() {
+                ptsr_model::rdp::peripheral::Kind::SmartCard => Ok(
+                    ptsr_rdp::session::peripheral::Link::SmartCard(Box::new(FakeReader)),
+                ),
+                _ => Ok(ptsr_rdp::session::peripheral::Link::Synthetic(Box::new(
+                    FakePeripheralLink,
+                ))),
+            }
+        }
+    }
+
+    fn requested(
+        kind: ptsr_model::rdp::peripheral::Kind,
+    ) -> (
+        ptsr_model::rdp::peripheral::Descriptor,
+        ptsr_model::rdp::peripheral::Catalog,
+    ) {
+        use ptsr_model::rdp::peripheral::{Catalog, Descriptor, KindSet};
+        let descriptor = match kind {
+            ptsr_model::rdp::peripheral::Kind::Usb => {
+                Descriptor::usb(1, "USB TEST-01", 0x1d6b, 0x0104, 0x09).unwrap()
+            }
+            ptsr_model::rdp::peripheral::Kind::SmartCard => {
+                Descriptor::smart_card(2, "PTSR reader", "PTSR Reader").unwrap()
+            }
+            ptsr_model::rdp::peripheral::Kind::Token => {
+                Descriptor::token(3, "Test token", "Synthetic").unwrap()
+            }
+        };
+        let catalog = Catalog::new(KindSet::from_kinds([kind]), vec![descriptor.clone()]);
+        (descriptor, catalog)
+    }
+
+    #[tokio::test]
+    async fn peripheral_refusals_happen_before_the_first_socket_byte() {
+        use ptsr_model::rdp::peripheral::State;
+        let stand = Stand::open(true).await;
+        let (smart, smart_catalog) = requested(ptsr_model::rdp::peripheral::Kind::SmartCard);
+        // A descriptor no longer in the backend catalog is stale.
+        let (usb, _) = requested(ptsr_model::rdp::peripheral::Kind::Usb);
+        let (control, permit) = usb.allow_once();
+        let grant = crate::LoginGrant::Peripheral {
+            backend: Arc::new(Backend {
+                catalog: smart_catalog.clone(),
+                transport: ptsr_model::rdp::peripheral::Support::Available,
+            }),
+            descriptor: usb.clone(),
+            permit,
+        };
+        let error = stand
+            .attempt_with(Some(grant))
+            .await
+            .expect("stale descriptor must not wait")
+            .unwrap_err();
+        assert!(error.contains("не предлагается"), "{error}");
+        assert_eq!(control.state(), State::Denied);
+
+        // A fake USB adapter has no standard RDP transport and must be refused,
+        // not presented as a redirected device.
+        let (control, permit) = usb.allow_once();
+        let (_, usb_catalog) = requested(ptsr_model::rdp::peripheral::Kind::Usb);
+        let grant = crate::LoginGrant::Peripheral {
+            backend: Arc::new(Backend {
+                catalog: usb_catalog,
+                transport: ptsr_model::rdp::peripheral::Support::NoTransport,
+            }),
+            descriptor: usb,
+            permit,
+        };
+        let error = stand
+            .attempt_with(Some(grant))
+            .await
+            .expect("unsupported transport must not wait")
+            .unwrap_err();
+        assert!(
+            error.contains("не предоставляет стандартный канал"),
+            "{error}"
+        );
+        assert_eq!(control.state(), State::Denied);
+        assert_eq!(
+            control.refusal(),
+            Some(ptsr_model::rdp::peripheral::Refusal::Unsupported)
+        );
+
+        // A revoked permit is refused before opening anything.
+        let (control, permit) = smart.allow_once();
+        let (_, catalog) = requested(ptsr_model::rdp::peripheral::Kind::SmartCard);
+        permit.close();
+        let grant = crate::LoginGrant::Peripheral {
+            backend: Arc::new(Backend {
+                catalog,
+                transport: ptsr_model::rdp::peripheral::Support::Available,
+            }),
+            descriptor: smart,
+            permit,
+        };
+        let error = stand
+            .attempt_with(Some(grant))
+            .await
+            .expect("revoked permit must not wait")
+            .unwrap_err();
+        assert!(error.contains("отозвано"), "{error}");
+        assert_eq!(control.state(), State::Closed);
+        assert_eq!(stand.arrivals(), 0);
+    }
+
+    #[tokio::test]
+    async fn consented_smartcard_reaches_connect_with_the_standard_link() {
+        use ptsr_model::rdp::peripheral::State;
+        let stand = Stand::open(true).await;
+        let (smart, catalog) = requested(ptsr_model::rdp::peripheral::Kind::SmartCard);
+        let (control, permit) = smart.allow_once();
+        let grant = crate::LoginGrant::Peripheral {
+            backend: Arc::new(Backend {
+                catalog,
+                transport: ptsr_model::rdp::peripheral::Support::Available,
+            }),
+            descriptor: smart,
+            permit,
+        };
+        let _ = stand.attempt_with(Some(grant)).await;
+        assert_eq!(stand.arrivals(), 1);
+        assert!(matches!(control.state(), State::Closed | State::Denied));
+    }
+
+    struct CountingBackend {
+        inner: Backend,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ptsr_rdp::session::peripheral::PeripheralBackend for CountingBackend {
+        fn supports_scard(&self) -> bool {
+            self.inner.supports_scard()
+        }
+        fn support(
+            &self,
+            kind: ptsr_model::rdp::peripheral::Kind,
+        ) -> ptsr_model::rdp::peripheral::Support {
+            self.inner.support(kind)
+        }
+        fn catalog(&self) -> ptsr_model::rdp::peripheral::Catalog {
+            self.inner.catalog()
+        }
+        fn open(
+            &self,
+            descriptor: &ptsr_model::rdp::peripheral::Descriptor,
+            permit: &ptsr_model::rdp::peripheral::Permit,
+        ) -> Result<ptsr_rdp::session::peripheral::Link, ptsr_model::rdp::peripheral::Refusal>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.open(descriptor, permit)
+        }
+    }
+
+    fn rdpdr_server_announce() -> Vec<u8> {
+        use ptsr_model::rdp::rdpdr::{Pdu, encode};
+        encode(&Pdu::ServerAnnounceRequest {
+            version_major: 1,
+            version_minor: 0x000C,
+            client_id: 0x1234_5678,
+        })
+    }
+
+    fn rdpdr_confirm() -> Vec<u8> {
+        use ptsr_model::rdp::rdpdr::{Pdu, encode};
+        encode(&Pdu::ClientIdConfirm {
+            version_major: 1,
+            version_minor: 0x000C,
+            client_id: 0x1234_5678,
+        })
+    }
+
+    fn rdpdr_server_caps_card() -> Vec<u8> {
+        use ptsr_model::rdp::rdpdr;
+        let mut out = Vec::new();
+        out.extend_from_slice(&rdpdr::COMPONENT_CORE.to_le_bytes());
+        out.extend_from_slice(&rdpdr::PKT_SERVER_CAPABILITY.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44u16.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 36]);
+        out.extend_from_slice(&[5, 0, 8, 0, 1, 0, 0, 0]);
+        out
+    }
+
+    fn scard_request(code: u32, words: &[u32]) -> Vec<u8> {
+        let mut data = vec![0; 32];
+        data[..4].copy_from_slice(&512u32.to_le_bytes());
+        data[8..12].copy_from_slice(&code.to_le_bytes());
+        let size = (words.len() * 4).next_multiple_of(8);
+        let mut out = ((16 + size) as u32).to_le_bytes().to_vec();
+        out.extend([1, 0x10, 8, 0, 0xcc, 0xcc, 0xcc, 0xcc]);
+        out.extend((size as u32).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        for word in words {
+            out.extend(word.to_le_bytes());
+        }
+        out.resize(20 + size, 0);
+        data[4..8].copy_from_slice(&out[..4]);
+        data.extend(&out[4..]);
+        data
+    }
+
+    fn rdpdr_device_control(device_id: u32, completion_id: u32, body: &[u8]) -> Vec<u8> {
+        use ptsr_model::rdp::rdpdr::{Pdu, encode};
+        encode(&Pdu::IoRequest {
+            device_id,
+            file_id: 0,
+            completion_id,
+            major_function: ptsr_model::rdp::rdpdr::IRP_DEVICE_CONTROL,
+            minor_function: 0,
+            body: body.to_vec(),
+        })
+    }
+
+    fn rdpdr_completion(bytes: &[u8]) -> (u32, u32, u32, Vec<u8>) {
+        use ptsr_model::rdp::rdpdr;
+        assert_eq!(bytes[0..2], rdpdr::COMPONENT_CORE.to_le_bytes());
+        assert_eq!(bytes[2..4], rdpdr::PKT_DEVICE_IO_COMPLETION.to_le_bytes());
+        (
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            bytes[16..].to_vec(),
+        )
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    #[test]
+    fn prepared_smartcard_d6_same_name_removal_isolated_between_open_panes() {
+        use ptsr_model::rdp::peripheral::{
+            Catalog, Descriptor, Kind, KindSet, PeripheralPolicy, Permit, Refusal, State, Support,
+        };
+        use ptsr_model::rdp::rdpdr::{Pdu, encode};
+        use ptsr_rdp::session::peripheral::{Link, PeripheralBackend};
+
+        struct Source(u32, Arc<Mutex<Vec<u32>>>);
+        impl ptsr_rdp::session::ReaderSource for Source {
+            fn name(&mut self) -> &str {
+                self.1.lock().unwrap().push(self.0);
+                "PTSR Reader"
+            }
+        }
+        struct Readers {
+            catalog: Mutex<Catalog>,
+            opens: Mutex<Vec<u32>>,
+            reads: Arc<Mutex<Vec<u32>>>,
+        }
+        impl PeripheralBackend for Readers {
+            fn supports_scard(&self) -> bool {
+                true
+            }
+            fn support(&self, _: Kind) -> Support {
+                Support::Available
+            }
+            fn catalog(&self) -> Catalog {
+                self.catalog.lock().unwrap().clone()
+            }
+            fn open(&self, d: &Descriptor, permit: &Permit) -> Result<Link, Refusal> {
+                assert_eq!(permit.descriptor(), d);
+                self.opens.lock().unwrap().push(d.id());
+                Ok(Link::SmartCard(Box::new(Source(
+                    d.id(),
+                    self.reads.clone(),
+                ))))
+            }
+        }
+
+        let first = Descriptor::smart_card(1, "Shared", "PTSR Reader").unwrap();
+        let second = Descriptor::smart_card(2, "Shared", "PTSR Reader").unwrap();
+        let usb = Descriptor::usb(3, "USB", 1, 1, 1).unwrap();
+        let token = Descriptor::token(4, "Token", "Synthetic").unwrap();
+        let readers = Arc::new(Readers {
+            catalog: Mutex::new(Catalog::new(
+                KindSet::all(),
+                vec![first.clone(), second.clone(), usb.clone(), token.clone()],
+            )),
+            opens: Mutex::default(),
+            reads: Arc::default(),
+        });
+        let setup = crate::PeripheralSetup {
+            peripheral: Some(readers.clone()),
+            policy: PeripheralPolicy::allow_all(),
+        };
+        let offers = crate::peripherals::peripheral_offers(&setup);
+        let (halt, _stop) = watch::channel(false);
+        let (bus, _events) = sync_channel::<Event>(16);
+        let lane = |id| Lane {
+            id,
+            lang: Language::En,
+            bus: Bus(bus.clone()),
+            stop: halt.subscribe(),
+            gate: Arc::new(Mutex::new(None)),
+            connected_at: Arc::default(),
+            ready: Arc::new(AtomicBool::new(false)),
+        };
+        for unsupported in [usb, token] {
+            assert_eq!(offers.support(unsupported.kind()), Support::NoTransport);
+            assert!(!offers.offers(&unsupported));
+            let (control, permit) = unsupported.allow_once();
+            assert!(
+                super::prepare_peripheral(&lane(9), readers.clone(), &unsupported, permit).is_err()
+            );
+            assert_eq!(
+                control.snapshot(),
+                (State::Denied, Some(Refusal::Unsupported))
+            );
+        }
+        assert!(readers.opens.lock().unwrap().is_empty());
+        let mut ids = crate::OpeningIds::new(false);
+        let (sender, events) = sync_channel::<Event>(4);
+        let admission_bus = Bus(sender);
+        let mut open = |pane, chosen: &Descriptor| {
+            assert!(offers.offers(chosen));
+            let (control, permit) = chosen.allow_once();
+            let Some(crate::LoginGrant::Peripheral {
+                backend,
+                descriptor,
+                permit,
+            }) = ids
+                .admit_peripheral(pane, &setup, chosen.clone(), permit, &admission_bus, || {
+                    Ok(Language::En)
+                })
+                .unwrap()
+            else {
+                panic!("expected a single peripheral grant");
+            };
+            assert_eq!(&descriptor, chosen);
+            let mut device =
+                super::prepare_peripheral(&lane(pane), backend, &descriptor, permit).unwrap();
+            for frame in [
+                rdpdr_server_announce(),
+                rdpdr_confirm(),
+                rdpdr_server_caps_card(),
+            ] {
+                device.handle_server_frame(&frame).unwrap();
+            }
+            assert_eq!(control.state(), State::Announced);
+            let reply = encode(&Pdu::DeviceReply {
+                device_id: 3,
+                result_code: 0,
+            });
+            device.handle_server_frame(&reply).unwrap();
+            assert_eq!(control.state(), State::Open);
+            let start = rdpdr_device_control(3, 1, &scard_request(0x0009_0014, &[0]));
+            let frames = device.handle_server_frame(&start).unwrap();
+            let (id, cid, status, payload) = rdpdr_completion(&frames[0]);
+            assert_eq!((id, cid, status, u32_at(&payload, 36)), (3, 1, 0, Some(1)));
+            (control, device)
+        };
+        let (a, mut left) = open(11, &first);
+        let (b, mut right) = open(12, &second);
+        assert_eq!(*readers.opens.lock().unwrap(), [1, 2]);
+        *readers.catalog.lock().unwrap() = Catalog::new(KindSet::all(), vec![second.clone()]);
+        let list = rdpdr_device_control(
+            3,
+            2,
+            &scard_request(0x0009_002c, &[4, 0x0002_0000, 0, 0, 0, 128, 4, 1]),
+        );
+        let invalid = ptsr_rdp::session::rdpdr::STATUS_INVALID_HANDLE;
+        let frames = left.handle_server_frame(&list).unwrap();
+        let (id, cid, status, _) = rdpdr_completion(&frames[0]);
+        assert_eq!((id, cid, status), (3, 2, invalid));
+        assert_eq!(a.snapshot(), (State::Closed, Some(Refusal::Unavailable)));
+        assert!(readers.reads.lock().unwrap().is_empty());
+        // A stale selection targeting the other, still open pane must not
+        // publish a terminal state to that pane's receiver.
+        let (stale, permit) = first.allow_once();
+        let duplicate =
+            ids.admit_peripheral(12, &setup, first.clone(), permit, &admission_bus, || {
+                Ok(Language::En)
+            });
+        assert!(matches!(
+            events.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(
+            duplicate
+                .err()
+                .is_some_and(|e| e.to_string().contains("Duplicate tab ID"))
+        );
+        assert_eq!(stale.state(), State::Closed);
+        assert_eq!(b.state(), State::Open);
+        let frames = right.handle_server_frame(&list).unwrap();
+        let (id, cid, status, payload) = rdpdr_completion(&frames[0]);
+        assert_eq!((id, cid, status, u32_at(&payload, 20)), (3, 2, 0, Some(0)));
+        let name: Vec<_> = "PTSR Reader"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(payload[36..].starts_with(&name));
+        assert_eq!(*readers.reads.lock().unwrap(), [2]);
+        *readers.catalog.lock().unwrap() = Catalog::new(KindSet::all(), vec![first, second]);
+        let frames = left.handle_server_frame(&list).unwrap();
+        assert_eq!(rdpdr_completion(&frames[0]).2, invalid);
+        assert_eq!(*readers.opens.lock().unwrap(), [1, 2]);
+        assert_eq!(*readers.reads.lock().unwrap(), [2]);
+        drop(right);
+        assert_eq!(b.snapshot(), (State::Closed, None));
+    }
+
+    #[tokio::test]
+    async fn prepared_smartcard_reaches_open_valid_irp_and_revocation_without_manual_advance() {
+        use ptsr_model::rdp::peripheral::{Kind, PeripheralPolicy, Support};
+        let (smart, catalog) = requested(ptsr_model::rdp::peripheral::Kind::SmartCard);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = CountingBackend {
+            inner: Backend {
+                catalog,
+                transport: ptsr_model::rdp::peripheral::Support::Available,
+            },
+            calls: calls.clone(),
+        };
+        let (halt, _stop) = watch::channel(false);
+        let (bus, _events) = sync_channel::<Event>(16);
+        let lane = Lane {
+            id: 1,
+            lang: Language::Ru,
+            bus: Bus(bus),
+            stop: halt.subscribe(),
+            gate: Arc::new(Mutex::new(None)),
+            connected_at: Arc::default(),
+            ready: Arc::new(AtomicBool::new(false)),
+        };
+        let counting = crate::PeripheralSetup {
+            peripheral: Some(Arc::new(backend)),
+            policy: PeripheralPolicy::allow_all(),
+        };
+        check_reader_roundtrip(&lane, &counting, smart);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Use the same adapters as launch, without starting a store or an OS window.
+        let (rdp, desktop) = crate::peripherals::desktop_adapters(None);
+        assert!(rdp.grant.is_none() && rdp.audio.is_none());
+        let offers = crate::peripherals::peripheral_offers(&desktop);
+        assert_eq!(offers.support(Kind::Usb), Support::NoTransport);
+        assert_eq!(offers.support(Kind::Token), Support::NoTransport);
+        let [reader] = offers.catalog().devices() else {
+            panic!("expected one synthetic reader");
+        };
+        assert_eq!(reader.kind(), Kind::SmartCard);
+        check_reader_roundtrip(&lane, &desktop, reader.clone());
+    }
+
+    fn check_reader_roundtrip(
+        lane: &Lane,
+        setup: &crate::PeripheralSetup,
+        smart: ptsr_model::rdp::peripheral::Descriptor,
+    ) {
+        use ptsr_model::rdp::peripheral::{Refusal, State};
+        let (control, permit) = smart.allow_once();
+        let grant = crate::OpeningIds::new(false)
+            .admit_peripheral(lane.id, setup, smart, permit, &lane.bus, || Ok(lane.lang))
+            .unwrap();
+        let Some(crate::LoginGrant::Peripheral {
+            backend,
+            descriptor,
+            permit,
+        }) = grant
+        else {
+            panic!("missing one-time grant");
+        };
+        let mut device = super::prepare_peripheral(lane, backend, &descriptor, permit)
+            .expect("standard smart-card link");
+        assert_eq!(control.state(), State::Granted);
+
+        let replies = device
+            .handle_server_frame(&rdpdr_server_announce())
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        device.handle_server_frame(&rdpdr_confirm()).unwrap();
+        let replies = device
+            .handle_server_frame(&rdpdr_server_caps_card())
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(control.state(), State::Announced);
+        let replies = device
+            .handle_server_frame(&{
+                use ptsr_model::rdp::rdpdr::{Pdu, encode};
+                encode(&Pdu::DeviceReply {
+                    device_id: 3,
+                    result_code: 0,
+                })
+            })
+            .unwrap();
+        assert!(replies.is_empty());
+        assert_eq!(control.state(), State::Open);
+
+        let start = rdpdr_device_control(3, 1, &scard_request(0x0009_0014, &[0]));
+        let replies = device.handle_server_frame(&start).unwrap();
+        assert_eq!(replies.len(), 1);
+        let (dev, cid, status, payload) = rdpdr_completion(&replies[0]);
+        assert_eq!((dev, cid, status), (3, 1, 0));
+        assert_eq!(u32_at(&payload, 36), Some(1));
+
+        let list = rdpdr_device_control(
+            3,
+            2,
+            &scard_request(0x0009_002c, &[4, 0x0002_0000, 0, 0, 0, 128, 4, 1]),
+        );
+        let replies = device.handle_server_frame(&list).unwrap();
+        let (_, cid, status, payload) = rdpdr_completion(&replies[0]);
+        assert_eq!((cid, status), (2, 0));
+        let name: Vec<u8> = "PTSR Reader\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(&payload[36..36 + name.len()], name);
+
+        control.disconnect();
+        assert_eq!(control.state(), State::Closed);
+        let late = rdpdr_device_control(
+            3,
+            3,
+            &scard_request(0x0009_002c, &[4, 0x0002_0000, 0, 0, 0, 128, 4, 1]),
+        );
+        let replies = device.handle_server_frame(&late).unwrap();
+        let (_, _, status, _) = rdpdr_completion(&replies[0]);
+        assert_eq!(status, ptsr_rdp::session::rdpdr::STATUS_INVALID_HANDLE);
+        assert_eq!(control.refusal(), None::<Refusal>);
     }
 }

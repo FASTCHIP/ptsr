@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp_svc::{SvcClientProcessor, SvcMessage, SvcProcessor};
+use ptsr_model::rdp::peripheral::Refusal;
 use ptsr_model::rdp::rdpdr::{self, DeviceAnnounce, Pdu};
 
 /// Имя канала в GCC Client Network Data: ровно пять значащих байт и NUL.
@@ -1394,6 +1395,13 @@ impl Peripheral {
             Self::Reader(_) => CAP_SMARTCARD_TYPE,
         }
     }
+
+    fn available(&self) -> bool {
+        match self {
+            Self::Printer(_) => true,
+            Self::Reader(reader) => reader.available(),
+        }
+    }
 }
 
 /// Обработчик клиентской стороны `rdpdr`.
@@ -1422,6 +1430,27 @@ impl Rdpdr {
     pub fn reader(source: Box<dyn super::ReaderSource>) -> Self {
         Self::with_devices(None, Some(Peripheral::Reader(Reader::new(source))))
     }
+    /// A smart-card reader bound to one explicitly granted descriptor and its
+    /// one-shot permission. The standard RDPDR SCARD device is announced only
+    /// while consent is live and served only after the server confirms it.
+    pub fn smartcard(
+        descriptor: ptsr_model::rdp::peripheral::Descriptor,
+        permit: ptsr_model::rdp::peripheral::Permit,
+        source: Box<dyn super::ReaderSource>,
+    ) -> Self {
+        if descriptor.kind() != ptsr_model::rdp::peripheral::Kind::SmartCard
+            || permit.descriptor() != &descriptor
+        {
+            permit.deny_with(ptsr_model::rdp::peripheral::Refusal::Mismatch);
+            return Self::with_devices(None, None);
+        }
+        Self::with_devices(
+            None,
+            Some(Peripheral::Reader(Reader::permitted(
+                source, descriptor, permit,
+            ))),
+        )
+    }
     fn with_devices(drive: Option<Drive>, peripheral: Option<Peripheral>) -> Self {
         Self {
             drive: drive.map(Box::new),
@@ -1448,6 +1477,18 @@ impl Rdpdr {
     }
 
     /// Whether the drive channel may serve files: its handshake with the server
+    /// Transport-neutral entry for synthetic in-process session stands and
+    /// tests: feed one server RDPDR PDU and get encoded client replies. The
+    /// live worker still drives the same handler through `SvcProcessor`.
+    pub fn handle_server_frame(&mut self, payload: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let replies = SvcProcessor::process(self, payload).ok()?;
+        let mut out = Vec::with_capacity(replies.len());
+        for message in replies {
+            out.push(message.encode_unframed_pdu().ok()?.to_vec());
+        }
+        Some(out)
+    }
+
     /// finished and the device is announced. Callers must not infer readiness
     /// from the fact that a drive was configured.
     pub fn ready(&self) -> bool {
@@ -1486,7 +1527,8 @@ impl Rdpdr {
 
     /// Общий набор возможностей и по одному на каждое устройство.
     fn capability_response(&self) -> Vec<u8> {
-        let count = 1 + u16::from(self.drive.is_some()) + u16::from(self.peripheral.is_some());
+        let peripheral = self.peripheral.as_ref().filter(|device| device.available());
+        let count = 1 + u16::from(self.drive.is_some()) + u16::from(peripheral.is_some());
         let mut out =
             Vec::with_capacity(8 + usize::from(GENERAL_CAPSET_BODY + count * CAPSET_HEADER_LEN));
         out.extend_from_slice(&rdpdr::COMPONENT_CORE.to_le_bytes());
@@ -1501,7 +1543,7 @@ impl Rdpdr {
         out.extend_from_slice(&1u16.to_le_bytes()); // protocolMajorVersion
         out.extend_from_slice(&0x000Cu16.to_le_bytes()); // protocolMinorVersion (RDP6X)
         let mut io = if self.drive.is_some() { IO_CODE_1 } else { 0 };
-        io |= match self.peripheral {
+        io |= match peripheral {
             Some(Peripheral::Printer(_)) => 0x15, // CREATE, CLOSE and WRITE
             Some(Peripheral::Reader(_)) => 0x80,  // DEVICE_CONTROL
             None => 0,
@@ -1520,22 +1562,26 @@ impl Rdpdr {
         if self.drive.is_some() {
             append(CAP_DRIVE_TYPE, DRIVE_CAPABILITY_VERSION_02);
         }
-        if let Some(device) = &self.peripheral {
+        if let Some(device) = peripheral {
             append(device.capability(), 1);
         }
         out
     }
 
-    fn announce_devices(&self) -> Vec<u8> {
+    fn announce_devices(&mut self) -> Vec<u8> {
         let mut devices = Vec::with_capacity(2);
         if let Some(drive) = self.drive() {
             devices.push(drive.announce());
         }
-        if let Some(device) = &self.peripheral {
-            devices.push(match device {
-                Peripheral::Printer(_) => printer::announce(),
-                Peripheral::Reader(_) => reader::announce(),
-            });
+        if let Some(device) = &mut self.peripheral {
+            match device {
+                Peripheral::Printer(_) => devices.push(printer::announce()),
+                Peripheral::Reader(reader) => {
+                    if reader.announce() {
+                        devices.push(reader::announce());
+                    }
+                }
+            }
         }
         rdpdr::encode(&Pdu::DeviceListAnnounceRequest { devices })
     }
@@ -1648,6 +1694,7 @@ impl SvcProcessor for Rdpdr {
                 version_minor,
                 client_id,
             } => {
+                let restarted = self.state != State::WaitAnnounce;
                 self.state = State::WaitCapabilities;
                 // Повторный announce начинает рукопожатие заново: прежние
                 // подтверждения больше не действуют (`rdpdr_main.c:1804-1806`),
@@ -1660,8 +1707,8 @@ impl SvcProcessor for Rdpdr {
                 }
                 match &mut self.peripheral {
                     Some(Peripheral::Printer(p)) => p.confirm(false),
-                    Some(Peripheral::Reader(reader)) => reader.confirm(false),
-                    None => {}
+                    Some(Peripheral::Reader(reader)) if restarted => reader.reset(),
+                    Some(Peripheral::Reader(_)) | None => {}
                 }
                 out.push(rdpdr::encode(&Pdu::ClientIdConfirm {
                     version_major,
@@ -1686,9 +1733,20 @@ impl SvcProcessor for Rdpdr {
             Pdu::Other { packet_id, body }
                 if packet_id == PKT_SERVER_CAPABILITY && self.state != State::WaitAnnounce =>
             {
-                let required = self.peripheral.as_ref().map(Peripheral::capability);
+                let required = self
+                    .peripheral
+                    .as_ref()
+                    .filter(|device| device.available())
+                    .map(Peripheral::capability);
                 let wait_for_logon = match server_capabilities(&body, required) {
                     CapsCheck::Accepted(wait_for_logon) => wait_for_logon,
+                    CapsCheck::MissingRequired { wait_for_logon, .. } if matches!(&self.peripheral, Some(Peripheral::Reader(reader)) if reader.is_permitted()) =>
+                    {
+                        if let Some(Peripheral::Reader(reader)) = &mut self.peripheral {
+                            reader.refuse(Refusal::ServerDenied);
+                        }
+                        wait_for_logon
+                    }
                     CapsCheck::MissingRequired {
                         wait_for_logon,
                         drive_v2,
@@ -4631,5 +4689,622 @@ mod tests {
             d.read(fresh, &read_body(4, 0)),
             (STATUS_SUCCESS, b"\x00A2\xff".to_vec())
         );
+    }
+
+    struct PermitReader;
+    impl super::super::ReaderSource for PermitReader {
+        fn name(&mut self) -> &str {
+            "PTSR Reader"
+        }
+    }
+
+    struct NamedReader(std::sync::Arc<std::sync::Mutex<&'static str>>);
+    impl super::super::ReaderSource for NamedReader {
+        fn name(&mut self) -> &str {
+            *self.0.lock().expect("name lock")
+        }
+    }
+
+    fn word(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    struct RevokingReader {
+        control: std::sync::Arc<ptsr_model::rdp::peripheral::Control>,
+        revoked: bool,
+    }
+    impl super::super::ReaderSource for RevokingReader {
+        fn name(&mut self) -> &str {
+            if !self.revoked {
+                self.revoked = true;
+                self.control.disconnect();
+            }
+            "PTSR Reader"
+        }
+    }
+
+    fn server_capability_card() -> Vec<u8> {
+        let mut caps = server_capability();
+        caps[4] = 2;
+        caps.extend_from_slice(&[5, 0, 8, 0, 1, 0, 0, 0]);
+        caps
+    }
+
+    fn smart_card_descriptor() -> ptsr_model::rdp::peripheral::Descriptor {
+        ptsr_model::rdp::peripheral::Descriptor::smart_card(2, "PTSR reader", "PTSR Reader")
+            .expect("descriptor")
+    }
+
+    fn announce_devices(replies: &[SvcMessage]) -> Vec<rdpdr::DeviceAnnounce> {
+        replies
+            .iter()
+            .map(bytes)
+            .find_map(|reply| match rdpdr::decode(&reply) {
+                Ok(Pdu::DeviceListAnnounceRequest { devices }) => Some(devices),
+                _ => None,
+            })
+            .expect("device list announce")
+    }
+
+    fn capability_count(replies: &[SvcMessage]) -> Option<u16> {
+        replies
+            .iter()
+            .map(bytes)
+            .find(|reply| reply[2..4] == PKT_CLIENT_CAPABILITY.to_le_bytes())
+            .map(|reply| u16::from_le_bytes([reply[4], reply[5]]))
+    }
+
+    fn scard_request(code: u32, words: &[u32]) -> Vec<u8> {
+        let mut data = vec![0; 32];
+        data[..4].copy_from_slice(&512u32.to_le_bytes());
+        data[8..12].copy_from_slice(&code.to_le_bytes());
+        // Build the same MS-RDPESC reply-shaped request payload the reader tests use.
+        let size = (words.len() * 4).next_multiple_of(8);
+        let mut out = ((16 + size) as u32).to_le_bytes().to_vec();
+        out.extend([1, 0x10, 8, 0, 0xcc, 0xcc, 0xcc, 0xcc]);
+        out.extend((size as u32).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        for word in words {
+            out.extend(word.to_le_bytes());
+        }
+        out.resize(20 + size, 0);
+        data[4..8].copy_from_slice(&out[..4]);
+        data.extend(&out[4..]);
+        data
+    }
+
+    fn scard_start() -> Vec<u8> {
+        scard_request(0x0009_0014, &[0])
+    }
+
+    fn scard_list(id: u32) -> Vec<u8> {
+        scard_request(0x0009_002c, &[4, 0x0002_0000, 0, 0, 0, 128, 4, id])
+    }
+
+    fn irp_device(
+        device_id: u32,
+        major: u32,
+        minor: u32,
+        file_id: u32,
+        completion_id: u32,
+        body: &[u8],
+    ) -> Vec<u8> {
+        rdpdr::encode(&Pdu::IoRequest {
+            device_id,
+            file_id,
+            completion_id,
+            major_function: major,
+            minor_function: minor,
+            body: body.to_vec(),
+        })
+    }
+
+    fn device_reply(handler: &mut Rdpdr, device_id: u32, result_code: u32) -> Vec<SvcMessage> {
+        handler
+            .process(&rdpdr::encode(&Pdu::DeviceReply {
+                device_id,
+                result_code,
+            }))
+            .unwrap()
+    }
+
+    fn scard_completion(replies: &[SvcMessage]) -> (u32, u32, u32, Vec<u8>) {
+        assert_eq!(replies.len(), 1);
+        completion(&replies[0].encode_unframed_pdu().unwrap())
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn smartcard_d6_wrong_instance_never_announced_even_with_identical_name() {
+        use ptsr_model::rdp::peripheral::{Descriptor, Refusal, State};
+        let allowed = Descriptor::smart_card(1, "PTSR reader", "PTSR Reader").unwrap();
+        let (control, permit) = allowed.allow_once();
+        let mut handler = Rdpdr::smartcard(smart_card_descriptor(), permit, Box::new(PermitReader));
+        assert_eq!(control.snapshot(), (State::Denied, Some(Refusal::Mismatch)));
+        handler.process(&server_announce()).unwrap();
+        handler.process(&confirm_id()).unwrap();
+        let replies = handler.process(&server_capability_card()).unwrap();
+        assert!(announce_devices(&replies).is_empty());
+    }
+
+    #[test]
+    fn smartcard_general_bind_tracks_scard_opt_in_through_list() {
+        use super::super::peripheral::{Link, PeripheralBackend, bind};
+        use ptsr_model::rdp::peripheral::{
+            Catalog, Descriptor, Kind, KindSet, Permit, Refusal, State, Support,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        struct CountedReader(Arc<AtomicU32>);
+        impl super::super::ReaderSource for CountedReader {
+            fn name(&mut self) -> &str {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                "PTSR Reader"
+            }
+        }
+        struct Provider {
+            scard: AtomicBool,
+            reads: Arc<AtomicU32>,
+        }
+        impl PeripheralBackend for Provider {
+            fn supports_scard(&self) -> bool {
+                self.scard.load(Ordering::SeqCst)
+            }
+            fn support(&self, _: Kind) -> Support {
+                Support::Available
+            }
+            fn catalog(&self) -> Catalog {
+                Catalog::new(KindSet::all(), vec![smart_card_descriptor()])
+            }
+            fn open(&self, d: &Descriptor, permit: &Permit) -> Result<Link, Refusal> {
+                assert_eq!(permit.descriptor(), d);
+                assert_eq!(d, &smart_card_descriptor());
+                Ok(Link::SmartCard(Box::new(CountedReader(self.reads.clone()))))
+            }
+        }
+        let provider = Arc::new(Provider {
+            scard: AtomicBool::new(true),
+            reads: Arc::default(),
+        });
+        let request = |channel: &mut Rdpdr, cid, body: &[u8]| {
+            let irp = irp_device(reader::DEVICE, rdpdr::IRP_DEVICE_CONTROL, 0, 0, cid, body);
+            let (id, reply, status, data) = scard_completion(&channel.process(&irp).unwrap());
+            assert_eq!((id, reply), (reader::DEVICE, cid));
+            (status, data)
+        };
+        let open = || {
+            let d = smart_card_descriptor();
+            let (control, permit) = d.allow_once();
+            let link = bind(provider.clone(), &d, permit).unwrap();
+            let (d, permit, source) = link.into_smart_card().unwrap();
+            let mut channel = Rdpdr::smartcard(d, permit, source);
+            for frame in [server_announce(), confirm_id(), server_capability_card()] {
+                channel.process(&frame).unwrap();
+            }
+            device_reply(&mut channel, reader::DEVICE, 0);
+            assert_eq!(control.state(), State::Open);
+            let (status, data) = request(&mut channel, 1, &scard_start());
+            assert_eq!((status, word(&data, 36)), (STATUS_SUCCESS, Some(1)));
+            (control, channel)
+        };
+        let list = scard_list(1);
+        let (control, mut channel) = open();
+        let (status, data) = request(&mut channel, 2, &list);
+        assert_eq!((status, word(&data, 20)), (STATUS_SUCCESS, Some(0)));
+        assert!(data[36..].starts_with(&utf16("PTSR Reader")));
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 1);
+        provider.scard.store(false, Ordering::SeqCst);
+        assert_eq!(request(&mut channel, 3, &list).0, STATUS_INVALID_HANDLE);
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            control.snapshot(),
+            (State::Closed, Some(Refusal::Unsupported))
+        );
+        provider.scard.store(true, Ordering::SeqCst);
+        let (_fresh, mut replacement) = open();
+        assert_eq!(request(&mut channel, 4, &list).0, STATUS_INVALID_HANDLE);
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 1);
+        let (status, data) = request(&mut replacement, 2, &list);
+        assert_eq!((status, word(&data, 20)), (STATUS_SUCCESS, Some(0)));
+        assert!(data[36..].starts_with(&utf16("PTSR Reader")));
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 2);
+        let (finished, mut detached) = open();
+        finished.finish();
+        assert_eq!(finished.state(), State::Closed);
+        assert_eq!(request(&mut detached, 2, &list).0, STATUS_INVALID_HANDLE);
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 2);
+        // A live neighbour using the same descriptor must remain unaffected.
+        assert_eq!(request(&mut replacement, 3, &list).0, STATUS_SUCCESS);
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn smartcard_d6_support_loss_and_fresh_consent_are_channel_local() {
+        use super::super::peripheral::{Link, PeripheralBackend, bind_desktop};
+        use ptsr_model::rdp::peripheral::{
+            Catalog, Descriptor, Kind, KindSet, Permit, Refusal, State, Support,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Provider(Mutex<Support>);
+        impl PeripheralBackend for Provider {
+            fn supports_scard(&self) -> bool {
+                true
+            }
+            fn support(&self, _: Kind) -> Support {
+                *self.0.lock().unwrap()
+            }
+            fn catalog(&self) -> Catalog {
+                Catalog::new(KindSet::all(), vec![smart_card_descriptor()])
+            }
+            fn open(&self, d: &Descriptor, permit: &Permit) -> Result<Link, Refusal> {
+                assert_eq!(d, &smart_card_descriptor());
+                assert_eq!(permit.descriptor(), d);
+                Ok(Link::SmartCard(Box::new(PermitReader)))
+            }
+        }
+        let provider = Arc::new(Provider(Mutex::new(Support::Available)));
+        let request = |channel: &mut Rdpdr, cid, body: &[u8]| {
+            let irp = irp_device(reader::DEVICE, rdpdr::IRP_DEVICE_CONTROL, 0, 0, cid, body);
+            let (id, reply, status, data) = scard_completion(&channel.process(&irp).unwrap());
+            assert_eq!((id, reply), (reader::DEVICE, cid));
+            (status, data)
+        };
+        let open = || {
+            let d = smart_card_descriptor();
+            let (control, permit) = d.allow_once();
+            let link = bind_desktop(provider.clone(), &d, permit).unwrap();
+            let (d, permit, source) = link.into_smart_card().unwrap();
+            let mut channel = Rdpdr::smartcard(d, permit, source);
+            for frame in [server_announce(), confirm_id(), server_capability_card()] {
+                channel.process(&frame).unwrap();
+            }
+            device_reply(&mut channel, reader::DEVICE, 0);
+            assert_eq!(control.state(), State::Open);
+            let (status, data) = request(&mut channel, 1, &scard_start());
+            assert_eq!((status, word(&data, 36)), (STATUS_SUCCESS, Some(1)));
+            (control, channel)
+        };
+        let (a, mut left) = open();
+        let (b, mut right) = open();
+        let list = scard_list(1);
+        a.finish();
+        assert_eq!(request(&mut left, 2, &list).0, STATUS_INVALID_HANDLE);
+        let (status, data) = request(&mut right, 2, &list);
+        assert_eq!((status, word(&data, 20)), (STATUS_SUCCESS, Some(0)));
+        assert!(data[36..].starts_with(&utf16("PTSR Reader")));
+        *provider.0.lock().unwrap() = Support::NoTransport;
+        assert_eq!(request(&mut right, 3, &list).0, STATUS_INVALID_HANDLE);
+        assert_eq!(b.snapshot(), (State::Closed, Some(Refusal::Unsupported)));
+        assert_eq!(a.snapshot(), (State::Closed, None));
+        *provider.0.lock().unwrap() = Support::Available;
+        let (fresh, mut channel) = open();
+        assert_eq!(request(&mut right, 4, &list).0, STATUS_INVALID_HANDLE);
+        assert_eq!(request(&mut left, 4, &list).0, STATUS_INVALID_HANDLE);
+        assert_eq!(request(&mut channel, 4, &list).0, STATUS_SUCCESS);
+        *provider.0.lock().unwrap() = Support::PolicyBlocked;
+        assert_eq!(fresh.snapshot(), (State::Closed, Some(Refusal::Policy)));
+        assert_eq!(request(&mut channel, 5, &list).0, STATUS_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn smartcard_permit_drives_announcement_open_irp_and_restart() {
+        use ptsr_model::rdp::peripheral::State;
+        let descriptor = smart_card_descriptor();
+        let (control, permit) = descriptor.allow_once();
+        let mut handler = Rdpdr::smartcard(descriptor, permit, Box::new(PermitReader));
+        handler.process(&server_announce()).unwrap();
+        assert_eq!(control.state(), State::Granted);
+        handler.process(&confirm_id()).unwrap();
+        let replies = handler.process(&server_capability_card()).unwrap();
+        assert_eq!(capability_count(&replies), Some(2));
+        assert_eq!(announce_devices(&replies), vec![reader::announce()]);
+        assert!(handler.ready());
+        assert_eq!(control.state(), State::Announced);
+
+        // The server has not confirmed the device yet: the addressed reader
+        // IRP must fail instead of reaching the default dispatch.
+        let request = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            9,
+            &scard_start(),
+        );
+        let (device, _, status, _) = scard_completion(&handler.process(&request).unwrap());
+        assert_eq!(device, reader::DEVICE);
+        assert_eq!(status, STATUS_INVALID_HANDLE);
+
+        device_reply(&mut handler, reader::DEVICE, 0);
+        assert_eq!(control.state(), State::Open);
+        // Valid ESTABLISH and LIST_W through the real multiplexer and device id.
+        let start = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            10,
+            &scard_start(),
+        );
+        let (device, completion_id, status, payload) =
+            scard_completion(&handler.process(&start).unwrap());
+        assert_eq!(
+            (device, completion_id, status),
+            (reader::DEVICE, 10, STATUS_SUCCESS)
+        );
+        assert_eq!(word(&payload, 36), Some(1));
+        // A replay cannot invalidate an established context or reverse acceptance.
+        device_reply(&mut handler, reader::DEVICE, 0);
+        assert_eq!(control.state(), State::Open);
+        let list = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            11,
+            &scard_list(1),
+        );
+        let (device, _, status, payload) = scard_completion(&handler.process(&list).unwrap());
+        assert_eq!((device, status), (reader::DEVICE, STATUS_SUCCESS));
+        assert_eq!(
+            &payload[36..36 + utf16("PTSR Reader").len()],
+            utf16("PTSR Reader")
+        );
+
+        device_reply(&mut handler, reader::DEVICE, 1);
+        assert_eq!(control.state(), State::Open);
+        assert_eq!(
+            scard_completion(&handler.process(&list).unwrap()).2,
+            STATUS_SUCCESS
+        );
+
+        // A repeated announce starts a new channel session and revokes consent.
+        let replies = handler.process(&server_announce()).unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(control.state(), State::Closed);
+        let replies = handler.process(&confirm_id()).unwrap();
+        assert!(replies.is_empty());
+        let replies = handler.process(&server_capability_card()).unwrap();
+        assert_eq!(capability_count(&replies), Some(1));
+        assert!(announce_devices(&replies).is_empty());
+        let after = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            12,
+            &scard_list(1),
+        );
+        let (device, _, status, _) = scard_completion(&handler.process(&after).unwrap());
+        assert_eq!((device, status), (reader::DEVICE, STATUS_INVALID_HANDLE));
+    }
+
+    #[test]
+    fn smartcard_missing_server_scard_capability_is_a_visible_refusal() {
+        use ptsr_model::rdp::peripheral::{Refusal, State};
+        let descriptor = smart_card_descriptor();
+        let (control, permit) = descriptor.allow_once();
+        let mut handler = Rdpdr::smartcard(descriptor, permit, Box::new(PermitReader));
+        handler.process(&server_announce()).unwrap();
+        handler.process(&confirm_id()).unwrap();
+        // Correct general capabilities, but no SCARD capability set at all.
+        let replies = handler.process(&server_capability()).unwrap();
+        assert_eq!(capability_count(&replies), Some(1));
+        assert!(announce_devices(&replies).is_empty());
+        assert_eq!(control.state(), State::Denied);
+        assert_eq!(control.refusal(), Some(Refusal::ServerDenied));
+        assert!(
+            handler.ready(),
+            "handshake continues without the refused device"
+        );
+        let request = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            13,
+            &scard_start(),
+        );
+        let (_, _, status, _) = scard_completion(&handler.process(&request).unwrap());
+        assert_eq!(status, STATUS_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn smartcard_revoked_before_announce_and_reply_failure_deny_real_irps() {
+        use ptsr_model::rdp::peripheral::{Refusal, State};
+        let descriptor = smart_card_descriptor();
+        let (control, permit) = descriptor.allow_once();
+        control.disconnect();
+        let mut handler = Rdpdr::smartcard(descriptor.clone(), permit, Box::new(PermitReader));
+        handler.process(&server_announce()).unwrap();
+        handler.process(&confirm_id()).unwrap();
+        let replies = handler.process(&server_capability_card()).unwrap();
+        assert_eq!(capability_count(&replies), Some(1));
+        assert!(announce_devices(&replies).is_empty());
+        assert_eq!(control.state(), State::Closed);
+
+        let (control, permit) = descriptor.allow_once();
+        let mut denied = Rdpdr::smartcard(descriptor, permit, Box::new(PermitReader));
+        denied.process(&server_announce()).unwrap();
+        denied.process(&confirm_id()).unwrap();
+        let replies = denied.process(&server_capability_card()).unwrap();
+        assert_eq!(announce_devices(&replies).len(), 1);
+        assert_eq!(control.state(), State::Announced);
+        device_reply(&mut denied, reader::DEVICE, STATUS_ACCESS_DENIED);
+        device_reply(&mut denied, reader::DEVICE, 0);
+        assert_eq!(control.state(), State::Denied);
+        assert_eq!(control.refusal(), Some(Refusal::ServerDenied));
+        let request = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            14,
+            &scard_start(),
+        );
+        let (device, _, status, _) = scard_completion(&denied.process(&request).unwrap());
+        assert_eq!((device, status), (reader::DEVICE, STATUS_INVALID_HANDLE));
+    }
+
+    #[test]
+    fn smartcard_reader_replacement_ends_context_and_requires_new_consent() {
+        use ptsr_model::rdp::peripheral::{Refusal, State};
+        let descriptor = smart_card_descriptor();
+        let (control, permit) = descriptor.allow_once();
+        let name = std::sync::Arc::new(std::sync::Mutex::new("PTSR Reader"));
+        let mut handler = Rdpdr::smartcard(descriptor, permit, Box::new(NamedReader(name.clone())));
+        handler.process(&server_announce()).unwrap();
+        handler.process(&confirm_id()).unwrap();
+        handler.process(&server_capability_card()).unwrap();
+        device_reply(&mut handler, reader::DEVICE, 0);
+        let start = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            15,
+            &scard_start(),
+        );
+        let (_, _, status, payload) = scard_completion(&handler.process(&start).unwrap());
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(word(&payload, 36), Some(1));
+
+        // The adapter now reports another reader while the context is open.
+        *name.lock().unwrap() = "Other Reader";
+        let list = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            16,
+            &scard_list(1),
+        );
+        let (_, _, status, payload) = scard_completion(&handler.process(&list).unwrap());
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(word(&payload, 20), Some(0x8010_0003));
+        assert_eq!(control.state(), State::Denied);
+        assert_eq!(control.refusal(), Some(Refusal::Mismatch));
+        // Returning to the old name cannot revive the closed context.
+        *name.lock().unwrap() = "PTSR Reader";
+        let again = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            17,
+            &scard_list(1),
+        );
+        let (_, _, status, _) = scard_completion(&handler.process(&again).unwrap());
+        assert_eq!(status, STATUS_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn smartcard_revocation_during_name_discards_the_late_list_result() {
+        use ptsr_model::rdp::peripheral::State;
+        let descriptor = smart_card_descriptor();
+        let (control, permit) = descriptor.allow_once();
+        let control = std::sync::Arc::new(control);
+        let mut handler = Rdpdr::smartcard(
+            descriptor,
+            permit,
+            Box::new(RevokingReader {
+                control: control.clone(),
+                revoked: false,
+            }),
+        );
+        handler.process(&server_announce()).unwrap();
+        handler.process(&confirm_id()).unwrap();
+        handler.process(&server_capability_card()).unwrap();
+        device_reply(&mut handler, reader::DEVICE, 0);
+        let start = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            18,
+            &scard_start(),
+        );
+        assert_eq!(
+            scard_completion(&handler.process(&start).unwrap()).2,
+            STATUS_SUCCESS
+        );
+        // The adapter revokes consent from inside name(); the late LIST_W must
+        // be discarded and the context must stay closed.
+        let list = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            19,
+            &scard_list(1),
+        );
+        let (_, _, status, payload) = scard_completion(&handler.process(&list).unwrap());
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(word(&payload, 20), Some(0x8010_0003));
+        assert_eq!(control.state(), State::Closed);
+        let again = irp_device(
+            reader::DEVICE,
+            rdpdr::IRP_DEVICE_CONTROL,
+            0,
+            0,
+            20,
+            &scard_list(1),
+        );
+        let (_, _, status, _) = scard_completion(&handler.process(&again).unwrap());
+        assert_eq!(status, STATUS_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn neighboring_printer_still_serves_a_synthetic_job_without_output() {
+        use std::sync::{Arc, Mutex};
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl super::super::PrintSink for Sink {
+            fn accept(&mut self, job: &[u8]) -> bool {
+                self.0.lock().unwrap().extend_from_slice(job);
+                true
+            }
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut handler = Rdpdr::printer(Box::new(Sink(captured.clone())));
+        handler.process(&server_announce()).unwrap();
+        handler.process(&confirm_id()).unwrap();
+        let mut caps = server_capability();
+        caps[4] = 2;
+        caps.extend_from_slice(&[2, 0, 8, 0, 1, 0, 0, 0]);
+        let replies = handler.process(&caps).unwrap();
+        assert_eq!(announce_devices(&replies), vec![printer::announce()]);
+        device_reply(&mut handler, printer::DEVICE, 0);
+        let create = irp_device(
+            printer::DEVICE,
+            rdpdr::IRP_CREATE,
+            0,
+            0,
+            21,
+            &create_request("", GENERIC_WRITE, FILE_OPEN),
+        );
+        let (device, _, status, _) = scard_completion(&handler.process(&create).unwrap());
+        assert_eq!((device, status), (printer::DEVICE, STATUS_SUCCESS));
+        let mut write = vec![0u8; 32];
+        write[..4].copy_from_slice(&5u32.to_le_bytes());
+        write.extend_from_slice(b"hello");
+        let irp = irp_device(printer::DEVICE, rdpdr::IRP_WRITE, 0, 1, 22, &write);
+        assert_eq!(
+            scard_completion(&handler.process(&irp).unwrap()).2,
+            STATUS_SUCCESS
+        );
+        let close = irp_device(printer::DEVICE, rdpdr::IRP_CLOSE, 0, 1, 23, &[0u8; 32]);
+        assert_eq!(
+            scard_completion(&handler.process(&close).unwrap()).2,
+            STATUS_SUCCESS
+        );
+        assert_eq!(&captured.lock().unwrap()[..], b"hello");
     }
 }

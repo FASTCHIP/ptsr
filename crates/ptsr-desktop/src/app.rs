@@ -8,6 +8,7 @@ mod mux;
 #[cfg(test)]
 mod mux_tests;
 mod pane_ui;
+mod peripherals;
 #[cfg(test)]
 mod print_tests;
 pub mod rdp_delivery;
@@ -322,6 +323,14 @@ impl PtsrApp {
     /// Render a frame into an egui root UI (also usable by renderer-independent tests).
     pub fn show(&mut self, ui: &mut Ui) {
         self.ws.poll();
+        // Check withdrawal on background panes too, even without reader requests.
+        for tab in &self.ws.tabs {
+            if let crate::state::Content::Desktop(view) = &tab.content
+                && let Some(control) = &view.device
+            {
+                control.snapshot();
+            }
+        }
         self.poll_audio_devices(ui.ctx());
         // A discarded layout may have painted a tab that this pass hides.
         if ui.ctx().current_pass_index() > 0 {
@@ -1114,6 +1123,22 @@ impl PtsrApp {
                 selected: [self.audio_scan.is_none().then_some(0); 2],
                 playback: false,
                 capture: false,
+            });
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t("RDP: периферия…", "RDP: peripherals…")),
+                )
+                .clicked()
+        {
+            ui.close();
+            let profile = target.clone();
+            self.ws.refresh_peripheral_offers();
+            self.dialog = Some(Dialog::Peripheral {
+                profile,
+                selected: None,
             });
         }
         if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)

@@ -310,6 +310,9 @@ impl PtsrApp {
                 crate::rdp_view::PrintControl::Revoke => revoke_print = true,
                 crate::rdp_view::PrintControl::None => {}
             }
+            if let Some(control) = &desktop.device {
+                super::peripherals::status(ui, lang, pane, control, blocked);
+            }
             if connected {
                 if let Some(requested) = desktop.reader_requested.upgrade() {
                     ui.small(if requested.load(std::sync::atomic::Ordering::Relaxed) {

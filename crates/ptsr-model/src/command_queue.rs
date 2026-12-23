@@ -97,6 +97,7 @@ pub fn opening(c: &Command) -> Option<PaneId> {
         | Command::ConnectChecked { pane, .. }
         | Command::ConnectPrintOnce { pane, .. }
         | Command::ConnectRdpRestricted { pane, .. }
+        | Command::ConnectPeripheralOnce { pane, .. }
         | Command::ConnectReaderOnce { pane, .. }
         | Command::ConnectToneOnce { pane, .. }
         | Command::ConnectDuplexOnce { pane, .. }

@@ -1,5 +1,6 @@
 //! A single virtual reader, with no card. No PC/SC, device lookup or card operations.
 use super::rdpdr::{STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+use ptsr_model::rdp::peripheral::{Descriptor, Kind, Permit, Refusal, State};
 use ptsr_model::rdp::rdpdr::{self, DeviceAnnounce};
 
 pub(super) const DEVICE: u32 = 3;
@@ -30,6 +31,9 @@ pub(super) struct Reader {
     confirmed: bool,
     last: u32,
     live: Option<u32>,
+    /// Present only for a descriptor explicitly granted for this attempt.
+    permit: Option<Permit>,
+    descriptor: Option<Descriptor>,
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
@@ -58,16 +62,101 @@ impl Reader {
             confirmed: false,
             last: 0,
             live: None,
+            permit: None,
+            descriptor: None,
         }
     }
+    /// A reader that exists only while its one-shot descriptor permission is
+    /// live. The caller has already checked that the descriptor is smart-card
+    /// and that the link matches it.
+    pub(super) fn permitted(
+        source: Box<dyn ReaderSource>,
+        descriptor: Descriptor,
+        permit: Permit,
+    ) -> Self {
+        debug_assert_eq!(descriptor.kind(), Kind::SmartCard);
+        Self {
+            source,
+            confirmed: false,
+            last: 0,
+            live: None,
+            permit: Some(permit),
+            descriptor: Some(descriptor),
+        }
+    }
+    /// Whether the reader may still be offered to the server: a legacy reader
+    /// has no permission, a permitted one is live until denied or revoked.
+    pub(super) fn available(&self) -> bool {
+        match &self.permit {
+            Some(permit) => matches!(
+                permit.state(),
+                State::Granted | State::Announced | State::Open
+            ),
+            None => true,
+        }
+    }
+    /// Moves a permitted reader from `Granted` to `Announced` for the device
+    /// list. False means consent was revoked before the announcement.
+    pub(super) fn announce(&mut self) -> bool {
+        match &self.permit {
+            Some(permit) => permit.advance(State::Granted),
+            None => true,
+        }
+    }
+    /// A legacy reader is ready after DeviceReply; a permitted one only after
+    /// the server accepted the announcement and moved the permit to `Open`.
+    pub(super) fn ready(&self) -> bool {
+        self.confirmed
+            && match &self.permit {
+                Some(permit) => permit.state() == State::Open,
+                None => true,
+            }
+    }
     pub(super) fn confirm(&mut self, accepted: bool) {
-        self.confirmed = accepted;
-        if !accepted {
+        if let Some(permit) = &self.permit {
+            if permit.state() != State::Announced {
+                return;
+            }
+            self.confirmed = if accepted {
+                permit.advance(State::Announced)
+            } else {
+                permit.deny_with(Refusal::ServerDenied);
+                false
+            };
+        } else {
+            self.confirmed = accepted;
+        }
+        if !self.confirmed {
             self.live = None;
         }
     }
+    pub(super) fn is_permitted(&self) -> bool {
+        self.permit.is_some()
+    }
+    /// Ends the context and records a visible refusal. Used when the adapter
+    /// replaces its reader, fails, or the server omits the SCARD capability.
+    pub(super) fn refuse(&mut self, refusal: Refusal) {
+        self.confirmed = false;
+        self.live = None;
+        if let Some(permit) = &self.permit {
+            permit.deny_with(refusal);
+        }
+    }
+    fn invalid_handle(&self) -> Vec<u8> {
+        reply(&[SCARD_E_INVALID_HANDLE, 0, 0], &[])
+    }
+    /// A repeated server announce starts a new channel session. A permission
+    /// from the previous session is revoked, never reused.
+    pub(super) fn reset(&mut self) {
+        self.confirmed = false;
+        self.live = None;
+        if let Some(permit) = &self.permit {
+            permit.close();
+        }
+    }
     pub(super) fn service(&mut self, minor: u32, file: u32, body: &[u8]) -> (u32, Vec<u8>) {
-        if !self.confirmed {
+        if !self.ready() {
+            self.live = None;
             return (STATUS_INVALID_HANDLE, vec![0; 4]);
         }
         if minor == 0
@@ -122,12 +211,35 @@ impl Reader {
             return Some(reply(&[SCARD_E_INVALID_HANDLE, 0, 0], &[]));
         }
         let limit = word(obj, 20)? as usize;
-        let name = self.source.name();
+        // Copy the adapter answer so a revocation racing with `name()` can be
+        // checked before any successful response is produced.
+        let name = self.source.name().to_owned();
+        let permitted = self.permit.is_some();
+        if !self.ready() {
+            self.live = None;
+            return Some(self.invalid_handle());
+        }
+        if let Some(descriptor) = &self.descriptor
+            && descriptor.reader_name() != Some(name.as_str())
+        {
+            // The adapter replaced or removed the allowed reader: end the
+            // context and require a new selection, never serve another device.
+            self.refuse(Refusal::Mismatch);
+            return Some(self.invalid_handle());
+        }
         if name.is_empty() || name.len() > 378 || name.contains('\0') {
+            if permitted {
+                self.refuse(Refusal::AdapterError);
+                return Some(self.invalid_handle());
+            }
             return None;
         }
         let units = name.encode_utf16().count() + 2;
         if units > 128 {
+            if permitted {
+                self.refuse(Refusal::AdapterError);
+                return Some(self.invalid_handle());
+            }
             return None;
         }
         if units > limit || (32 + 2 * units).next_multiple_of(8) > capacity {
@@ -138,6 +250,12 @@ impl Reader {
             .chain([0, 0])
             .flat_map(u16::to_le_bytes)
             .collect();
+        // A revocation that happened while the adapter was computing the name
+        // discards this late result and ends the context.
+        if !self.ready() {
+            self.live = None;
+            return Some(self.invalid_handle());
+        }
         let n = bytes.len() as u32;
         Some(reply(&[0, n, REFERENT, n], &bytes))
     }
@@ -164,6 +282,33 @@ mod tests {
     fn list(id: u32) -> Vec<u8> {
         request(LIST_W, &[4, REFERENT, 0, 0, 0, 128, 4, id])
     }
+    #[test]
+    fn d6_reader_max_utf16_preserves_exact_name_and_both_terminators() {
+        struct Name(String);
+        impl ReaderSource for Name {
+            fn name(&mut self) -> &str {
+                &self.0
+            }
+        }
+        let name = "😀".repeat(63);
+        let mut reader = Reader::new(Box::new(Name(name.clone())));
+        reader.confirm(true);
+        assert_eq!(
+            word(&reader.service(0, 0, &request(ESTABLISH, &[0])).1, 36),
+            Some(1)
+        );
+        let (status, data) = reader.service(0, 0, &list(1));
+        assert_eq!(status, STATUS_SUCCESS);
+        let expected: Vec<_> = name
+            .encode_utf16()
+            .chain([0, 0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(word(&data, 20), Some(0));
+        assert_eq!(word(&data, 24), Some(256));
+        assert_eq!(&data[36..36 + 256], expected.as_slice());
+    }
+
     #[test]
     fn reader_restart_and_release_invalidate_without_reuse() {
         let mut r = Reader::new(Box::new(Label("A")));
@@ -214,5 +359,82 @@ mod tests {
         r.source = Box::new(Label("A\0B"));
         assert!(r.control(&list(1)).is_none());
         assert_eq!(r.live, Some(1));
+    }
+
+    fn descriptor(reader: &str) -> Descriptor {
+        Descriptor::smart_card(7, "Card reader", reader).expect("valid descriptor")
+    }
+
+    #[test]
+    fn permitted_reader_serves_only_while_consent_is_open() {
+        let descriptor = descriptor("A");
+        let (control, permit) = descriptor.allow_once();
+        let mut r = Reader::permitted(Box::new(Label("A")), descriptor, permit);
+        let start = request(ESTABLISH, &[0]);
+        assert!(r.available());
+        assert!(!r.ready());
+        assert_eq!(r.service(0, 0, &start).0, STATUS_INVALID_HANDLE);
+        assert!(r.announce());
+        assert_eq!(control.state(), State::Announced);
+        // Announced is not Open: the server has not confirmed the device yet.
+        assert!(!r.ready());
+        assert_eq!(r.service(0, 0, &start).0, STATUS_INVALID_HANDLE);
+        r.confirm(true);
+        assert!(r.ready());
+        assert_eq!(control.state(), State::Open);
+        let (status, _) = r.service(0, 0, &start);
+        assert_eq!(status, STATUS_SUCCESS);
+        let (status, reply) = r.service(0, 0, &list(1));
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(&reply[36..42], b"A\0\0\0\0\0");
+        // A different adapter name than the allowed descriptor fails closed,
+        // ends the context and records the adapter replacement.
+        r.source = Box::new(Label("B"));
+        let (status, reply) = r.service(0, 0, &list(1));
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(word(&reply, 20), Some(SCARD_E_INVALID_HANDLE));
+        assert_eq!(control.state(), State::Denied);
+        assert_eq!(control.refusal(), Some(Refusal::Mismatch));
+        assert_eq!(r.live, None);
+        // Returning to the old name cannot revive the context without a new consent.
+        r.source = Box::new(Label("A"));
+        assert_eq!(r.service(0, 0, &list(1)).0, STATUS_INVALID_HANDLE);
+        assert_eq!(r.live, None);
+        control.disconnect();
+        assert_eq!(control.state(), State::Closed);
+        assert!(!r.available());
+        assert!(!r.ready());
+        assert_eq!(r.service(0, 0, &start).0, STATUS_INVALID_HANDLE);
+        assert!(!r.announce());
+    }
+
+    #[test]
+    fn permitted_reader_revoked_before_announce_and_reset_never_reuses_consent() {
+        let descriptor = descriptor("A");
+        let (control, permit) = descriptor.allow_once();
+        let mut revoked = Reader::permitted(Box::new(Label("A")), descriptor.clone(), permit);
+        control.disconnect();
+        assert!(!revoked.available());
+        assert!(!revoked.announce());
+        assert_eq!(revoked.service(0, 0, &list(1)).0, STATUS_INVALID_HANDLE);
+
+        let (control, permit) = descriptor.allow_once();
+        let mut denied = Reader::permitted(Box::new(Label("A")), descriptor.clone(), permit);
+        assert!(denied.announce());
+        denied.confirm(false);
+        assert_eq!(control.state(), State::Denied);
+        assert!(!denied.ready());
+        assert_eq!(denied.service(0, 0, &list(1)).0, STATUS_INVALID_HANDLE);
+
+        let (control, permit) = descriptor.allow_once();
+        let mut restarted = Reader::permitted(Box::new(Label("A")), descriptor, permit);
+        assert!(restarted.announce());
+        restarted.confirm(true);
+        assert_eq!(control.state(), State::Open);
+        restarted.reset();
+        assert_eq!(control.state(), State::Closed);
+        assert!(!restarted.available());
+        assert!(!restarted.ready());
+        assert!(!restarted.announce());
     }
 }

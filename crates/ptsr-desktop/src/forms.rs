@@ -1501,6 +1501,10 @@ pub(crate) enum Dialog {
         pane: ptsr_model::PaneId,
         selection: crate::print::Selection,
     },
+    Peripheral {
+        profile: ProfileMeta,
+        selected: Option<ptsr_model::rdp::peripheral::Descriptor>,
+    },
     SavePrint {
         pane: ptsr_model::PaneId,
         selection: crate::picker::Selection,

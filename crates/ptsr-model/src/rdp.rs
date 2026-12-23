@@ -3,6 +3,7 @@ pub mod audio;
 pub mod clipboard;
 pub mod file;
 pub mod metrics;
+pub mod peripheral;
 pub mod rdpdr;
 pub mod reconnect;
 use std::sync::{Arc, Mutex, mpsc};
