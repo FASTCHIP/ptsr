@@ -21,6 +21,7 @@ default = ["desktop"]
 desktop = ["dep:ptsr-desktop"]
 
 [dependencies]
+ironrdp-mstsgu = {version = "=0.1.2", default-features = false, features = ["rustls"]}
 anyhow = "=1.0.105"
 # Same pinned version the desktop crate already uses; only the app's own binary
 # touches the OS clipboard, never a test.

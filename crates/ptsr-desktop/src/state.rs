@@ -538,6 +538,25 @@ pub(crate) enum Challenge {
         port: u16,
         fingerprint: String,
     },
+    GatewayTrust {
+        pane: PaneId,
+        request: u64,
+        host: String,
+        port: u16,
+        fingerprint: String,
+        name_mismatch: Option<bool>,
+    },
+    GatewayPassword {
+        pane: PaneId,
+        request: u64,
+        label: String,
+    },
+    GatewayLogin {
+        pane: PaneId,
+        request: u64,
+        host: String,
+        port: u16,
+    },
     Password {
         pane: PaneId,
         label: String,
@@ -546,9 +565,12 @@ pub(crate) enum Challenge {
 impl Challenge {
     pub fn pane(&self) -> PaneId {
         match self {
-            Self::Jump { pane, .. } | Self::Trust { pane, .. } | Self::Password { pane, .. } => {
-                *pane
-            }
+            Self::Jump { pane, .. }
+            | Self::Trust { pane, .. }
+            | Self::GatewayLogin { pane, .. }
+            | Self::GatewayPassword { pane, .. }
+            | Self::GatewayTrust { pane, .. }
+            | Self::Password { pane, .. } => *pane,
         }
     }
 }
@@ -804,6 +826,9 @@ impl Workspace {
         let auth = match &command {
             Command::AnswerJump { pane, .. }
             | Command::AnswerTrust { pane, .. }
+            | Command::AnswerGatewayLogin { pane, .. }
+            | Command::AnswerGatewayPassword { pane, .. }
+            | Command::AnswerGatewayTrust { pane, .. }
             | Command::AnswerPassword { pane, .. }
             | Command::AnswerInteractive { pane, .. }
             | Command::AnswerKeyFile { pane, .. } => Some(*pane),

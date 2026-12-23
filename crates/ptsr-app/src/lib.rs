@@ -1179,6 +1179,35 @@ impl Controller {
                     accept,
                 },
             ),
+            Command::AnswerGatewayPassword {
+                pane,
+                request,
+                answer: input,
+            } => answer(
+                &self.route(pane)?.gate,
+                Reply::GatewayPassword(request, input),
+            ),
+            Command::AnswerGatewayLogin {
+                pane,
+                request,
+                accept,
+            } => answer(
+                &self.route(pane)?.gate,
+                Reply::GatewayLogin { request, accept },
+            ),
+            Command::AnswerGatewayTrust {
+                pane,
+                request,
+                fingerprint,
+                accept,
+            } => answer(
+                &self.route(pane)?.gate,
+                Reply::GatewayTrust {
+                    request,
+                    fingerprint,
+                    accept,
+                },
+            ),
             Command::AnswerPassword {
                 pane,
                 answer: secret,

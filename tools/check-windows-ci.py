@@ -332,7 +332,7 @@ def check(out, offline):
     prep = (sys.executable, '-I', '-B', ROOT / 'tools/prepare-rdp-deps.py')
     run('prepare', *prep, *([] if offline else ['--download']))
     verified = run('verify', *prep, '--check')
-    require(json.loads(verified.read_bytes())['verified_packages'] == 7, 'patch set mismatch')
+    require(json.loads(verified.read_bytes())['verified_packages'] == 8, 'patch set mismatch')
     identity = runpy.run_path(str(Path(__file__).with_name('ci-desktop.py')))
     before = identity['source_id'](ROOT)
     sources = identity['report_sources'](ROOT)

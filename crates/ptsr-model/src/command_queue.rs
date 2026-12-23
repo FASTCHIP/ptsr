@@ -113,6 +113,9 @@ fn target(c: &Command) -> Option<PaneId> {
         Command::PlayMacro { pane, .. }
         | Command::AnswerJump { pane, .. }
         | Command::AnswerTrust { pane, .. }
+        | Command::AnswerGatewayLogin { pane, .. }
+        | Command::AnswerGatewayPassword { pane, .. }
+        | Command::AnswerGatewayTrust { pane, .. }
         | Command::AnswerPassword { pane, .. }
         | Command::AnswerInteractive { pane, .. }
         | Command::AnswerKeyFile { pane, .. }

@@ -3968,3 +3968,106 @@ fn security_center_revokes_saved_permissions_in_both_languages() {
         ));
     }
 }
+
+#[test]
+fn gateway_sign_in_route_is_not_an_inspected_certificate() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    let pin = format!("RD Gateway SHA256:{}", "ab".repeat(32));
+    tx.send(Event::GatewayTrust {
+        pane,
+        request: 41,
+        host: "RD Gateway edge.invalid:443 → node.invalid".into(),
+        port: 3389,
+        fingerprint: pin.clone(),
+        name_mismatch: None,
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let prompt = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&prompt, "Сертификат шлюза ещё не проверен"));
+    assert!(has_text(&prompt, "edge.invalid:443 → node.invalid:3389"));
+    assert!(!has_text(&prompt, "Доверие закрепляет"));
+    assert!(cmd.try_recv().is_err());
+    click_at(&mut app, &ctx, 0.3, label(&prompt, "Проверить шлюз"));
+    assert!(
+        matches!(cmd.try_recv().unwrap(), Command::AnswerGatewayTrust {
+        pane: p, request: 41, fingerprint, accept: true,
+    } if p == pane && fingerprint == pin)
+    );
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn gateway_sign_in_target_retains_warning_and_can_be_declined() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    let pin = format!("SHA256:{}", "ab".repeat(32));
+    tx.send(Event::GatewayTrust {
+        pane,
+        request: 43,
+        host: "node.invalid".into(),
+        port: 3389,
+        fingerprint: pin.clone(),
+        name_mismatch: Some(true),
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let prompt = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&prompt, "Проверка сертификата RDP"));
+    assert!(has_text(&prompt, "IP не указан в сертификате"));
+    assert!(has_text(&prompt, "node.invalid:3389"));
+    assert!(cmd.try_recv().is_err());
+    click_at(&mut app, &ctx, 0.3, label(&prompt, "Отмена"));
+    assert!(
+        matches!(cmd.try_recv().unwrap(), Command::AnswerGatewayTrust {
+        pane: p, request: 43, fingerprint, accept: false,
+    } if p == pane && fingerprint == pin)
+    );
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn gateway_sign_in_consent_is_separate_and_answers_explicitly() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    tx.send(Event::State {
+        pane,
+        stage: Stage::Connecting,
+        message: "RD Gateway: требуется отдельное подтверждение входа на шлюз…".into(),
+    })
+    .unwrap();
+    tx.send(Event::GatewayLogin {
+        pane,
+        request: 42,
+        host: "gw.invalid".into(),
+        port: 443,
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let prompt = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&prompt, "Авторизация на RD Gateway"));
+    assert!(has_text(&prompt, "gw.invalid:443"));
+    assert!(has_text(
+        &prompt,
+        "Имя и отпечаток шлюза подтверждены провайдером и сверены с маршрутом"
+    ));
+    assert!(!has_text(&prompt, "Одноразовый запрос пароля"));
+    assert!(cmd.try_recv().is_err());
+    click_at(&mut app, &ctx, 0.3, label(&prompt, "Войти на шлюз"));
+    assert!(matches!(
+        cmd.try_recv().unwrap(),
+        Command::AnswerGatewayLogin {
+            pane: p,
+            request: 42,
+            accept: true
+        } if p == pane
+    ));
+    assert!(cmd.try_recv().is_err());
+}

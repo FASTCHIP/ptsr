@@ -419,6 +419,7 @@ pub(crate) struct ProfileForm {
     tags_text: String,
     original: Option<(String, u16, String, Protocol)>,
     original_gateway: Option<Box<ptsr_model::GatewayRef>>,
+    original_rd_gateway: Option<Box<ptsr_model::rdp::gateway::Gateway>>,
     mode: PasswordMode,
     account: Option<String>,
     password: Box<Secret>,
@@ -500,6 +501,7 @@ impl ProfileForm {
             export: Default::default(),
             import: Default::default(),
             original_gateway: draft.gateway.clone(),
+            original_rd_gateway: draft.rdp_options.rd_gateway.map(Box::new),
             port: draft.port.to_string(),
             tags_text,
             draft,
@@ -808,7 +810,9 @@ impl ProfileForm {
                     || user != self.draft.username.trim()
                     || *proto != self.draft.protocol
             });
-        let binding_changed = binding_changed || self.draft.gateway != self.original_gateway;
+        let binding_changed = binding_changed
+            || self.draft.gateway != self.original_gateway
+            || self.draft.rdp_options.rd_gateway.as_ref() != self.original_rd_gateway.as_deref();
         let sharing_blocked = self.original.is_some()
             && binding_changed
             && self.draft.protocol == Protocol::Rdp
@@ -822,7 +826,18 @@ impl ProfileForm {
                 "The endpoint, gateway or username changed: the previous password will not be carried over.",
             ));
         }
+        let gateway_valid = self.rd_gateway_valid();
+        if !gateway_valid {
+            warning(
+                ui,
+                t(
+                    "Укажите корректный адрес RD Gateway и 64 шестнадцатеричные цифры SHA-256 или отключите шлюз.",
+                    "Enter a complete RD Gateway address and 64 hex SHA-256 digits, or disable the gateway.",
+                ),
+            );
+        }
         let valid = !sharing_blocked
+            && gateway_valid
             && !self.draft.name.trim().is_empty()
             && !self.draft.host.trim().is_empty()
             && port.is_some()
@@ -868,6 +883,13 @@ impl ProfileForm {
         } else {
             None
         }
+    }
+
+    fn rd_gateway_valid(&self) -> bool {
+        self.draft
+            .rdp_options
+            .rd_gateway
+            .is_none_or(|route| self.draft.protocol == Protocol::Rdp && route.is_complete())
     }
 
     /// The profile whose folder grant this form still has to ask about. Asked

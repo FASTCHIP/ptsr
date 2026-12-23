@@ -1,0 +1,329 @@
+//! Replace only library setup; exercise the installed adapter and real RDP consumer.
+use super::*;
+use ironrdp_mstsgu::{GwConsentCallback, GwErrorKind, GwExtendedAuthentication, GwTunnelPolicy};
+use std::net::SocketAddr;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::sync::oneshot;
+
+mod pinned;
+
+struct Memory<const INPUT: bool = false> {
+    stream: DuplexStream,
+    observed: String,
+    name_matches: bool,
+    stages: Arc<AtomicUsize>,
+    policy: GwTunnelPolicy,
+    grant: AuthGrant,
+    banner: bool,
+    wait: Option<oneshot::Receiver<()>>,
+}
+
+fn pair() -> (Memory, DuplexStream) {
+    memory_pair()
+}
+
+fn memory_pair<const INPUT: bool>() -> (Memory<INPUT>, DuplexStream) {
+    let (stream, peer) = duplex(64);
+    (
+        Memory {
+            stream,
+            observed: format!("SHA256:{}", "ac".repeat(32)),
+            name_matches: true,
+            stages: Arc::default(),
+            policy: GwTunnelPolicy::default(),
+            grant: AuthGrant::Separate,
+            banner: false,
+            wait: None,
+        },
+        peer,
+    )
+}
+
+impl<const INPUT: bool> mstsgu::Provider for Memory<INPUT> {
+    type Verified = Self;
+    type Stream = DuplexStream;
+    const NEEDS_INPUT: bool = INPUT;
+
+    async fn verify(
+        self,
+        host: &str,
+        port: u16,
+        pin: &str,
+    ) -> Result<(GatewayEvidence, Self), Fault> {
+        assert_eq!((host, port), ("edge.invalid", 8443));
+        assert_eq!(self.stages.fetch_add(1, Ordering::SeqCst), 0);
+        let policy = ironrdp_mstsgu::GwPinPolicy::new(pin, peer::fingerprint).unwrap();
+        let (verified, leaf_hex) = policy
+            .check_leg(Ok(self), |leg| Some(leg.observed.clone()))
+            .map_err(|e| mstsgu::classify(e.kind()))?;
+        Ok((
+            GatewayEvidence {
+                leaf_hex,
+                name_matches: verified.name_matches,
+            },
+            verified,
+        ))
+    }
+
+    async fn connect(
+        verified: Self,
+        route: &Gateway,
+        input: Option<SecretText>,
+        host: &str,
+        port: u16,
+        consent: &mut GwConsentCallback<'_>,
+    ) -> Result<mstsgu::Connected<DuplexStream>, Fault> {
+        assert_eq!((host, port), ("node.invalid", 3389));
+        assert!(route.requires_login());
+        assert_eq!(input.is_some(), INPUT);
+        assert_eq!(verified.stages.fetch_add(1, Ordering::SeqCst), 1);
+        if verified.banner {
+            assert!(!consent("unseen"));
+            return Err(mstsgu::classify(&GwErrorKind::ConsentDeclined));
+        }
+        if let Some(wait) = verified.wait {
+            wait.await.map_err(|_| Fault::Worker)?;
+        }
+        Ok(mstsgu::Connected {
+            stream: verified.stream,
+            address: SocketAddr::from(([192, 0, 2, 1], 5000)),
+            policy: verified.policy,
+            grant: verified.grant,
+        })
+    }
+}
+
+fn selected() -> Gateway {
+    let mut g = route("edge.invalid:8443", "ac");
+    g.set_required(true);
+    g
+}
+
+async fn sign_in(
+    lane: &Lane,
+    rx: &mut Receiver<Event>,
+    stages: &AtomicUsize,
+    old: Option<u64>,
+) -> u64 {
+    let mut statuses = vec![];
+    let route = await_prompt(rx, &mut statuses).await;
+    assert_eq!(stages.load(Ordering::SeqCst), 0);
+    answer_trust(lane, &route, true);
+    let login = await_prompt(rx, &mut statuses).await;
+    assert_eq!(stages.load(Ordering::SeqCst), 1);
+    let Event::GatewayLogin { request, .. } = &login else {
+        panic!("missing gateway prompt")
+    };
+    if let Some(previous) = old {
+        assert_ne!(previous, *request);
+        assert!(
+            answer(
+                &lane.gate,
+                Reply::GatewayLogin {
+                    request: previous,
+                    accept: true
+                }
+            )
+            .is_err()
+        );
+    }
+    answer_login(lane, &login, true);
+    *request
+}
+
+async fn closed(peer: &mut DuplexStream) {
+    let mut byte = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(2), peer.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn mstsgu_policy_or_banner_stops_before_first_rdp_byte() {
+    for case in 0..5 {
+        let (mut driver, mut peer) = pair();
+        match case {
+            0 => driver.policy.redirection_flags = Some(0),
+            1 => driver.policy.idle_timeout_minutes = Some(1),
+            2 => driver.policy.soh_response = Some(vec![1]),
+            3 => driver.grant = AuthGrant::ProviderDefault,
+            _ => driver.banner = true,
+        }
+        let expected = match case {
+            3 => Fault::LoginMode,
+            4 => Fault::ConsentRequired,
+            _ => Fault::PolicyUnsupported,
+        };
+        let stages = driver.stages.clone();
+        let (lane, _halt, mut rx) = fixture(Language::En);
+        let direct = Arc::new(AtomicUsize::new(0));
+        let store = FakeStore::new(Some(selected()), None);
+        let task = client(
+            lane.clone(),
+            store.clone(),
+            mstsgu::adapter(driver),
+            Some(selected()),
+            direct.clone(),
+        );
+        sign_in(&lane, &mut rx, &stages, None).await;
+        let err = finish(task).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<Fault>(), Some(&expected));
+        assert_eq!(stages.load(Ordering::SeqCst), 2);
+        closed(&mut peer).await;
+        assert_eq!(store.remembered(), 0);
+        assert_eq!(direct.load(Ordering::SeqCst), 0);
+        no_more_prompts(&mut rx, &mut vec![]);
+    }
+}
+
+#[tokio::test]
+async fn mstsgu_reconnect_passes_peer_bytes_and_cancels_blocked_read() {
+    let (lane, halt, mut rx) = fixture(Language::En);
+    let direct = Arc::new(AtomicUsize::new(0));
+    let store = FakeStore::new(Some(selected()), None);
+    let mut previous = None;
+    for cancel in [false, true] {
+        let (driver, mut peer) = pair();
+        let stages = driver.stages.clone();
+        let task = client(
+            lane.clone(),
+            store.clone(),
+            mstsgu::adapter(driver),
+            Some(selected()),
+            direct.clone(),
+        );
+        previous = Some(sign_in(&lane, &mut rx, &stages, previous).await);
+        let mut request = [0; 19];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&request[..6], &[3, 0, 0, 19, 14, 0xe0]);
+        assert_eq!(stages.load(Ordering::SeqCst), 2);
+        let expected = if cancel {
+            halt.send(true).unwrap();
+            Fault::Cancelled
+        } else {
+            peer.write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 3, 0, 8, 0, 5, 0, 0, 0])
+                .await
+                .unwrap();
+            Fault::Inspect(InspectFault::TargetRefused(5))
+        };
+        let err = finish(task).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<Fault>(), Some(&expected));
+        closed(&mut peer).await;
+        assert_eq!(direct.load(Ordering::SeqCst), 0);
+        assert_eq!(store.remembered(), 0);
+        no_more_prompts(&mut rx, &mut vec![]);
+    }
+}
+
+#[tokio::test]
+async fn mstsgu_cancel_drops_setup_future_and_late_result() {
+    let (mut driver, mut peer) = pair();
+    let (complete, wait) = oneshot::channel();
+    driver.wait = Some(wait);
+    let stages = driver.stages.clone();
+    let (lane, halt, mut rx) = fixture(Language::Ru);
+    let direct = Arc::new(AtomicUsize::new(0));
+    let task = client(
+        lane.clone(),
+        FakeStore::new(Some(selected()), None),
+        mstsgu::adapter(driver),
+        Some(selected()),
+        direct.clone(),
+    );
+    sign_in(&lane, &mut rx, &stages, None).await;
+    until(|| stages.load(Ordering::SeqCst) == 2).await;
+    halt.send(true).unwrap();
+    let err = finish(task).await.unwrap_err();
+    assert_eq!(err.downcast_ref::<Fault>(), Some(&Fault::Cancelled));
+    closed(&mut peer).await;
+    assert!(complete.send(()).is_err());
+    assert_eq!(direct.load(Ordering::SeqCst), 0);
+    no_more_prompts(&mut rx, &mut vec![]);
+}
+
+#[test]
+fn d8_diagnostics_invalid_client_configuration() {
+    let fault = mstsgu::classify(&GwErrorKind::InvalidCertificateValidation);
+    assert_ne!(fault, Fault::GatewayTrust);
+    for lang in [Language::Ru, Language::En] {
+        let (lane, _halt, _rx) = fixture(lang);
+        let message = fault.into_error(&lane).to_string();
+        assert!(
+            message.contains(lang.text("настройки клиента", "client configuration")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn d8_diagnostics_unsupported_library_feature() {
+    let fault = mstsgu::classify(&GwErrorKind::UnsupportedFeature);
+    assert!(!matches!(fault, Fault::Channel(_)), "{fault:?}");
+    for lang in [Language::Ru, Language::En] {
+        let (lane, _halt, _rx) = fixture(lang);
+        let message = fault.into_error(&lane).to_string();
+        assert!(
+            message.contains(lang.text("Библиотека не поддерживает", "Library does not support")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn mstsgu_gateway_failures_are_not_target_failures() {
+    use mstsgu::classify;
+    assert_eq!(classify(&GwErrorKind::HttpStatus(401)), Fault::AuthRefused);
+    assert_eq!(classify(&GwErrorKind::HttpStatus(403)), Fault::RouteDenied);
+    assert_eq!(
+        classify(&GwErrorKind::InvalidCertificateValidation),
+        Fault::ClientValidationConfig
+    );
+    assert_eq!(
+        classify(&GwErrorKind::UnsupportedFeature),
+        Fault::UnsupportedFeature
+    );
+    assert_eq!(
+        classify(&GwErrorKind::UnsupportedExtendedAuthentication(
+            GwExtendedAuthentication::PluggableAuthentication
+        )),
+        Fault::UnsupportedAuth
+    );
+    assert_eq!(
+        classify(&GwErrorKind::GatewayCode(1)),
+        Fault::Channel("MS-TSGU control")
+    );
+}
+
+#[tokio::test]
+async fn mstsgu_route_change_while_authorizing_releases_unused_stream() {
+    let (mut driver, mut peer) = pair();
+    let (complete, wait) = oneshot::channel();
+    driver.wait = Some(wait);
+    let stages = driver.stages.clone();
+    let (lane, _halt, mut rx) = fixture(Language::En);
+    let direct = Arc::new(AtomicUsize::new(0));
+    let store = FakeStore::new(Some(selected()), None);
+    let task = client(
+        lane.clone(),
+        store.clone(),
+        mstsgu::adapter(driver),
+        Some(selected()),
+        direct.clone(),
+    );
+    sign_in(&lane, &mut rx, &stages, None).await;
+    until(|| stages.load(Ordering::SeqCst) == 2).await;
+    store.change_route(None);
+    complete.send(()).unwrap();
+    let err = finish(task).await.unwrap_err();
+    assert_eq!(err.downcast_ref::<Fault>(), Some(&Fault::RouteChanged));
+    closed(&mut peer).await;
+    assert_eq!(direct.load(Ordering::SeqCst), 0);
+    no_more_prompts(&mut rx, &mut vec![]);
+}

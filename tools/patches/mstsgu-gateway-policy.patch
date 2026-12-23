@@ -1,0 +1,227 @@
+diff --git b/src/gateway_policy.rs b/src/gateway_policy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc1591f3e019b280a7b041048ef2001e62d13b42
+--- /dev/null
++++ b/src/gateway_policy.rs
+@@ -0,0 +1,121 @@
++//! Strict one-attempt gateway transport. No failure-only validation callback.
++use core::net::SocketAddr;
++
++use super::packet_io::{self, GatewayEndpoint, GatewayStream};
++use super::{CertificateValidation, Error, GwClient, GwConnectTarget, GwConsentCallback, GwErrorKind};
++
++fn rejected() -> Error {
++    Error::new("gateway trust", GwErrorKind::GatewayIdentity)
++}
++
++/// Additional leaf constraint, never a replacement for strict TLS.
++pub struct GwPinPolicy {
++    expected: String,
++    fingerprint: fn(&[u8]) -> String,
++}
++
++impl GwPinPolicy {
++    /// `fingerprint` must return SHA256: followed by the hexadecimal leaf digest.
++    pub fn new(expected: &str, fingerprint: fn(&[u8]) -> String) -> Result<Self, Error> {
++        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
++            return Err(Error::new("gateway pin", GwErrorKind::InvalidCertificateValidation));
++        }
++        Ok(Self {
++            expected: expected.to_owned(),
++            fingerprint,
++        })
++    }
++
++    /// Only observe the leaf on a successful strict upgrade. A rejected leg
++    /// is dropped here; this cannot construct a verified gateway.
++    pub fn check_leg<S>(
++        &self,
++        strict: std::io::Result<S>,
++        observe: impl FnOnce(&S) -> Option<String>,
++    ) -> Result<(S, String), Error> {
++        let stream = strict.map_err(|_| rejected())?;
++        let observed = observe(&stream).ok_or_else(rejected)?;
++        let hex = observed.strip_prefix("SHA256:").ok_or_else(rejected)?;
++        if !self.expected.eq_ignore_ascii_case(hex) {
++            return Err(rejected());
++        }
++        Ok((stream, hex.to_owned()))
++    }
++
++    async fn open_leg(&self, gateway: &GatewayEndpoint) -> Result<(GatewayStream, SocketAddr, String), Error> {
++        // Do not bypass a configured proxy or inherit an unverified proxy upgrade.
++        if packet_io::proxy_from_environment(gateway)?.is_some() {
++            return Err(Error::new("pinned gateway proxy", GwErrorKind::UnsupportedFeature));
++        }
++        let (stream, local) = packet_io::open_gateway_tcp(gateway, None).await?;
++        let strict = ironrdp_tls::upgrade_with_certificate_validation(
++            stream,
++            &gateway.host,
++            CertificateValidation::Strict,
++        )
++        .await
++        .map(|(tls, _)| tls);
++        let (tls, hex) = self.check_leg(strict, |tls| {
++            let leaf = tls.get_ref().1.peer_certificates()?.first()?;
++            Some((self.fingerprint)(leaf.as_ref()))
++        })?;
++        Ok((Box::new(tls), local, hex))
++    }
++}
++
++/// Non-cloneable OUT stream held across the explicit sign-in decision.
++pub struct GwVerifiedGateway {
++    endpoint: String,
++    gateway: GatewayEndpoint,
++    policy: GwPinPolicy,
++    stream: GatewayStream,
++    local: SocketAddr,
++    observed: String,
++}
++
++impl GwVerifiedGateway {
++    pub fn leaf_hex(&self) -> &str {
++        &self.observed
++    }
++}
++
++impl GwClient {
++    /// Strict TLS and leaf check only. No target or sign-in data is supplied here.
++    pub async fn prepare_pinned(endpoint: &str, policy: GwPinPolicy) -> Result<GwVerifiedGateway, Error> {
++        let gateway = packet_io::parse_gateway_endpoint(endpoint)?;
++        let (stream, local, observed) = policy.open_leg(&gateway).await?;
++        Ok(GwVerifiedGateway {
++            endpoint: endpoint.to_owned(),
++            gateway,
++            policy,
++            stream,
++            local,
++            observed,
++        })
++    }
++
++    /// Consume the prepared OUT leg after approval. Dual HTTP needs an independent
++    /// verified IN leg. Reauthentication requires a new attempt and new consent.
++    pub async fn connect_pinned_with_consent(
++        verified: GwVerifiedGateway,
++        target: GwConnectTarget,
++        client_name: &str,
++        server_port: u16,
++        consent: &mut GwConsentCallback<'_>,
++    ) -> Result<(GwClient, SocketAddr), Error> {
++        if verified.endpoint != target.gw_endpoint || server_port == 0 || target.server.is_empty() {
++            return Err(Error::new("gateway route", GwErrorKind::InvalidGwTarget));
++        }
++        let (transport, local) = packet_io::open_transport_with_out_stream(
++            verified.stream,
++            verified.local,
++            &verified.gateway.host,
++            &target,
++            || async { verified.policy.open_leg(&verified.gateway).await.map(|leg| leg.0) },
++        )
++        .await?;
++        let client =
++            Self::connect_ws_with_reauth(target, client_name, server_port, transport, None, Some(consent)).await?;
++        Ok((client, local))
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..a15c2232ab9943f37689ddc587a95b05b518858f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -16,6 +16,10 @@ mod macros;
+ pub mod http_auth;
+ #[cfg(test)]
+ mod mock_rpch;
++#[cfg(feature = "rustls")]
++mod gateway_policy;
++#[cfg(feature = "rustls")]
++pub use gateway_policy::{GwPinPolicy, GwVerifiedGateway};
+ mod packet_io;
+ mod proto;
+ #[doc(hidden)]
+@@ -197,6 +201,7 @@ pub enum GwErrorKind {
+     UnsupportedFeature,
+     UnsupportedExtendedAuthentication(GwExtendedAuthentication),
+     ConsentDeclined,
++    GatewayIdentity,
+     Custom,
+     Encode,
+     Decode,
+@@ -235,6 +240,7 @@ impl Display for GwErrorKind {
+                 return write!(f, "unsupported extended authentication method {method:?}");
+             }
+             GwErrorKind::ConsentDeclined => "gateway consent declined",
++            GwErrorKind::GatewayIdentity => "gateway TLS identity rejected",
+             GwErrorKind::Custom => "custom",
+             GwErrorKind::Encode => "encode",
+             GwErrorKind::Decode => "decode",
+@@ -428,7 +434,11 @@ impl GwClient {
+             client_name,
+             server_port,
+             transport,
+-            network_transport_factory(target.clone(), certificate_validation, certificate_validation_callback),
++            Some(network_transport_factory(
++                target.clone(),
++                certificate_validation,
++                certificate_validation_callback,
++            )),
+             consent_callback,
+         )
+         .await
+@@ -448,12 +458,12 @@ impl GwClient {
+             client_name,
+             server_port,
+             transport,
+-            Box::new(|| {
++            Some(Box::new(|| {
+                 Box::pin(core::future::ready(Err(Error::new(
+                     "gateway reauthentication requires a network transport",
+                     GwErrorKind::UnsupportedFeature,
+                 ))))
+-            }),
++            })),
+             consent_callback,
+         )
+         .await
+@@ -464,7 +474,7 @@ impl GwClient {
+         client_name: &str,
+         server_port: u16,
+         transport: GatewayTransport,
+-        mut open_transport: TransportFactory,
++        mut open_transport: Option<TransportFactory>,
+         consent_callback: Option<&mut GwConsentCallback<'_>>,
+     ) -> Result<GwClient, Error> {
+         let mut gw = GwConn {
+@@ -480,7 +490,7 @@ impl GwClient {
+         } else {
+             ConsentFallback::Accept
+         };
+-        gw.tunnel(None, consent_callback, ConsentFallback::Accept).await?;
++        gw.tunnel(None, consent_callback, reauthentication_consent_fallback).await?;
+         let policy = gw.tunnel_auth().await?;
+         gw.channel().await?;
+ 
+@@ -546,6 +556,9 @@ impl GwClient {
+                                 warn!("RD Gateway service message: {}", msg.message);
+                             },
+                             PktTy::ReauthMessage => {
++                                let Some(open_transport) = open_transport.as_mut() else {
++                                    return Err(Error::new("new gateway consent required", GwErrorKind::ConsentDeclined));
++                                };
+                                 let msg = ReauthMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
+                                 if reauthentication.is_some() {
+                                     return Err(Error::new("gateway reauthentication already pending", GwErrorKind::Connect));
+diff --git a/src/packet_io.rs b/src/packet_io.rs
+index 8205c24bf68bb8548df373b3ea9b2e7940019d14..23068d086841e76dafdd3896ba021a9973de9926 100644
+--- a/src/packet_io.rs
++++ b/src/packet_io.rs
+@@ -862,7 +862,7 @@ fn select_gateway_tls_upgrade(
+     }
+ }
+ 
+-async fn open_transport_with_out_stream<F, Fut>(
++pub(crate) async fn open_transport_with_out_stream<F, Fut>(
+     out_stream: GatewayStream,
+     client_addr: core::net::SocketAddr,
+     gw_host: &str,

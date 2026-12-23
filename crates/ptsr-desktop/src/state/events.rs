@@ -305,6 +305,62 @@ impl Workspace {
                     });
                 }
             }
+            Event::GatewayTrust {
+                pane,
+                request,
+                host,
+                port,
+                fingerprint,
+                name_mismatch,
+            } => {
+                if self.tab(pane).is_some_and(|tab| {
+                    tab.can_authenticate() && tab.protocol == Some(Protocol::Rdp)
+                }) && !self.challenges.iter().any(|c| c.pane() == pane)
+                {
+                    self.challenges.push_back(Challenge::GatewayTrust {
+                        pane,
+                        request,
+                        host,
+                        port,
+                        fingerprint,
+                        name_mismatch,
+                    });
+                }
+            }
+            Event::GatewayPassword {
+                pane,
+                request,
+                label,
+            } => {
+                if self.tab(pane).is_some_and(|tab| {
+                    tab.can_authenticate() && tab.protocol == Some(Protocol::Rdp)
+                }) && !self.challenges.iter().any(|c| c.pane() == pane)
+                {
+                    self.challenges.push_back(Challenge::GatewayPassword {
+                        pane,
+                        request,
+                        label,
+                    });
+                }
+            }
+            Event::GatewayLogin {
+                pane,
+                request,
+                host,
+                port,
+            } => {
+                if self.tab(pane).is_some_and(|tab| {
+                    tab.can_authenticate() && tab.protocol == Some(Protocol::Rdp)
+                }) && !self.challenges.iter().any(|c| c.pane() == pane)
+                {
+                    self.challenges.push_back(Challenge::GatewayLogin {
+                        pane,
+                        request,
+                        host,
+                        port,
+                    });
+                }
+            }
             Event::Password { pane, label } => {
                 if self
                     .tab(pane)

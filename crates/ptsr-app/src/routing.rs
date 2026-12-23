@@ -234,7 +234,17 @@ pub(crate) enum Reply {
         fingerprint: String,
         accept: bool,
     },
+    GatewayLogin {
+        request: u64,
+        accept: bool,
+    },
+    GatewayTrust {
+        request: u64,
+        fingerprint: String,
+        accept: bool,
+    },
     Password(SecretText),
+    GatewayPassword(u64, SecretText),
     KeyFile {
         path: PathBuf,
         saved: Option<Box<ptsr_model::keys::KeyEntry>>,
@@ -249,6 +259,9 @@ pub(crate) enum Reply {
 pub(crate) enum Expected {
     Jump(ptsr_model::JumpStep, Option<String>),
     Trust(String),
+    GatewayLogin(u64),
+    GatewayPassword(u64),
+    GatewayTrust(u64, String),
     Credential,
     PasswordOnly,
     Interactive {
@@ -264,6 +277,16 @@ impl Expected {
             (Self::PasswordOnly, Reply::Password(_)) => true,
             (Self::Credential, Reply::Password(_) | Reply::KeyFile { .. }) => true,
             (Self::Trust(want), Reply::Trust { fingerprint, .. }) => fingerprint == want,
+            (Self::GatewayLogin(id), Reply::GatewayLogin { request, .. }) => id == request,
+            (Self::GatewayPassword(id), Reply::GatewayPassword(request, _)) => id == request,
+            (
+                Self::GatewayTrust(id, fp),
+                Reply::GatewayTrust {
+                    request,
+                    fingerprint,
+                    ..
+                },
+            ) => id == request && fp == fingerprint,
             (
                 Self::Interactive { pane, round, count },
                 Reply::Interactive {

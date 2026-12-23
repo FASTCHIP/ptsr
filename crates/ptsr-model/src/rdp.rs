@@ -2,6 +2,7 @@
 pub mod audio;
 pub mod clipboard;
 pub mod file;
+pub mod gateway;
 pub mod metrics;
 pub mod rdpdr;
 pub mod reconnect;
@@ -203,6 +204,8 @@ impl Nla {
 pub struct Options {
     /// Authentication package choice. Saved profiles from older builds load as ConfirmNtlm.
     pub nla: Nla,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rd_gateway: Option<gateway::Gateway>,
     pub strict_name: bool,
     /// Request two fixed 1024 × 768 displays. The single-display resolution is retained.
     pub dual_monitor: bool,
@@ -272,6 +275,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             nla: Nla::default(),
+            rd_gateway: None,
             strict_name: false,
             dual_monitor: false,
             link: LinkProfile::Manual,

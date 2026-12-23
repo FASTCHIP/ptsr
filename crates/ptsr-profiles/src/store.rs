@@ -218,15 +218,8 @@ impl Store {
         let gateway = draft.gateway.clone();
         let fields = SessionFields::from_draft(draft)?;
         let previous = index.map(|i| &db.profiles[i]);
-        let destination_changed = previous.is_some_and(|old| {
-            old.gateway != gateway
-                || !fields.matches(
-                    old.fields.protocol.into(),
-                    &old.fields.host,
-                    old.fields.port,
-                    &old.fields.username,
-                )
-        });
+        let destination_changed = previous
+            .is_some_and(|old| old.gateway != gateway || !fields.same_destination(&old.fields));
         // A folder grant is independent of the password decision. Do not edit
         // the separate grants file as part of a (possibly rejected) batch.
         if destination_changed && self.has_rdp_share(&id) {
@@ -1058,4 +1051,102 @@ fn free_folder_name(
 
 fn replace_prefix(path: &str, from: &str, to: &str) -> String {
     format!("{to}{}", &path[from.len()..])
+}
+
+#[cfg(test)]
+mod rd_gateway_store_tests {
+    use super::*;
+    use ptsr_model::rdp::gateway::Gateway;
+
+    fn route(endpoint: &str, pin: char) -> Gateway {
+        Gateway::try_from(format!("{endpoint} {}", pin.to_string().repeat(64))).unwrap()
+    }
+
+    fn draft(id: Option<String>, route: Option<Gateway>) -> ProfileDraft {
+        ProfileDraft {
+            icon: None,
+            resolution: Default::default(),
+            rdp_options: ptsr_model::rdp::Options {
+                rd_gateway: route,
+                ..Default::default()
+            },
+            gateway: None,
+            tags: vec![],
+            id,
+            name: "Шлюз".into(),
+            folder: "Сеансы".into(),
+            protocol: Protocol::Rdp,
+            host: "node.invalid".into(),
+            port: 3389,
+            username: "user".into(),
+        }
+    }
+
+    #[test]
+    fn gateway_route_round_trips_and_incomplete_route_is_refused_before_write() {
+        let home = tempfile::tempdir().unwrap();
+        let g1 = route("gw1.invalid:443", 'a');
+        let meta = {
+            let mut store = Store::open(home.path()).unwrap();
+            store
+                .save_profile(draft(None, Some(g1)), PasswordChange::Clear)
+                .unwrap()
+        };
+        let reopened = Store::open(home.path()).unwrap();
+        let saved = reopened
+            .snapshot()
+            .profiles
+            .into_iter()
+            .find(|p| p.id == meta.id)
+            .unwrap();
+        assert_eq!(saved.rdp_options.rd_gateway, Some(g1));
+        drop(reopened);
+
+        let mut store = Store::open(home.path()).unwrap();
+        let invalid = draft(Some(meta.id.clone()), Some(Gateway::default()));
+        assert!(matches!(
+            store.save_profile(invalid, PasswordChange::Clear),
+            Err(Error::InvalidInput("RD Gateway route"))
+        ));
+        drop(store);
+        let reopened = Store::open(home.path()).unwrap();
+        let saved = reopened
+            .snapshot()
+            .profiles
+            .into_iter()
+            .find(|p| p.id == meta.id)
+            .unwrap();
+        assert_eq!(saved.rdp_options.rd_gateway, Some(g1));
+    }
+
+    #[test]
+    fn changing_only_the_gateway_route_is_a_destination_change() {
+        let home = tempfile::tempdir().unwrap();
+        let chosen = home.path().join("shared");
+        std::fs::create_dir(&chosen).unwrap();
+        let g1 = route("gw1.invalid:443", 'b');
+        let g2 = route("gw2.invalid:443", 'c');
+        let mut store = Store::open(home.path()).unwrap();
+        let meta = store
+            .save_profile(draft(None, Some(g1)), PasswordChange::Clear)
+            .unwrap();
+        store.set_rdp_share(&meta.id, &chosen).unwrap();
+        assert!(matches!(
+            store.save_profile(
+                draft(Some(meta.id.clone()), Some(g2)),
+                PasswordChange::Clear
+            ),
+            Err(Error::RdpShareActive)
+        ));
+        let old = store.db.profiles.iter().find(|p| p.id == meta.id).unwrap();
+        assert_eq!(old.fields.rdp_options.rd_gateway, Some(g1));
+        assert!(
+            !old.fields
+                .same_destination(&SessionFields::from_draft(draft(None, Some(g2))).unwrap())
+        );
+        assert!(
+            old.fields
+                .same_destination(&SessionFields::from_draft(draft(None, Some(g1))).unwrap())
+        );
+    }
 }

@@ -1,4 +1,5 @@
-//! Own exactly one graphical pane and one TCP connection throughout trust, login and display.
+//! Own one graphical pane and its transport throughout trust, login and display.
+mod gateway;
 use crate::clipboard::{Bridge, Offered, Peer, System};
 use crate::routing::{Expected, Lane, Op, Reply, SharedStore, cancelled, guard};
 use anyhow::{Result, anyhow, bail};
@@ -22,11 +23,30 @@ use tokio::{
 };
 
 // Interrupt the owning blocking read on close, timeout or task cancellation. No other pane knows its socket.
-struct StopSocket(TcpStream, Arc<std::sync::atomic::AtomicBool>);
+type Interrupt = Arc<std::sync::atomic::AtomicBool>;
+
+enum StopSocket {
+    Direct(TcpStream, Interrupt),
+    Gateway(tokio::sync::watch::Sender<bool>, Interrupt),
+}
 impl StopSocket {
+    fn cancellation(&self) -> &Interrupt {
+        match self {
+            Self::Direct(_, flag) | Self::Gateway(_, flag) => flag,
+        }
+    }
+
     fn interrupt(&self) {
-        self.1.store(true, std::sync::atomic::Ordering::Release);
-        let _ = self.0.shutdown(Shutdown::Both);
+        self.cancellation()
+            .store(true, std::sync::atomic::Ordering::Release);
+        match self {
+            Self::Direct(socket, _) => {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            Self::Gateway(signal, _) => {
+                signal.send_replace(true);
+            }
+        }
     }
 }
 impl Drop for StopSocket {
@@ -48,7 +68,24 @@ fn saved_destination(store: &Store, p: &ProfileMeta) -> Result<ProfileMeta> {
 // Recheck at each admission boundary, including after a prompt. A retry may
 // lose permissions, but only a new explicit connection gets a fresh grant.
 fn refresh_login(store: &Store, p: &mut ProfileMeta) -> Result<()> {
-    let saved = saved_destination(store, p)?;
+    refresh_rdp_destination(store.snapshot().profiles, p)
+}
+
+fn refresh_rdp_destination(rows: Vec<ProfileMeta>, p: &mut ProfileMeta) -> Result<()> {
+    let Some(saved) = rows
+        .into_iter()
+        .find(|row| row.protocol == Protocol::Rdp && row.id == p.id)
+    else {
+        bail!("Назначение RDP изменилось / RDP destination changed")
+    };
+    if saved.rdp_options.rd_gateway != p.rdp_options.rd_gateway {
+        return Err(anyhow::Error::new(gateway::Fault::RouteChanged).context(
+            "Маршрут RD Gateway изменён. Подключитесь заново / RD Gateway route changed. Reconnect manually.",
+        ));
+    }
+    if !saved.same_destination(p) {
+        bail!("Назначение RDP изменилось / RDP destination changed")
+    }
     p.rdp_options.clipboard.to_remote &= saved.rdp_options.clipboard.to_remote;
     p.rdp_options.clipboard.to_local &= saved.rdp_options.clipboard.to_local;
     Ok(())
@@ -109,6 +146,13 @@ impl Login {
         };
         Ok(())
     }
+}
+
+fn check_pin(lane: &Lane, current: Option<&str>, expected: Option<&str>) -> Result<()> {
+    if current != expected {
+        bail!(lane.text("Доверие к RDP изменилось.", "RDP trust changed."));
+    }
+    Ok(())
 }
 
 fn trust_changed(lane: &Lane) -> anyhow::Error {
@@ -756,71 +800,113 @@ fn pin_trust(
     Ok(())
 }
 
-/// One connection attempt from the first byte to the last frame. Every attempt
-/// is a brand-new TCP connection, a fresh certificate check and a fresh login:
-/// a retry never reuses a socket.
-async fn session(
-    lane: &Lane,
-    store: SharedStore,
-    login: &mut Login,
-    ops: Arc<Mutex<mpsc::Receiver<Op>>>,
-    policy: &mut Policy,
-    pcm: &crate::PcmFactory,
-    grant: Option<crate::LoginGrant>,
-) -> Result<End> {
-    if login.profile.username.trim().is_empty() {
-        bail!(lane.text(
-            "Укажите пользователя в профиле RDP.",
-            "Set a username in the RDP profile."
-        ));
+// Persistence boundary. The stored destination must still match after prompts.
+trait TargetStore {
+    fn current(&mut self) -> Result<(Option<ptsr_model::rdp::gateway::Gateway>, Option<String>)>;
+    fn remember(&mut self, lane: &Lane, fp: &str) -> Result<()>;
+}
+
+struct SavedTarget<'a> {
+    store: &'a SharedStore,
+    login: &'a mut Login,
+}
+
+impl TargetStore for SavedTarget<'_> {
+    fn current(&mut self) -> Result<(Option<ptsr_model::rdp::gateway::Gateway>, Option<String>)> {
+        let store = guard(self.store)?;
+        self.login.refresh(&store)?;
+        let p = &self.login.profile;
+        let current = store.rdp_pin(&p.host, p.port)?;
+        if current != self.login.pin.as_deref() {
+            bail!("Доверие к RDP изменилось / RDP trust changed");
+        }
+        Ok((p.rdp_options.rd_gateway, current.map(str::to_owned)))
     }
-    let (prior, connect) = {
-        let s = guard(&store)?;
-        login.refresh(&s)?;
-        let p = &login.profile;
-        // Construct a lazy future only. Do not poll until pin and grants are checked.
-        let connect = nla_transport(lane, p.rdp_options.nla, &p.host, &p.username, || {
-            tokio::net::TcpStream::connect((p.host.clone(), p.port))
-        })?;
-        if s.rdp_pin(&p.host, p.port)? != login.pin.as_deref() {
+
+    fn remember(&mut self, lane: &Lane, fp: &str) -> Result<()> {
+        if self.login.pin.is_some() {
             return Err(trust_changed(lane));
         }
-        (login.pin.clone(), connect)
-    };
-    if login.disk.is_some() && matches!(grant, Some(crate::LoginGrant::Reader(_))) {
-        bail!(lane.text(
-            "Для виртуального считывателя нужен профиль без диска RDP.",
-            "The virtual reader requires a profile without a redirected drive."
-        ));
+        pin_trust(lane, self.store, self.login, fp, None)
     }
-    // Refuse a missing resource before opening a socket. Do not retain this
-    // drive across prompts: its authority or the resource itself may change.
-    prepare_drive(lane, login)?;
-    let p = &login.profile;
+}
+
+// None denotes a retryable direct TCP failure only. A selected gateway
+// never enters the direct branch, even on refusal or cancellation.
+async fn connect_target<F>(
+    lane: &Lane,
+    p: &ProfileMeta,
+    store: &mut impl TargetStore,
+    backend: Arc<dyn gateway::Backend>,
+    direct: impl FnOnce(String, u16) -> F,
+) -> Result<Option<(StopSocket, peer::Candidate, String)>>
+where
+    F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
+    nla_transport(lane, p.rdp_options.nla, &p.host, &p.username, || ())?;
+    if let Some(route) = p.rdp_options.rd_gateway {
+        let host = p.host.clone();
+        let warn_ip = !p.rdp_options.strict_name && !p.rdp_options.nla.requires_kerberos();
+        let (socket, candidate, fp) = gateway::establish(
+            lane,
+            route,
+            &p.host,
+            p.port,
+            store,
+            backend,
+            move |link, known| {
+                use gateway::InspectFault;
+                use ptsr_rdp::Error;
+                let candidate =
+                    peer::inspect_channel(link, host, known, warn_ip).map_err(|e| match e {
+                        Error::Io(_) => InspectFault::Channel("I/O"),
+                        Error::ServerRefused(code) => InspectFault::TargetRefused(code),
+                        Error::NlaRequired => InspectFault::TargetMode,
+                        Error::CertificateRejected(ref err) => {
+                            InspectFault::Certificate(peer::CertIssue::classify(err))
+                        }
+                        Error::Tls(_) | Error::InvalidPin | Error::UnsupportedKey => {
+                            InspectFault::Target("TLS")
+                        }
+                        _ => InspectFault::Target("RDP"),
+                    })?;
+                let cert = gateway::TargetCertificate {
+                    fingerprint: candidate.fingerprint().to_owned(),
+                    name_mismatch: candidate.name_mismatch(),
+                };
+                Ok((candidate, cert))
+            },
+        )
+        .await?;
+        return Ok(Some((socket, candidate, fp)));
+    }
+    let (route, prior) = store.current()?;
+    if route.is_some() {
+        return Err(gateway::Fault::RouteChanged.into_error(lane));
+    }
     let mut stop = lane.stop.clone();
-    let opened = tokio::select! {biased;_=cancelled(&mut stop)=>bail!("Closed"),result=timeout(Duration::from_secs(8),connect)=>result};
-    // A refused or timed-out connect is exactly what a retry is for: the server
-    // may be restoring the same port. It stays a lost link, not a hard failure.
-    let stream = match opened.ok().and_then(Result::ok) {
-        Some(stream) => stream,
-        None => {
-            return Ok(End::Lost(anyhow!(lane.text(
-                "Не удалось соединиться с RDP-сервером.",
-                "Could not connect to the RDP server."
-            ))));
-        }
-    }
-    .into_std()?;
-    stream.set_nonblocking(false)?;
-    stream.set_nodelay(true)?;
-    let socket = StopSocket(stream.try_clone()?, Arc::default());
     let host = p.host.clone();
+    let port = p.port;
     let known = prior.clone();
     let warn_ip = !p.rdp_options.strict_name && !p.rdp_options.nla.requires_kerberos();
+    let opened = tokio::select! {
+        biased;
+        _ = cancelled(&mut stop) => bail!("Closed"),
+        result = timeout(Duration::from_secs(8), direct(host.clone(), port)) => result,
+    };
+    let Some(stream) = opened.ok().and_then(Result::ok) else {
+        return Ok(None);
+    };
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    let socket = StopSocket::Direct(stream.try_clone()?, Arc::default());
+    let inspect =
+        task::spawn_blocking(move || peer::inspect_with_ip_warning(stream, host, known, warn_ip));
     let candidate = bounded(
         lane,
         &socket,
-        task::spawn_blocking(move || peer::inspect_with_ip_warning(stream, host, known,warn_ip)),
+        inspect,
         Duration::from_secs(18),
     )
     .await?
@@ -850,22 +936,97 @@ async fn session(
         })
     })?;
     alive(lane)?;
+    let current = store.current()?;
+    if current.0.is_some() {
+        bail!(lane.text(
+            "Маршрут RDP изменился. Требуется новое явное подключение.",
+            "RDP route changed. A new explicit connection is required."
+        ));
+    }
+    check_pin(lane, current.1.as_deref(), prior.as_deref())?;
     let fp = candidate.fingerprint().to_owned();
-    let decision = ask_trust(
+    Ok(Some((socket, candidate, fp)))
+}
+
+/// One connection attempt from the first byte to the last frame. Every attempt
+/// uses a fresh transport, certificate check and login. A retry never reuses a channel.
+async fn session(
+    lane: &Lane,
+    store: SharedStore,
+    login: &mut Login,
+    ops: Arc<Mutex<mpsc::Receiver<Op>>>,
+    policy: &mut Policy,
+    pcm: &crate::PcmFactory,
+    grant: Option<crate::LoginGrant>,
+) -> Result<End> {
+    if login.profile.username.trim().is_empty() {
+        bail!(lane.text(
+            "Укажите пользователя в профиле RDP.",
+            "Set a username in the RDP profile."
+        ));
+    }
+    let prior = {
+        let s = guard(&store)?;
+        login.refresh(&s)?;
+        let p = &login.profile;
+        if s.rdp_pin(&p.host, p.port)? != login.pin.as_deref() {
+            return Err(trust_changed(lane));
+        }
+        login.pin.clone()
+    };
+    if login.disk.is_some() && matches!(grant, Some(crate::LoginGrant::Reader(_))) {
+        bail!(lane.text(
+            "Для виртуального считывателя нужен профиль без диска RDP.",
+            "The virtual reader requires a profile without a redirected drive."
+        ));
+    }
+    // Refuse a missing resource before opening a socket. Do not retain this
+    // drive across prompts: its authority or the resource itself may change.
+    prepare_drive(lane, login)?;
+    let mut stop = lane.stop.clone();
+    let profile = login.profile.clone();
+    let connected = connect_target(
         lane,
-        &store,
-        login,
-        &fp,
-        candidate.name_mismatch(),
-        prior.as_deref(),
+        &profile,
+        &mut SavedTarget {
+            store: &store,
+            login,
+        },
+        gateway::installed(),
+        |host, port| tokio::net::TcpStream::connect((host, port)),
     )
-    .await;
+    .await?;
+    let Some((socket, candidate, fp)) = connected else {
+        return Ok(End::Lost(anyhow!(lane.text(
+            "Не удалось соединиться с RDP-сервером.",
+            "Could not connect to the RDP server."
+        ))));
+    };
+    // The gateway's inspected target already completed the addressed trust
+    // prompt. Re-check the saved binding on the same connection before NLA.
+    let via_gateway = matches!(&socket, StopSocket::Gateway(..));
+    let decision = if via_gateway {
+        let s = guard(&store)?;
+        trusted(lane, &s, login, &fp)
+    } else {
+        ask_trust(
+            lane,
+            &store,
+            login,
+            &fp,
+            candidate.name_mismatch(),
+            prior.as_deref(),
+        )
+        .await
+    };
     let attempt = NlaAttempt::trusted(lane, login.profile.rdp_options.nla, decision)?;
     let verified = candidate
         .approve(&fp)
         .map_err(|_| anyhow!("RDP certificate approval mismatch"))?
-        .with_cancellation(socket.1.clone());
-    pin_trust(lane, &store, login, &fp, prior.as_deref())?;
+        .with_cancellation(socket.cancellation().clone());
+    if !via_gateway {
+        pin_trust(lane, &store, login, &fp, prior.as_deref())?;
+    }
     lane.publish(lane.state(Stage::Authenticating, String::new()))
         .await?;
     let secret = credential(lane, &store, login, &fp).await?;
@@ -1135,7 +1296,7 @@ pub(crate) async fn run(
     let mut policy = Policy::new(ATTEMPTS);
     let ops = Arc::new(Mutex::new(ops));
     loop {
-        match session(
+        let attempt = session(
             lane,
             store.clone(),
             &mut login,
@@ -1144,7 +1305,9 @@ pub(crate) async fn run(
             &pcm,
             grant.take(),
         )
-        .await
+        .await;
+        match attempt
+            .map(|end| gateway::attempt_end(lane, login.profile.rdp_options.rd_gateway, end))
         {
             Ok(End::Closed) => {
                 return Ok(lane.text("Соединение RDP закрыто.", "RDP connection closed."));

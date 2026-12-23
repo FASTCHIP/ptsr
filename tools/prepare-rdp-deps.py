@@ -15,6 +15,7 @@ from urllib.request import urlopen
 ROOT=Path(__file__).resolve().parents[1]
 # Upstream .crate SHA-256 pins; adapters validated against exact original source bytes.
 LOCK={
+      'ironrdp-mstsgu':('0.1.2','b016f5e39aa36a3c5b1dbb766a2c7c04787d567268bf8ab03da193abf37d1b68',()),
       'accesskit_windows':('0.32.1','eff7009f1a532e917d66970a1e80c965140c6cfbbabbdde3d64e5431e6c78e21',()),
       'winit':('0.30.13','a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d',()),
       'virtual-file-transfer':('0.1.0','5d9c42f5d67de3aea82b4e5a29d49cda2411f8d48e434f4a7cbedcb70e01a47c',()),
@@ -27,6 +28,9 @@ LOCK={
 # Only the library sources, manifest and notices are part of these overrides.
 # Pin the patch bytes and the complete output (relative path -> file digest).
 ADAPTERS = {
+    'ironrdp-mstsgu': ('mstsgu-gateway-policy.patch',
+                       '270954a0a40c30786bd831b560ab2b837dd013861daaa389bb8e4b17798704e4',
+                       '5330f63e39aa5115349b32911b1afeeb6ac996a2509023f0445adc42e2ab1120'),
     'sspi': ('sspi-system-kerberos.patch',
              '33e5f146e6071d3882f95b49a8046fc24455454422c51de00ef2f65edfa57832',
              '4b22972729fb195180cb0dd83e5d1770f1d06b93af834291c8aa3a8eb80917f8'),

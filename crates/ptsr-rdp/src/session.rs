@@ -28,7 +28,6 @@ pub enum Audio {
 }
 
 use std::fmt;
-use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 use ironrdp_connector::Sequence;
@@ -52,7 +51,7 @@ pub use resize::{Resize, ResizeError};
 use crate::peer::Trusted;
 use wire::{ACTIVE_POLL, Poll, ReadError, Wire};
 
-type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+type TlsStream = StreamOwned<ClientConnection, crate::peer::Channel>;
 const ACTIVE_WRITE: Duration = Duration::from_millis(250);
 const REACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
 const REACTIVATION_STEPS: usize = 64;
@@ -665,7 +664,7 @@ impl Desktop {
         if let Some(channel) = self.stage.get_svc_processor_mut::<sound::Sound>() {
             channel.finish();
         }
-        let _ = self.wire.stream().sock.shutdown(Shutdown::Both);
+        self.wire.stream().sock.close();
     }
 }
 

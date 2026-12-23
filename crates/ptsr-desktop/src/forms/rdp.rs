@@ -2,7 +2,107 @@
 use super::*;
 #[cfg(test)]
 mod nla;
+
+#[cfg(test)]
+#[test]
+fn rd_gateway_edit_and_cancel_preserve_required_authentication() {
+    use ptsr_model::rdp::gateway::Gateway;
+    let mut saved = Gateway::try_from(format!("gw.invalid:443 {}", "35".repeat(32))).unwrap();
+    assert!(saved.set_identity("synthetic-edge"));
+    let mut edit = saved;
+    ProfileForm::edit_rd_gateway(&mut edit, "bad\n");
+    assert!(edit.parts().is_none() && edit.requires_login());
+    ProfileForm::edit_rd_gateway(&mut edit, saved.as_str());
+    assert_eq!(edit, saved);
+    edit.set_required(false);
+    assert!(edit.identity().is_empty());
+    assert_ne!(saved, edit);
+    assert!(saved.requires_login());
+    assert_eq!(saved.identity(), "synthetic-edge");
+}
+
+#[cfg(test)]
+#[test]
+fn rd_gateway_is_opt_in_and_cannot_be_removed_by_import() {
+    use ptsr_model::rdp::{file, gateway::Gateway};
+    let mut form = ProfileForm::new(None, String::new());
+    form.draft.protocol = Protocol::Rdp;
+    assert!(form.draft.rdp_options.rd_gateway.is_none());
+    let route = Gateway::try_from(format!("gw.invalid:443 {}", "12".repeat(32))).unwrap();
+    form.draft.rdp_options.rd_gateway = Some(route);
+    form.apply_import(file::parse(b"full address:s:node.invalid").unwrap());
+    assert_eq!(form.draft.rdp_options.rd_gateway, Some(route));
+    assert_ne!(form.original_rd_gateway.as_deref(), Some(&route));
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_rd_gateway_blocks_save_until_complete() {
+    let mut form = ProfileForm::new(None, String::new());
+    form.draft.protocol = Protocol::Rdp;
+    form.draft.name = "s".into();
+    form.draft.host = "node.invalid".into();
+    form.draft.username = "u".into();
+    form.port = "3389".into();
+    assert!(form.rd_gateway_valid());
+    form.draft.rdp_options.rd_gateway = Some(Default::default());
+    assert!(!form.rd_gateway_valid());
+    let route =
+        ptsr_model::rdp::gateway::Gateway::try_from(format!("gw.invalid:443 {}", "ab".repeat(32)))
+            .unwrap();
+    form.draft.rdp_options.rd_gateway = Some(route);
+    assert!(form.rd_gateway_valid());
+}
+
+#[cfg(test)]
+#[test]
+fn rd_gateway_d8_diagnostics_full_route_both_modes() {
+    use ptsr_model::rdp::gateway::Gateway;
+    let mut form = ProfileForm::new(None, String::new());
+    form.draft.protocol = Protocol::Rdp;
+    let mut route = Gateway::try_from(format!("gw.invalid:443 {}", "35".repeat(32))).unwrap();
+    for required in [false, true] {
+        route.set_required(required);
+        form.draft.rdp_options.rd_gateway = Some(route);
+        assert!(form.rd_gateway_valid());
+        for lang in [Language::Ru, Language::En] {
+            let text = form.rd_gateway_warning(lang).unwrap();
+            assert!(text.contains(ptsr_model::rdp::gateway::pin_consent_limitation(lang)));
+            assert!(
+                !text.contains(lang.text("отсутствует", "No installed dependency")),
+                "{text}"
+            );
+            assert!(text.contains(lang.text("закреплённый отпечаток", "pinned fingerprint")));
+            assert!(text.contains(lang.text("запрос согласия", "consent request")));
+            assert!(text.contains(lang.text("до входа", "before sign-in")));
+            assert!(text.contains(lang.text("прямого подключения не будет", "no direct fallback")));
+        }
+    }
+    assert!(route.set_identity("synthetic-edge"));
+    form.draft.rdp_options.rd_gateway = Some(route);
+    assert!(form.rd_gateway_warning(Language::Ru).is_none());
+    form.draft.rdp_options.rd_gateway = None;
+    assert!(form.rd_gateway_warning(Language::En).is_none());
+}
+
 impl ProfileForm {
+    fn rd_gateway_warning(&self, lang: Language) -> Option<String> {
+        let route = self.draft.rdp_options.rd_gateway.as_ref()?;
+        if route.requires_login() && !route.identity().is_empty() {
+            return None;
+        }
+        let reason = ptsr_model::rdp::gateway::pin_consent_limitation(lang);
+        let outcome = lang.text(
+            "После подтверждения маршрута клиент остановится до входа; прямого подключения не будет.",
+            "After route confirmation, the client stops before sign-in with no direct fallback.",
+        );
+        Some(format!("{reason} {outcome}"))
+    }
+
+    fn edit_rd_gateway(route: &mut ptsr_model::rdp::gateway::Gateway, value: &str) {
+        route.edit_endpoint(value);
+    }
+
     pub(super) fn rdp_options_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -461,6 +561,13 @@ impl ProfileForm {
                     "The profile keeps this grant until replaced or revoked. It covers only the selected file or folder.",
                 ));
         } else if self.rdp_page == RdpPage::Export {
+            if self.draft.rdp_options.rd_gateway.is_some() {
+                ui.label(t(
+                    "Для профиля с RD Gateway обмен через .rdp отключён: файл не сохраняет маршрут.",
+                    "Import and export are disabled because .rdp would not preserve this route.",
+                ));
+                return;
+            }
             if let Some(params) = self.import.ui(ui, lang) {
                 self.apply_import(params);
             }
@@ -479,6 +586,80 @@ impl ProfileForm {
             );
         } else {
             ui.strong(t("Проверка сервера", "Server verification"));
+            let route = &mut self.draft.rdp_options.rd_gateway;
+            let mut enabled = route.is_some();
+            if ui
+                .checkbox(
+                    &mut enabled,
+                    t("Только через RD Gateway", "Require RD Gateway"),
+                )
+                .changed()
+            {
+                *route = enabled.then(Default::default);
+            }
+            if let Some(route) = route {
+                ui.label(t(
+                    "Шлюз: имя:порт и отдельный SHA-256 через пробел",
+                    "Gateway: host:port and separate SHA-256 separated by a space",
+                ));
+                let mut value = route.as_str().to_owned();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut value)
+                            .char_limit(331)
+                            .hint_text("gateway.example:443 SHA256:…"),
+                    )
+                    .changed()
+                {
+                    Self::edit_rd_gateway(route, &value);
+                }
+                if route.parts().is_none() {
+                    warning(
+                        ui,
+                        t(
+                            "Нужны адрес и 64 шестнадцатеричные цифры отпечатка.",
+                            "Enter an address and 64 hex fingerprint digits.",
+                        ),
+                    );
+                }
+                let mut required = route.requires_login();
+                if ui
+                    .checkbox(
+                        &mut required,
+                        t(
+                            "Требовать отдельный вход вместо режима провайдера по умолчанию",
+                            "Require separate sign-in instead of the provider default",
+                        ),
+                    )
+                    .changed()
+                {
+                    route.set_required(required);
+                }
+                ui.small(t(
+                    "Встроенный шлюз требует отдельного входа и согласия на каждую попытку. Данные цели не используются.",
+                    "The built-in gateway requires separate sign-in and consent for each attempt. Target credentials are never reused.",
+                ));
+                if required {
+                    ui.label(t(
+                        "Имя пользователя шлюза (не пароль, сохраняется в профиле)",
+                        "Gateway username (not a password, saved in the profile)",
+                    ));
+                    let mut name = route.identity().to_owned();
+                    if ui.text_edit_singleline(&mut name).changed() && !route.set_identity(&name) {
+                        warning(
+                            ui,
+                            t("Недопустимое имя шлюза.", "Invalid gateway username."),
+                        );
+                    }
+                    ui.small(t(
+                        "До 128 символов ASCII: DOMAIN\\user или user@domain. Данные цели не используются.",
+                        "Up to 128 ASCII characters: DOMAIN\\user or user@domain. No target credentials used.",
+                    ));
+                }
+            }
+            if let Some(message) = self.rd_gateway_warning(lang) {
+                warning(ui, &message);
+            }
             ui.radio_value(
                 &mut self.draft.rdp_options.strict_name,
                 false,

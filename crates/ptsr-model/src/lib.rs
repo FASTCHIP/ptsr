@@ -227,6 +227,7 @@ impl ProfileMeta {
     /// User consent binds the transport endpoint, not an editable display name.
     pub fn same_destination(&self, other: &Self) -> bool {
         self.gateway == other.gateway
+            && self.rdp_options.rd_gateway == other.rdp_options.rd_gateway
             && self.id == other.id
             && self.protocol == other.protocol
             && (self.protocol != Protocol::Rdp
@@ -796,6 +797,23 @@ pub enum Command {
         fingerprint: String,
         accept: bool,
     },
+    AnswerGatewayTrust {
+        pane: PaneId,
+        request: u64,
+        fingerprint: String,
+        accept: bool,
+    },
+    AnswerGatewayPassword {
+        pane: PaneId,
+        request: u64,
+        answer: SecretText,
+    },
+    /// Separate decision for the explicit RD Gateway sign-in step.
+    AnswerGatewayLogin {
+        pane: PaneId,
+        request: u64,
+        accept: bool,
+    },
     ReadSecurityOverview {
         request: u64,
     },
@@ -1223,6 +1241,28 @@ pub enum Event {
         port: u16,
         fingerprint: String,
     },
+    /// None means route consent with a configured pin, not a certificate check.
+    /// Some carries the inspected target's name mismatch flag.
+    GatewayTrust {
+        pane: PaneId,
+        request: u64,
+        host: String,
+        port: u16,
+        fingerprint: String,
+        name_mismatch: Option<bool>,
+    },
+    GatewayPassword {
+        pane: PaneId,
+        request: u64,
+        label: String,
+    },
+    /// Sign-in confirmation only after the provider has verified the gateway.
+    GatewayLogin {
+        pane: PaneId,
+        request: u64,
+        host: String,
+        port: u16,
+    },
     Password {
         pane: PaneId,
         label: String,
@@ -1470,6 +1510,9 @@ impl fmt::Debug for Command {
             Self::AnswerInteractive { .. } => "AnswerInteractive",
             Self::AnswerJump { .. } => "AnswerJump",
             Self::AnswerTrust { .. } => "AnswerTrust",
+            Self::AnswerGatewayLogin { .. } => "AnswerGatewayLogin",
+            Self::AnswerGatewayPassword { .. } => "AnswerGatewayPassword",
+            Self::AnswerGatewayTrust { .. } => "AnswerGatewayTrust",
             Self::AnswerPassword { .. } => "AnswerPassword",
             Self::AnswerKeyFile { .. } => "AnswerKeyFile",
             Self::RdpInput { .. } => "RdpInput",
@@ -1532,6 +1575,9 @@ impl fmt::Debug for Event {
             Self::State { .. } => "State",
             Self::Jump { .. } => "Jump",
             Self::Trust { .. } => "Trust",
+            Self::GatewayLogin { .. } => "GatewayLogin",
+            Self::GatewayPassword { .. } => "GatewayPassword",
+            Self::GatewayTrust { .. } => "GatewayTrust",
             Self::Password { .. } => "Password",
             Self::Interactive { .. } => "Interactive",
             Self::RdpScreen { .. } => "RdpScreen",

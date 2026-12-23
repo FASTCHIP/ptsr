@@ -2575,7 +2575,12 @@ impl PtsrApp {
             self.challenge_pane = Some(pane);
         }
         let settings = &self.ws.snapshot.settings;
-        if settings.time_login_prompts && matches!(challenge, Challenge::Password { .. }) {
+        if settings.time_login_prompts
+            && matches!(
+                challenge,
+                Challenge::Password { .. } | Challenge::GatewayPassword { .. }
+            )
+        {
             self.challenge_secret
                 .expire_idle(ctx, settings.draft_idle_minutes);
         }
@@ -2597,7 +2602,18 @@ impl PtsrApp {
                     ui.label(format!("{}: {gateway}",t("Шлюз","Gateway")));ui.label(format!("{}: {target}",t("Назначение","Target")));
                     if let Some(fp)=fingerprint {ui.label(RichText::new(fp).monospace());ui.label(t("Сверьте отпечаток с администратором.","Verify the fingerprint with your administrator."));} else {ui.label(t("Соединение с конечным сервером ещё не открыто.","No connection to the target has been opened yet."));} true
                 }
-                Challenge::Trust { host, port, fingerprint,name_mismatch, .. } => {
+                Challenge::GatewayTrust { host, port, fingerprint, name_mismatch: None, .. } => {
+                    ui.heading(t("Маршрут через RD Gateway", "RD Gateway route"));
+                    ui.label(format!("{host}:{port}"));
+                    ui.label(RichText::new(fingerprint).monospace());
+                    ui.label(t(
+                        "Это отпечаток из профиля. Сертификат шлюза ещё не проверен. Разрешить проверку шлюза для этой попытки? Вход и доверие к цели подтверждаются отдельно.",
+                        "This is the configured pin. The gateway certificate has not been verified yet. Allow verification for this attempt? Sign-in and target trust are separate decisions.",
+                    ));
+                    true
+                }
+                Challenge::GatewayTrust { host, port, fingerprint, name_mismatch: Some(name_mismatch), .. }
+                | Challenge::Trust { host, port, fingerprint,name_mismatch, .. } => {
                     ui.heading(if rdp { t("Проверка сертификата RDP", "Verify RDP certificate") }
                         else { t("Проверка ключа сервера", "Verify server host key") });
                     ui.label(format!("{host}:{port}"));
@@ -2609,7 +2625,20 @@ impl PtsrApp {
                     ) } else { t("Сверьте отпечаток с администратором. Подтверждение ключа не выполняет вход.", "Verify the fingerprint with your administrator. Trusting it does not sign you in.") });
                     true
                 }
-                Challenge::Password { label, .. } => {
+                Challenge::GatewayLogin { host, port, .. } => {
+                    ui.heading(t("Авторизация на RD Gateway", "RD Gateway sign-in"));
+                    ui.label(format!("{host}:{port}"));
+                    ui.label(t(
+                        "Имя и отпечаток шлюза подтверждены провайдером и сверены с маршрутом. Разрешить вход на шлюз для этой попытки? Канал к цели ещё не открыт.",
+                        "The provider verified the gateway identity and the pin matches the route. Allow gateway sign-in for this attempt? The target channel is not open yet.",
+                    ));
+                    ui.label(t(
+                        "Учётные данные цели на этом шаге не запрашиваются и не передаются.",
+                        "Target credentials are not requested or sent at this step.",
+                    ));
+                    true
+                }
+                Challenge::GatewayPassword { label, .. } | Challenge::Password { label, .. } => {
                     ui.heading(t("Одноразовый запрос пароля", "One-time password prompt"));
                     ui.label(label);
                     if self.challenge_secret.needs_reentry() {
@@ -2642,6 +2671,8 @@ impl PtsrApp {
                     ui.button(match challenge {
                         Challenge::Jump { step:ptsr_model::JumpStep::ContinueToGateway, .. } => t("Продолжить ко второму шлюзу", "Connect to second gateway"),
                         Challenge::Jump { step:ptsr_model::JumpStep::Continue, .. } => t("Продолжить к серверу", "Continue to target"),
+                        Challenge::GatewayLogin { .. } => t("Войти на шлюз", "Sign in to gateway"),
+                        Challenge::GatewayTrust { name_mismatch: None, .. } => t("Проверить шлюз", "Verify gateway"),
                         _ => t("Доверять", "Trust"),
                     }).clicked()
                 } else {
@@ -2688,6 +2719,33 @@ impl PtsrApp {
                         pane,
                         fingerprint,
                         accept: accept && !cancel,
+                    });
+                }
+                Challenge::GatewayTrust {
+                    request,
+                    fingerprint,
+                    ..
+                } => {
+                    self.ws.send(Command::AnswerGatewayTrust {
+                        pane,
+                        request,
+                        fingerprint,
+                        accept: accept && !cancel,
+                    });
+                }
+                Challenge::GatewayLogin { request, .. } => {
+                    self.ws.send(Command::AnswerGatewayLogin {
+                        pane,
+                        request,
+                        accept: accept && !cancel,
+                    });
+                }
+                Challenge::GatewayPassword { .. } if cancel => self.ws.cancel_rdp_login(pane),
+                Challenge::GatewayPassword { request, .. } => {
+                    self.ws.send(Command::AnswerGatewayPassword {
+                        pane,
+                        request,
+                        answer: self.challenge_secret.take(),
                     });
                 }
                 Challenge::Password { .. } if cancel && rdp => self.ws.cancel_rdp_login(pane),

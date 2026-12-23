@@ -15,6 +15,7 @@ fn default_format_preserves_display_options_but_not_clipboard_consent() {
     let h = tempfile::tempdir().unwrap();
     let mut src = Store::open(&h.path().join("source")).unwrap();
     let opts = Options {
+        rd_gateway: None,
         nla: ptsr_model::rdp::Nla::ConfirmNtlm,
         strict_name: true,
         dual_monitor: true,
@@ -429,6 +430,7 @@ fn draft_with(policy: ptsr_model::rdp::clipboard::Policy) -> ProfileDraft {
         gateway: None,
         icon: None,
         rdp_options: Options {
+            rd_gateway: None,
             nla: ptsr_model::rdp::Nla::ConfirmNtlm,
             strict_name: true,
             dual_monitor: false,
