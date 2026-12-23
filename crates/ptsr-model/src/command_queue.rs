@@ -139,6 +139,7 @@ fn target(c: &Command) -> Option<PaneId> {
         | Command::DownloadSelection { pane, .. }
         | Command::PauseTransfer { pane, .. }
         | Command::CancelTransfer { pane, .. }
+        | Command::DeleteSelection { pane, .. }
         | Command::Delete { pane, .. } => Some(*pane),
         _ => opening(c),
     }

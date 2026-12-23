@@ -843,12 +843,23 @@ impl PtsrApp {
                     }
                 });
         });
+        // A direct command even at 650x420 / 150%: keep the icon and the
+        // accessible name when a long caption would hide the session tools.
+        let room = ui.available_width();
+        let label_accounts = if compact {
+            room >= 445.
+        } else if wide {
+            room >= 990.
+        } else {
+            room >= 685.
+        };
         if ui
             .add_enabled(can_edit, Icon::New.button(t("Новая сессия", "New session")))
             .clicked()
         {
             self.new_profile();
         }
+        self.accounts_button(ui, lang, can_edit, false, label_accounts);
         if !wide {
             self.settings_button(ui, lang, can_edit);
         }
@@ -882,6 +893,29 @@ impl PtsrApp {
                 self.settings_button(ui, lang, can_edit);
                 self.security_button(ui, lang, can_edit, false);
             });
+        }
+    }
+    fn accounts_button(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        can_edit: bool,
+        menu: bool,
+        caption: bool,
+    ) {
+        let title = lang.text("Учётные записи", "Accounts");
+        let button = ui.add_enabled(
+            can_edit,
+            Icon::Accounts.button(if caption { title } else { "" }),
+        );
+        ui.ctx()
+            .accesskit_node_builder(button.id, |node| node.set_label(title));
+        if button.on_hover_text(title).clicked() {
+            if menu {
+                ui.close();
+            }
+            self.account_query.clear();
+            self.dialog = Some(Dialog::Accounts);
         }
     }
     fn settings_button(&mut self, ui: &mut Ui, lang: Language, can_edit: bool) {
@@ -967,17 +1001,7 @@ impl PtsrApp {
                 ui.close();
                 self.ws.exchange.open(crate::exchange::Direction::Export);
             }
-            if ui
-                .add_enabled(
-                    can_edit,
-                    Icon::Accounts.button(t("Учётные записи", "Accounts")),
-                )
-                .clicked()
-            {
-                ui.close();
-                self.account_query.clear();
-                self.dialog = Some(Dialog::Accounts);
-            }
+            self.accounts_button(ui, lang, can_edit, true, true);
         });
         if compact {
             Self::submenu(ui, t("Сеанс", "Session"), |ui| {

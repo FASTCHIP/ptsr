@@ -121,6 +121,19 @@ if (deleteFixture) {
   for (const p of ['/trash/file.txt','/trash/full/child.txt']) meta.set(p,{mode:0o100600,uid:1000,gid:1000,mtime:1700000000});
   for (const p of ['/trash/file.txt','/trash/empty','/trash/full']) deletable.add(p);
 }
+// Memory-only batch data. The old single-entry fixture keeps its strict allowlist.
+const batchFixture = deleteFixture && process.argv.includes('--batch-fixture');
+if (batchFixture) {
+  dirs.add('/trash/full/deeper');
+  files.set('/trash/full/deeper/child.txt', Buffer.from('inner'));
+  files.set('/trash/full/link', Buffer.from('/outside'));
+  files.set('/outside', Buffer.from('untouched'));
+  files.set('/trash/full-old', Buffer.from('also untouched'));
+  for (const p of ['/trash/full/deeper','/trash/full/deeper/child.txt','/trash/full/link','/outside','/trash/full-old']) {
+    meta.set(p,{mode:dirs.has(p)?0o40755:p.endsWith('/link')?0o120777:0o100600,uid:1000,gid:1000,mtime:1700000000});
+  }
+  for (const p of ['/trash/full/child.txt','/trash/full/deeper','/trash/full/deeper/child.txt','/trash/full/link']) deletable.add(p);
+}
 // Mode fixtures: one entry per case the client must handle. The peer applies
 // exactly the value it is given (a real server would keep its own type bits),
 // so a client that sends bare permission bits fails the readback instead of
@@ -225,6 +238,7 @@ function makeSftp(sftp, connection) {
   const get = h => handles.get(h.toString('hex'));
   const entry = (p, name) => ({ filename: name, longname: name, attrs: attributes(p) });
   sftp.on('REALPATH', (id, p) => {
+    if (batchFixture && p === '/trash/full/link') throw Error('followed link');
     const real = p === '.' ? '/' : p;
     if (!dirs.has(real) && !files.has(real)) return missing(id);
     sftp.name(id, [entry(real, real)]);
@@ -351,6 +365,7 @@ function makeSftp(sftp, connection) {
     // Prove the existing destination is never unlinked.
     if (!p.split('/').pop().startsWith('.ptsr-')) {
       removeRequests++;
+      if (batchFixture && process.argv.includes('--deny-nested') && p === '/trash/full/deeper/child.txt') return sftp.status(id, S.PERMISSION_DENIED);
       // Only the entry the user confirmed may leave the peer.
       if (!deletable.delete(p)) throw Error(`attempted to remove ${p}`);
       if (!files.delete(p)) return missing(id);

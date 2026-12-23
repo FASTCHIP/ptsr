@@ -126,6 +126,7 @@ pub(crate) enum FileOp {
     /// and it must still arrive while another transfer is running.
     Cancel(u64),
     Pause(u64, bool),
+    DeleteSelection(ptsr_model::RemovalSelection),
     Delete {
         dir: String,
         name: String,
@@ -186,6 +187,12 @@ impl FileOp {
                 pane,
                 doc: *doc,
                 reply: ptsr_model::EditorReply::Failed(message),
+            },
+            Self::DeleteSelection(selection) => Event::RemovalFinished {
+                pane,
+                root: selection.root.clone(),
+                listing: selection.listing,
+                message,
             },
             Self::List { request, .. } => Event::DirectoryError {
                 pane,

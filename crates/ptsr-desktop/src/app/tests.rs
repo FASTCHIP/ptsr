@@ -4,6 +4,9 @@ use eframe::egui::{Color32, FullOutput, Pos2, RawInput, Rect, Shape};
 use ptsr_model::{EditorEncoding, Entry, Snapshot};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+#[path = "ux_checks.rs"]
+mod ux_checks;
+
 pub(super) fn fixture() -> (PtsrApp, Sender<Event>, Receiver<Command>) {
     let (tx, command_rx) = channel();
     let (event_tx, rx) = channel();

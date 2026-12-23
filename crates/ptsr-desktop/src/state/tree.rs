@@ -11,8 +11,58 @@ fn beneath(path: &str, root: &str) -> bool {
 impl Sftp {
     pub fn clear_tree(&mut self) {
         self.selection = None;
+        self.marked.clear();
+        self.anchor = None;
+        self.listing = None;
         self.branches.clear();
         self.branch_pending = None;
+    }
+    pub fn visible_targets(
+        &self,
+        paths: &std::collections::BTreeSet<String>,
+    ) -> Vec<ptsr_model::RemovalTarget> {
+        let mut targets = Vec::new();
+        for (dir, entries) in std::iter::once((&self.path, &self.entries)).chain(&self.branches) {
+            for entry in entries {
+                let full = format!("{}/{}", dir.trim_end_matches('/'), entry.name);
+                if paths.contains(&full) {
+                    targets.push(ptsr_model::RemovalTarget {
+                        parent: dir.clone(),
+                        entry: entry.clone(),
+                    });
+                }
+            }
+        }
+        targets
+    }
+    pub fn sync_single(&mut self) {
+        // Never pick an arbitrary destination or file for an unrelated operation.
+        self.selection = None;
+        if self.marked.len() == 1
+            && let Some(target) = self.visible_targets(&self.marked).pop()
+        {
+            self.selection = Some(if target.entry.is_dir {
+                (self.marked.first().unwrap().clone(), None)
+            } else {
+                (target.parent, Some(target.entry.name))
+            });
+        }
+    }
+    pub fn selection_live(&self, sel: &ptsr_model::RemovalSelection) -> bool {
+        if self.listing != Some(sel.listing)
+            || self.path != sel.root
+            || !self.listing_ready()
+            || self.removing.is_some()
+            || sel.targets.is_empty()
+        {
+            return false;
+        }
+        let paths = sel
+            .targets
+            .iter()
+            .map(|t| format!("{}/{}", t.parent.trim_end_matches('/'), t.entry.name))
+            .collect();
+        self.visible_targets(&paths) == sel.targets
     }
     pub fn room_for_branch(&self, depth: usize) -> bool {
         self.branches.len() < MAX_BRANCHES && depth < MAX_DEPTH && self.branch_pending.is_none()
@@ -100,6 +150,13 @@ impl Sftp {
             .is_some_and(|(p, _)| beneath(p, path))
         {
             self.selection = None;
+        }
+        self.marked.retain(|p| !beneath(p, path));
+        if self.anchor.as_ref().is_some_and(|p| beneath(p, path)) {
+            self.anchor = None;
+        }
+        if !self.marked.is_empty() {
+            self.sync_single();
         }
     }
 }

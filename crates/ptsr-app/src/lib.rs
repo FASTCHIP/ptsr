@@ -1305,6 +1305,9 @@ impl Controller {
             Command::CancelTransfer { pane, transfer } => {
                 self.files(pane, FileOp::Cancel(transfer))
             }
+            Command::DeleteSelection { pane, selection } => {
+                self.files(pane, FileOp::DeleteSelection(selection))
+            }
             Command::Delete {
                 pane,
                 dir,

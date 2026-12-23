@@ -426,6 +426,7 @@ impl Workspace {
                     tab.sftp.deadline = None;
                     tab.sftp.address.clone_from(&path);
                     tab.sftp.path = path;
+                    tab.sftp.listing = Some(request);
                     tab.sftp.entries = entries;
                 }
             }
@@ -792,6 +793,28 @@ impl Workspace {
                             eta_secs,
                         },
                     );
+                }
+            }
+            Event::RemovalFinished {
+                pane,
+                root,
+                listing,
+                message,
+            } => {
+                let Some(tab) = self
+                    .tab_mut(pane)
+                    .filter(|tab| tab.connected_ssh() && tab.sftp.removing == Some(listing))
+                else {
+                    return;
+                };
+                tab.sftp.removing = None;
+                // A failed operation can still have removed children. A refresh
+                // must never navigate back from a more recent directory request.
+                if tab.sftp.path == root && tab.sftp.listing == Some(listing) {
+                    self.refresh_dir(pane, root);
+                }
+                if let Some(tab) = self.tab_mut(pane) {
+                    tab.sftp.message = message;
                 }
             }
             Event::Deleted { pane, dir, name } => {

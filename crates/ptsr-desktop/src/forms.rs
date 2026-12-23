@@ -1511,6 +1511,10 @@ pub(crate) enum Dialog {
         pane: ptsr_model::PaneId,
         profile: ProfileMeta,
     },
+    RemoveSelection {
+        pane: ptsr_model::PaneId,
+        selection: ptsr_model::RemovalSelection,
+    },
     DeleteRemote {
         pane: u64,
         dir: String,

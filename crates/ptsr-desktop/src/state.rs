@@ -90,6 +90,11 @@ pub(crate) struct Sftp {
     pub message: String,
     /// (directory, optional basename); no selection means upload to the root view.
     pub selection: Option<(String, Option<String>)>,
+    /// Absolute paths are local to this pane. A name alone is not a tree identity.
+    pub marked: std::collections::BTreeSet<String>,
+    pub anchor: Option<String>,
+    pub listing: Option<u64>,
+    pub removing: Option<u64>,
     pub branches: std::collections::BTreeMap<String, Vec<Entry>>,
     pub branch_pending: Option<(u64, String, Instant)>,
     /// Result of the last comparison of the remote folder with the local one.

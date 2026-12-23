@@ -666,6 +666,33 @@ impl PtsrApp {
                         DialogAction::Stay
                     }
                 }
+                Dialog::RemoveSelection { pane, selection } => {
+                    let live = self.ws.active == Some(*pane) && self.ws.tab(*pane).is_some_and(|tab| tab.connected_ssh() && tab.sftp.selection_live(selection));
+                    let folders = selection.targets.iter().filter(|target| target.entry.is_dir).count();
+                    ui.set_max_width((ctx.content_rect().width() - 48.).clamp(350., 490.));
+                    ui.heading(t("Удаление с сервера", "Delete from server"));
+                    ui.label(format!("{}: {} · {}: {}",t("Выбрано", "Selected"),selection.targets.len(),t("Папок", "Folders"),folders));
+                    ScrollArea::vertical().id_salt(("remove-rows", *pane, selection.listing)).min_scrolled_height(28.).max_height((ctx.content_rect().height()-190.).clamp(28.,215.)).show(ui, |ui| {
+                        for target in &selection.targets {
+                            let full = super::sidebar::remote_join(&target.parent, &target.entry.name);
+                            let path = if target.entry.is_dir {format!("{full}/")} else {full};
+                            ui.add(egui::Label::new(RichText::new(path).monospace()).wrap());
+                        }
+                    });
+                    let action = if folders > 0 {
+                        warning(ui, t("Папки и всё их содержимое будут удалены безвозвратно. Ссылки удаляются без перехода по ним.", "Folders and all their contents will be permanently deleted. Links are removed, not followed."));
+                        t("Удалить с содержимым", "Delete with contents")
+                    } else {
+                        warning(ui, t("Файлы будут удалены безвозвратно.", "Files will be permanently deleted."));
+                        t("Удалить выбранное", "Delete selected")
+                    };
+                    if !live {
+                        warning(ui, t("Список или сеанс изменился. Выберите объекты заново.", "Listing or session changed. Select again."));
+                    }
+                    if ui.add_enabled(live, Button::new(action)).clicked() {
+                        DialogAction::Send(Command::DeleteSelection {pane: *pane,selection: selection.clone()})
+                    } else {DialogAction::Stay}
+                }
                 Dialog::DeleteRemote {
                     pane,
                     dir,
@@ -680,10 +707,9 @@ impl PtsrApp {
                     ui.label(
                         RichText::new(super::sidebar::remote_join(dir, name)).monospace(),
                     );
-                    ui.small(t(
-                        "Удаляется один выбранный объект. Папка — только если она пуста; вложенные файлы не затрагиваются.",
-                        "Only the selected entry is deleted. A folder only when it is empty; nested files are untouched.",
-                    ));
+                    if *is_dir {
+                        ui.small(t("Только пустая папка.", "Empty folder only."));
+                    }
                     warning(
                         ui,
                         t(
@@ -1059,6 +1085,17 @@ impl PtsrApp {
                     form.confirm = None;
                 }
                 self.dialog = Some(dialog);
+            }
+            DialogAction::Send(Command::DeleteSelection { pane, selection }) => {
+                let listing = selection.listing;
+                if self.ws.send(Command::DeleteSelection { pane, selection }) {
+                    if let Some(tab) = self.ws.tab_mut(pane) {
+                        tab.sftp.removing = Some(listing);
+                        tab.sftp.message = t("Удаление…", "Deleting…").into();
+                    }
+                } else {
+                    self.dialog = Some(dialog);
+                }
             }
             DialogAction::Send(command) => {
                 let accounts = matches!(

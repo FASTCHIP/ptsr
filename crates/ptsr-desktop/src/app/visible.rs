@@ -15,10 +15,36 @@ pub(super) fn rows(
     if len == 0 {
         return;
     }
-    #[cfg(test)]
-    let mut row = |ui: &mut Ui, index| {
+    // Paint in the existing row and its gutter, never insert a widget or
+    // change the measured row height used for keyboard navigation and culling.
+    let mut row = |ui: &mut Ui, index: usize| {
+        #[cfg(test)]
         BUILT.set(BUILT.get() + 1);
+        let top = ui.cursor().top();
+        let left = ui.cursor().left();
+        let right = left + ui.available_width();
+        let underlay = ui.painter().add(egui::Shape::Noop);
         row(ui, index);
+        let bottom = ui.cursor().top() - ui.spacing().item_spacing.y * 0.5;
+        let rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+        if rect.is_positive() && ui.is_rect_visible(rect) {
+            let ink = ui.visuals().text_color();
+            if index % 2 == 1 {
+                ui.painter().set(
+                    underlay,
+                    egui::Shape::rect_filled(
+                        rect,
+                        2.,
+                        ink.gamma_multiply(if ui.visuals().dark_mode { 0.064 } else { 0.045 }),
+                    ),
+                );
+            }
+            ui.painter().hline(
+                left..=right,
+                bottom,
+                Stroke::new(1., ink.gamma_multiply(0.23)),
+            );
+        }
     };
     let top = ui.cursor().top();
     row(ui, 0);

@@ -430,6 +430,22 @@ pub struct Entry {
     /// matches. `None` means the listing carried no mode at all.
     pub mode: Option<u32>,
 }
+
+/// A complete SFTP row, including its containing directory in the visible tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovalTarget {
+    pub parent: String,
+    pub entry: Entry,
+}
+
+/// Separate from the non-recursive, single-entry Delete command. This is emitted
+/// only after confirming the enumerated targets and all contents of selected folders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovalSelection {
+    pub root: String,
+    pub listing: u64,
+    pub targets: Vec<RemovalTarget>,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JumpStep {
     GatewayKey,
@@ -964,6 +980,10 @@ pub enum Command {
         pane: PaneId,
         transfer: u64,
     },
+    DeleteSelection {
+        pane: PaneId,
+        selection: RemovalSelection,
+    },
     /// Delete one entry the user confirmed in a listing. `is_dir` is what the
     /// row showed; the transport refuses when the entry is no longer that type.
     Delete {
@@ -1308,6 +1328,13 @@ pub enum Event {
         /// Whole seconds left; `None` while the rate is unknown.
         eta_secs: Option<u64>,
     },
+    /// One final outcome, including partial failure. Refresh only the matching view.
+    RemovalFinished {
+        pane: PaneId,
+        root: String,
+        listing: u64,
+        message: String,
+    },
     /// One confirmed entry was removed; `dir` is the listing that showed it.
     Deleted {
         pane: PaneId,
@@ -1496,6 +1523,7 @@ impl fmt::Debug for Command {
             Self::DownloadSelection { .. } => "DownloadSelection",
             Self::CancelTransfer { .. } => "CancelTransfer",
             Self::PauseTransfer { .. } => "PauseTransfer",
+            Self::DeleteSelection { .. } => "DeleteSelection",
             Self::Delete { .. } => "Delete",
             Self::Chmod { .. } => "Chmod",
             Self::CompareDirs { .. } => "CompareDirs",
@@ -1555,6 +1583,7 @@ impl fmt::Debug for Event {
             Self::DownloadTarget { .. } => "DownloadTarget",
             Self::TransferUpdate { .. } => "TransferUpdate",
             Self::TransferProgress { .. } => "TransferProgress",
+            Self::RemovalFinished { .. } => "RemovalFinished",
             Self::Deleted { .. } => "Deleted",
             Self::ModeChanged { .. } => "ModeChanged",
             Self::Compared { .. } => "Compared",

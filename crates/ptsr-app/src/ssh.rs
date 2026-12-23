@@ -766,7 +766,7 @@ async fn file_operation(
         FileOp::ForgetText(_) => unreachable!("handled without network"),
         FileOp::List { request, path } => {
             let listing = channel
-                .read_dir(path)
+                .read_listing(path, *request)
                 .await
                 .map_err(|e| from_ssh(lane, e))?;
             let entries = listing
@@ -899,6 +899,36 @@ async fn file_operation(
                     lane.text("Получено", "Downloaded"),
                     lane.text("байт", "bytes")
                 ),
+            })
+        }
+        FileOp::DeleteSelection(selection) => {
+            let report = channel
+                .remove_selection(selection)
+                .await
+                .map_err(|e| from_ssh(lane, e))?;
+            let message = if let Some(path) = report.stopped_at {
+                format!(
+                    "{}: {}/{} · {}: {path}",
+                    lane.text(
+                        "Удаление остановлено. Подтверждено",
+                        "Deletion stopped. Confirmed"
+                    ),
+                    report.removed,
+                    report.planned,
+                    lane.text("Проверьте на сервере", "Verify on the server")
+                )
+            } else {
+                format!(
+                    "{}: {}",
+                    lane.text("Удалено объектов", "Items deleted"),
+                    report.removed
+                )
+            };
+            Ok(Event::RemovalFinished {
+                pane,
+                root: selection.root.clone(),
+                listing: selection.listing,
+                message,
             })
         }
         FileOp::Delete { dir, name, is_dir } => {
