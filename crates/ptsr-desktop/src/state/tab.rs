@@ -10,7 +10,8 @@ pub(crate) struct Tab {
     pub sftp: Sftp,
     pub mux: mux::Panel,
     pub metrics: Option<ptsr_model::MetricsState>,
-    /// Changes when SSH retires a transport but reuses this pane for a retry.
+    /// Per-pane transport epoch. Despite the historical name, RDP also reuses
+    /// panes. The protocol is fixed for the lifetime of a pane.
     pub ssh_generation: u64,
     /// Content-free session journal; `Some` only after explicit consent.
     pub journal: Option<ptsr_model::SessionJournal>,
@@ -52,6 +53,14 @@ pub(crate) enum Content {
 }
 
 impl Tab {
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.ssh_generation
+    }
+
+    pub(super) fn retire_transport(&mut self) {
+        self.ssh_generation = self.ssh_generation.wrapping_add(1);
+    }
+
     /// The appearance a new or restored pane starts from. Restored panes hold no
     /// session, so they take the current settings as their base.
     pub(super) fn new_style(settings: &Settings) -> ptsr_terminal::style::SessionStyle {

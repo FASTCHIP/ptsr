@@ -4,6 +4,8 @@ mod audio_headless;
 #[cfg(test)]
 mod audio_shutdown;
 mod clipboard;
+#[cfg(feature = "desktop")]
+pub mod d7_provider;
 mod interchange;
 #[cfg(feature = "desktop")]
 mod launch;
@@ -15,7 +17,7 @@ mod system_audio;
 mod terminals;
 use anyhow::{Context, Result, anyhow, bail};
 #[cfg(feature = "desktop")]
-pub use launch::{desktop_entry, desktop_entry_with_audio_devices};
+pub use launch::{desktop_entry, desktop_entry_with_audio_devices, desktop_entry_with_provider};
 use ptsr_model::command_queue::{
     self, COMMAND_CAPACITY, CommandReceiver, CommandSender, Delivery, MAX_PANES,
     RDP_INPUT_CANCELLED,

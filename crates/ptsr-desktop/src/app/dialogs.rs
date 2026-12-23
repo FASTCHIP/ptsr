@@ -161,13 +161,18 @@ impl PtsrApp {
                             form.share_read_refused();
                         }
                     }
-                    form.ui(
+                    let provider = self.provider.as_mut().zip(self.ws.profile())
+                        .filter(|_| self.ws.ready && !self.ws.offline)
+                        .map(|(panel, selected)| crate::d7_actions::ProfilePanel {
+                            panel: panel.as_mut(), selected, revision: self.ws.book_epoch,
+                        });
+                    form.ui_with_provider(
                         ui,
                         lang,
                         &self.ws.snapshot.accounts,
                         &self.ws.snapshot.profiles,
-                        &self.ws.share,
-                        &self.ws.drive,
+                        (&self.ws.share, &self.ws.drive),
+                        provider,
                     )
                     .map_or(DialogAction::Stay, |command| match command {
                         // The grant write goes through the workspace, which marks

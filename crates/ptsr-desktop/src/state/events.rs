@@ -221,6 +221,14 @@ impl Workspace {
                     if stage != Stage::Connected {
                         tab.mux_reset();
                     }
+                    // The RDP retry can complete in this same poll, without a
+                    // disconnected frame. Retire the old address exactly once.
+                    if tab.protocol == Some(Protocol::Rdp)
+                        && tab.stage == Stage::Connected
+                        && stage == Stage::Connecting
+                    {
+                        tab.retire_transport();
+                    }
                     // The next Connected may be rendered before its RdpScreen arrives.
                     if stage == Stage::Connecting
                         && let Content::Desktop(view) = &mut tab.content
@@ -731,7 +739,7 @@ impl Workspace {
                     if tab.connected_ssh() {
                         // A retry reuses the pane, not the user's recording consent.
                         tab.stop_journal("disconnect");
-                        tab.ssh_generation = tab.ssh_generation.wrapping_add(1);
+                        tab.retire_transport();
                         tab.metrics = None;
                         tab.stage = Stage::Connecting;
                         tab.message.clear();

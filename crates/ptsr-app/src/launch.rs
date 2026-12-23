@@ -425,19 +425,33 @@ fn desktop_audio_factory() -> Option<fn() -> AudioDevices> {
 }
 
 pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    desktop_with_factory(args, desktop_audio_factory())
+    desktop_with_factory(args, desktop_audio_factory(), Default::default())
+}
+
+/// A host may supply a broker already bound to its remote-session service.
+/// The standard executable has no such binding and never falls back to local signing.
+pub fn desktop_entry_with_provider(
+    args: impl IntoIterator<Item = OsString>,
+    provider: impl crate::d7_provider::Provider + 'static,
+) -> ExitCode {
+    desktop_with_factory(
+        args,
+        desktop_audio_factory(),
+        crate::d7_provider::Client::new(provider),
+    )
 }
 
 pub fn desktop_entry_with_audio_devices(
     args: impl IntoIterator<Item = OsString>,
     devices: AudioDevices,
 ) -> ExitCode {
-    desktop_with_factory(args, Some(move || devices))
+    desktop_with_factory(args, Some(move || devices), Default::default())
 }
 
 fn desktop_with_factory(
     args: impl IntoIterator<Item = OsString>,
     factory: Option<impl FnOnce() -> AudioDevices + Send + 'static>,
+    provider: crate::d7_provider::Client,
 ) -> ExitCode {
     let action = match parse(args) {
         Ok(a) => a,
@@ -544,12 +558,13 @@ fn desktop_with_factory(
                     return ExitCode::FAILURE;
                 }
             };
-            let view = ptsr_desktop::run_with_queues(
+            let view = ptsr_desktop::run_with_services(
                 tx,
                 rx,
                 Some(path.join("journals")),
                 discovery,
                 Some(path.join("print-queues")),
+                Some(Box::new(provider)),
             );
             let result = backend.join();
             if let Err(err) = view {

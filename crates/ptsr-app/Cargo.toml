@@ -40,3 +40,4 @@ vt100 = "=0.18.1"
 
 [target.'cfg(windows)'.dependencies]
 cpal = { version = "=0.15.3", optional = true, default-features = false }
+windows = { version = "=0.62.2", features = ["Foundation", "Foundation_Collections", "Security_Cryptography", "Security_Cryptography_Certificates", "Storage_Streams", "Devices_SmartCards", "Devices_Enumeration", "Security_Credentials_UI", "Security_Credentials"] }
