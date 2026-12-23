@@ -108,6 +108,11 @@ impl Secret {
     pub fn empty(&self) -> bool {
         self.value.is_empty()
     }
+    pub(crate) fn transfer_ready(&self, repeat: Option<&Self>) -> bool {
+        self.value.len() <= 1024
+            && self.value.trim().chars().take(12).count() == 12
+            && repeat.is_none_or(|other| other.value == self.value)
+    }
     pub fn take(&mut self) -> SecretText {
         self.reveal_until = None;
         SecretText::new(std::mem::take(&mut *self.value))
@@ -881,6 +886,9 @@ impl ProfileForm {
         }
         self.share.asked = Some(id.clone());
         self.share.refused = None;
+        // A fresh read is never the write this page was waiting on: an answer
+        // that timed out must not leave the spinner labelled "Saving…".
+        self.share.written = None;
         Some(id)
     }
 
@@ -1432,6 +1440,13 @@ pub(crate) enum LiveStop {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct SecurityForm {
+    pub stop: LiveStop,
+    pub read_busy: bool,
+    pub refresh_held: bool,
+}
+
 pub(crate) enum Dialog {
     About,
     Tools(crate::tools::Tool),
@@ -1463,6 +1478,12 @@ pub(crate) enum Dialog {
         stale: bool,
     },
     PrintOnce(ProfileMeta),
+    AudioOnce {
+        profile: ProfileMeta,
+        selected: [Option<usize>; 2],
+        playback: bool,
+        capture: bool,
+    },
     SoundOnce(ProfileMeta),
     ToneOnce(ProfileMeta),
     DuplexOnce(ProfileMeta),
@@ -1476,6 +1497,10 @@ pub(crate) enum Dialog {
         profile: ProfileMeta,
     },
     ReaderOnce(ProfileMeta),
+    ChoosePrinter {
+        pane: ptsr_model::PaneId,
+        selection: crate::print::Selection,
+    },
     SavePrint {
         pane: ptsr_model::PaneId,
         selection: crate::picker::Selection,
@@ -1552,7 +1577,8 @@ pub(crate) enum Dialog {
     /// Pinned RDP certificates: list with masked fingerprints and a two-step
     /// revoke. The store refuses a stale row, so the window only proposes.
     Trust(TrustForm),
-    Security(LiveStop),
+    Security(SecurityForm),
+    WindowLock(Box<crate::app::idle_lock::Setup>),
     Drafts,
     DraftDestination {
         name: String,
@@ -1581,6 +1607,7 @@ pub(crate) struct SettingsForm {
 impl Dialog {
     pub(crate) fn expire_draft(&mut self, ctx: &egui::Context, minutes: Option<u8>) {
         let input = match self {
+            Self::WindowLock(form) => return form.expire(ctx),
             Self::Profile(form) => form.password.as_mut(),
             Self::Account(form) => &mut form.password,
             _ => return,
@@ -1650,6 +1677,7 @@ pub(crate) enum DialogAction {
     Settings(Settings),
     ConnectOnce,
     WritePrint(PathBuf),
+    SubmitPrint,
     ConnectTelnet(ProfileMeta),
     /// One edit of the saved tunnel rules; applied by the workspace, which
     /// persists the list only after the store delivered its record.
@@ -2506,6 +2534,31 @@ mod rdp_share_page_tests {
         );
         assert_eq!(written_root(&held[0], "p1").as_deref(), Some(dir.as_path()));
         assert!(frame(&mut form, &own).is_empty(), "and never twice");
+    }
+
+    /// A fresh read is not the write the page was waiting on: after a write
+    /// timed out, asking the store again must show "Reading…", while the write
+    /// that is actually in flight keeps its own label.
+    #[test]
+    fn a_fresh_read_never_keeps_the_previous_write_spinner() {
+        let mut form = grant_form();
+        form.share.written = Some("p1".into());
+        assert_eq!(form.share_pending().as_deref(), Some("p1"));
+        assert!(
+            form.share.written.is_none(),
+            "a new read drops the stale write marker"
+        );
+        form.share.written = Some("p1".into());
+        assert_eq!(
+            form.share_pending(),
+            None,
+            "the in-flight write is still asked once"
+        );
+        assert_eq!(
+            form.share.written.as_deref(),
+            Some("p1"),
+            "the waiting write keeps its own label"
+        );
     }
 
     /// The gate behind the revoke button: each of the four inputs alone can

@@ -1,6 +1,7 @@
 //! An owned RDP desktop on the already-approved TLS socket.
 mod audin;
 mod auth;
+pub use auth::system_kerberos_available;
 pub mod clipboard;
 mod input;
 mod printer;
@@ -10,6 +11,7 @@ mod reader;
 pub use reader::ReaderSource;
 mod resize;
 mod sound;
+pub mod system_audio;
 mod wire;
 
 pub use audin::{PcmSource, SourceState};
@@ -57,7 +59,20 @@ const REACTIVATION_STEPS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
+    /// The provider refused the authentication tokens or credentials.
     Credssp,
+    /// The provider or target configuration could not be created.
+    Provider,
+    /// The provider/domain/KDC could not be reached or answered with a transport error.
+    ProviderUnavailable,
+    /// The server returned an explicit CredSSP error or an invalid server message.
+    ServerRefused,
+    /// The authentication deadline expired.
+    Timeout,
+    /// The login was cancelled by its owner.
+    Cancelled,
+    /// SSPI did not actually confirm the package required by the chosen mode.
+    Unconfirmed,
     Activation,
     Graphics,
     Input,
@@ -68,6 +83,12 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Credssp => "RDP authentication failed",
+            Self::Provider => "RDP authentication provider could not be started",
+            Self::ProviderUnavailable => "RDP authentication provider or domain is unavailable",
+            Self::ServerRefused => "RDP server refused authentication",
+            Self::Timeout => "RDP authentication timed out",
+            Self::Cancelled => "RDP authentication cancelled",
+            Self::Unconfirmed => "RDP authentication mechanism was not confirmed",
             Self::Activation => "RDP activation failed",
             Self::Graphics => "RDP graphics failed",
             Self::Input => "RDP input failed",
@@ -83,6 +104,19 @@ pub enum Step {
     Idle,
     Updated,
     Closed,
+}
+
+/// A pending inbound read still owes the microphone a tick. Always return
+/// control to the input/graphics loop after one bounded capture batch.
+fn after_inbound(
+    inbound: Result<Step, Failure>,
+    send_audio: impl FnOnce() -> Result<(), Failure>,
+) -> Result<Step, Failure> {
+    let step = inbound?;
+    if step != Step::Closed {
+        send_audio()?;
+    }
+    Ok(step)
 }
 
 /// Итог предложения локального текста удалённой стороне.
@@ -111,6 +145,7 @@ struct Finalized {
 }
 
 pub struct Desktop {
+    mechanism: crate::Protocol,
     wire: Wire<TlsStream>,
     stage: ActiveStage,
     image: DecodedImage,
@@ -126,16 +161,27 @@ pub struct Desktop {
 }
 
 impl Desktop {
+    /// Confirmed only after SSPI finalization and RDP activation.
+    pub fn mechanism(&self) -> crate::Protocol {
+        self.mechanism
+    }
+
+    /// Legacy NTLM-only entry point. Profile logins use the options API.
     pub fn login(tls: Trusted, username: &str, secret: SecretText) -> Result<Self, Failure> {
         Self::login_with_resolution(tls, username, secret, Default::default())
     }
+    /// Legacy NTLM-only entry point; never used to retry a Kerberos login.
     pub fn login_with_resolution(
         tls: Trusted,
         username: &str,
         secret: SecretText,
         resolution: ptsr_model::rdp::Resolution,
     ) -> Result<Self, Failure> {
-        Self::login_with_options(tls, username, secret, resolution, Default::default())
+        let options = ptsr_model::rdp::Options {
+            nla: ptsr_model::rdp::Nla::Ntlm,
+            ..Default::default()
+        };
+        Self::login_with_options(tls, username, secret, resolution, options)
     }
     pub fn login_with_options(
         tls: Trusted,
@@ -212,7 +258,7 @@ impl Desktop {
         device: Option<Rdpdr>,
         audio: Option<Audio>,
     ) -> Result<Self, Failure> {
-        let (wire, ready) =
+        let (wire, ready, mechanism) =
             auth::connect(tls, username, secret, resolution, options, device, audio)?;
         let (width, height) = (ready.desktop_size.width, ready.desktop_size.height);
         if !Frame::valid_size(width, height) {
@@ -249,6 +295,7 @@ impl Desktop {
         }
         .build();
         Ok(Self {
+            mechanism,
             wire,
             stage,
             image: DecodedImage::new(PixelFormat::RgbA32, width, height),
@@ -269,12 +316,7 @@ impl Desktop {
         if self.closed {
             return Ok(Step::Closed);
         }
-        let result = self.advance_once(screen).and_then(|step| {
-            if !matches!(step, Step::Closed) {
-                self.send_audio_input()?;
-            }
-            Ok(step)
-        });
+        let result = after_inbound(self.advance_once(screen), || self.send_audio_input());
         if !matches!(result, Ok(Step::Idle | Step::Updated)) {
             self.close();
         }
@@ -286,7 +328,7 @@ impl Desktop {
         let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() else {
             return Ok(());
         };
-        let Some(pdus) = channel.processor_mut().pull() else {
+        let Some(pdus) = channel.processor_mut().pull_tick() else {
             return Ok(());
         };
         let msgs = ironrdp_dvc::encode_dvc_messages(
@@ -299,7 +341,15 @@ impl Desktop {
             .stage
             .encode_dvc_messages(msgs)
             .map_err(|_| Failure::Transport)?;
-        self.wire.send(&bytes).map_err(|_| Failure::Transport)
+        // A stop may have raced packet construction. Do not send queued PCM.
+        let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() else {
+            return Ok(());
+        };
+        let wire = &mut self.wire;
+        channel
+            .processor_mut()
+            .deliver(|| wire.send(&bytes).map_err(|_| Failure::Transport))
+            .unwrap_or(Ok(()))
     }
 
     fn advance_once(&mut self, screen: &Screen) -> Result<Step, Failure> {
@@ -493,6 +543,14 @@ impl Desktop {
         self.drive_channel().map(|channel| channel.state())
     }
 
+    /// Withdraw the printer grant of this session, if a channel still holds one.
+    /// The drive and clipboard of the same RDPDR channel are untouched.
+    pub fn stop_printer(&mut self) {
+        if let Some(channel) = self.stage.get_svc_processor_mut::<Rdpdr>() {
+            channel.stop_printer();
+        }
+    }
+
     /// Whether the redirected drive finished its handshake and may serve files.
     /// `false` also means no drive was configured: nothing is advertised then.
     pub fn drive_ready(&mut self) -> bool {
@@ -601,6 +659,12 @@ impl Desktop {
 
     fn close(&mut self) {
         self.closed = true;
+        if let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() {
+            channel.processor_mut().finish();
+        }
+        if let Some(channel) = self.stage.get_svc_processor_mut::<sound::Sound>() {
+            channel.finish();
+        }
         let _ = self.wire.stream().sock.shutdown(Shutdown::Both);
     }
 }

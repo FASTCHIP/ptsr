@@ -4,6 +4,53 @@ use crate::{
     state::Challenge,
 };
 
+// A resize or a Snapshot can move a control between press and release.
+// Use the actual release, not a later movement in the same frame.
+fn security_clicked(button: &egui::Response) -> bool {
+    if !button.clicked_by(egui::PointerButton::Primary) {
+        return button.clicked(); // Keyboard or accessibility action.
+    }
+    button.ctx.input(|input| {
+        let mut releases = input.raw.events.iter().filter_map(|event| match event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                pos,
+                ..
+            } => Some(*pos),
+            _ => None,
+        });
+        releases
+            .next()
+            .is_some_and(|pos| button.interact_rect.contains(pos))
+            && releases.next().is_none()
+    })
+}
+
+fn audio_picker(
+    ui: &mut egui::Ui,
+    title: &str,
+    devices: &[ptsr_model::rdp::audio::Device],
+    selected: &mut Option<usize>,
+    placeholder: &str,
+) {
+    let display = |index: usize| format!("{}. {}", index + 1, devices[index].label());
+    // Keep choices inline: popup rows must never overlap the consent button.
+    if let Some(index) = *selected {
+        ui.label(format!("{title}: {}", display(index)));
+    } else {
+        ui.label(placeholder);
+    }
+    ScrollArea::vertical()
+        .id_salt(("audio-picker", title))
+        .max_height((ui.ctx().content_rect().height() * 0.13).clamp(48.0, 100.0))
+        .show(ui, |ui| {
+            for index in 0..devices.len() {
+                ui.selectable_value(selected, Some(index), display(index));
+            }
+        });
+}
+
 pub(super) enum LoginKey {
     Manual(crate::picker::Selection),
     Saved(ptsr_model::keys::KeyEntry),
@@ -81,6 +128,8 @@ impl PtsrApp {
         let modal_id = match &dialog {
             Dialog::Keys(_) => "ssh-key-manager",
             Dialog::Accounts => "account-book-manager",
+            Dialog::WindowLock(_) => "window-lock-settings",
+            Dialog::ChoosePrinter { .. } => "print-queue-picker",
             _ => "ptsr-dialog",
         };
         let result = egui::Modal::new(egui::Id::new(modal_id)).show(ctx, |ui| {
@@ -357,6 +406,104 @@ impl PtsrApp {
                         DialogAction::ConnectOnce
                     } else { DialogAction::Stay }
                 }
+                Dialog::AudioOnce { .. } if !self.system_audio_available => {
+                    ui.heading(t("Системный звук RDP", "RDP system audio"));
+                    if matches!(self.audio_scan, Some(super::AudioScan::Pending(_))) {
+                        ui.label(t("Поиск аудиоустройств…", "Looking for audio devices…"));
+                    } else if self.audio_devices.is_some() {
+                        warning(ui, t(
+                            "Нет доступных совместимых аудиоустройств.",
+                            "No compatible audio devices available.",
+                        ));
+                    } else {
+                        warning(ui, t(
+                            "В этой сборке нет адаптера системного звука.",
+                            "This build has no system audio adapter.",
+                        ));
+                    }
+                    DialogAction::Stay
+                }
+                Dialog::AudioOnce {
+                    profile,
+                    selected,
+                    playback,
+                    capture,
+                } => {
+                    ui.heading(t("Системный звук RDP", "RDP system audio"));
+                    if self.system_audio_simulated {
+                        warning(
+                            ui,
+                            t(
+                                "В этой сборке подключён локальный имитатор без звуковых устройств: фактическое воспроизведение и микрофон не используются.",
+                                "This build uses a local simulator without audio devices: there is no actual playback or microphone.",
+                            ),
+                        );
+                    }
+                    ui.label(format!(
+                        "{} — {}@{}:{}",
+                        profile.name, profile.username, profile.host, profile.port
+                    ));
+                    ui.label(t(
+                        "Только одна попытка входа. Сервер может сохранить звук с микрофона и передать свой. Остановить каждое направление можно в панели. При повторном входе разрешение не восстанавливается.",
+                        "One login attempt only. The server may record microphone audio and send its own. Stop each direction in the pane. Reconnection requires a new permission.",
+                    ));
+                    let devices = self.audio_devices.as_ref();
+                    if devices.is_some_and(|list| list.playback.is_empty()) {
+                        ui.label(t("Нет устройства вывода", "No output device"));
+                    } else {
+                        if let Some(list) = devices {
+                            let before = selected[0];
+                            audio_picker(
+                                ui, t("Вывод", "Output"), &list.playback,
+                                &mut selected[0], t("Выберите выход", "Select output"),
+                            );
+                            if selected[0] != before {
+                                *playback = false;
+                            }
+                        }
+                        ui.add_enabled_ui(selected[0].is_some(), |ui| {
+                            ui.checkbox(playback, t("Воспроизводить звук сервера", "Play server audio"));
+                        });
+                    }
+                    if devices.is_some_and(|list| list.capture.is_empty()) {
+                        ui.label(t("Нет устройства ввода", "No input device"));
+                    } else {
+                        if let Some(list) = devices {
+                            let before = selected[1];
+                            audio_picker(
+                                ui, t("Ввод", "Input"), &list.capture,
+                                &mut selected[1], t("Выберите вход", "Select input"),
+                            );
+                            if selected[1] != before {
+                                *capture = false;
+                            }
+                        }
+                        ui.add_enabled_ui(selected[1].is_some(), |ui| {
+                            ui.checkbox(
+                                capture,
+                                t(
+                                    "Разрешить серверу записывать микрофон",
+                                    "Allow the server to record the microphone",
+                                ),
+                            );
+                        });
+                    }
+                    let confirm = ui.add_enabled(
+                            !egui::Popup::is_any_open(ui.ctx())
+                                && (*playback || *capture)
+                                && (!*playback || selected[0].is_some())
+                                && (!*capture || selected[1].is_some()),
+                            egui::Button::new(t(
+                                "Разрешить на один вход",
+                                "Allow for this login",
+                            )),
+                        );
+                    if confirm.enabled() && security_clicked(&confirm) {
+                        DialogAction::ConnectOnce
+                    } else {
+                        DialogAction::Stay
+                    }
+                }
                 Dialog::DuplexOnce(profile) => {
                     ui.heading(t("Проверка звука RDP в обе стороны", "Two-way RDP sound check"));
                     ui.label(format!("{} — {}@{}:{}", profile.name, profile.username, profile.host, profile.port));
@@ -394,12 +541,42 @@ impl PtsrApp {
                     ui.heading(t("Приём задания печати по RDP", "Receive an RDP print job"));
                     ui.label(format!("{} — {}@{}:{}", profile.name, profile.username, profile.host, profile.port));
                     ui.label(t(
-                        "Только этот вход: одно задание до 1 МиБ в память. Без печати и автоматического сохранения.",
-                        "Only this login: one job up to 1 MiB in memory. No printing or automatic saving.",
+                        "Только этот вход: одно задание до 1 МиБ в память. Печать в выбранную очередь или сохранение — только отдельно по вашему выбору.",
+                        "Only this login: one job up to 1 MiB in memory. Sending to a chosen queue or saving requires a separate choice.",
                     ));
                     if ui.button(t("Разрешить на один вход", "Allow for this login")).clicked() {
                         DialogAction::ConnectOnce
                     } else { DialogAction::Stay }
+                }
+                Dialog::ChoosePrinter { pane, selection } => {
+                    if self.ws.active == Some(*pane)
+                        && let Some(tab) = self.ws.tab(*pane)
+                        && let crate::state::Content::Desktop(desktop) = &tab.content
+                        && let Some(crate::rdp_view::PrintJob::Ready(bytes)) = &desktop.print
+                    {
+                        // Keep the modal's Cancel button outside the scrollable body.
+                        ui.set_width((ctx.content_rect().width() - 48.).clamp(350., 560.));
+                        // Keep the viewport stable across loading, checks and pane changes.
+                        let height = (ctx.content_rect().height() - 88.).clamp(95., 560.);
+                        let submit = ScrollArea::vertical()
+                            .id_salt(("print-queues", *pane))
+                            .auto_shrink([false, false])
+                            .min_scrolled_height(height)
+                            .max_height(height)
+                            .show(ui, |ui| {
+                                match self.ws.group(*pane).and_then(|group| group.target.as_ref()) {
+                                    Some(target) => ui.label(format!(
+                                        "{} — {}@{}:{}",
+                                        tab.title, target.username, target.host, target.port
+                                    )),
+                                    None => ui.label(&tab.title),
+                                };
+                                selection.ui(ui, lang, bytes.len())
+                            }).inner;
+                        if submit {
+                            DialogAction::SubmitPrint
+                        } else { DialogAction::Stay }
+                    } else { DialogAction::Close }
                 }
                 Dialog::SavePrint { selection, failed, .. } => {
                     ui.heading(t("Новый файл .prn", "New .prn file"));
@@ -431,7 +608,13 @@ impl PtsrApp {
                     ScrollArea::vertical().id_salt("key-manager-body").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).auto_shrink([false,false]).min_scrolled_height((ctx.content_rect().height()-88.).clamp(95.,555.)).max_height((ctx.content_rect().height()-88.).clamp(95.,555.)).show(ui,|ui|self.keys(ui,lang,form)).inner
                 },
                 Dialog::Trust(form) => self.trust(ui, lang, form),
-                Dialog::Security(stop) => {
+                Dialog::WindowLock(form) => {
+                    ui.set_width((ctx.content_rect().width() - 48.).clamp(350., 425.));
+                    ScrollArea::vertical().id_salt("window-lock-body")
+                        .max_height((ctx.content_rect().height() - 90.).clamp(100., 400.))
+                        .show(ui, |ui| self.lock_settings(ui, lang, form)).inner
+                }
+                Dialog::Security(form) => {
                     ui.set_width((ctx.content_rect().width() - 44.).clamp(350., 480.));
                     // Anchor the footer to the screen, not the previous modal measurement.
                     let room = (ctx.content_rect().height() - 90.0).clamp(100.0, 780.0);
@@ -440,7 +623,20 @@ impl PtsrApp {
                         .auto_shrink([false, false])
                         .min_scrolled_height(room)
                         .max_height(room)
-                        .show(ui, |ui| self.security_overview(ui, lang, stop))
+                        .show(ui, |ui| {
+                            let action = self.security_overview(ui, lang, form);
+                            // Keep tab navigation visible without following the fixed footer
+                            // or snapping back when the user scrolls away from a focused item.
+                            if let Some(id) = ui.memory(|m| m.focused())
+                                && let Some(item) = ui.ctx().read_response(id)
+                                && item.layer_id == ui.layer_id()
+                                && item.gained_focus()
+                                && ui.min_rect().contains(item.rect.center())
+                            {
+                                item.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            action
+                        })
                         .inner
                 }
                 Dialog::Drafts => self.draft_list(ui, lang),
@@ -459,7 +655,7 @@ impl PtsrApp {
                     }
                 }
                 Dialog::ConfirmDraft { name, destination } => {
-                    ui.set_max_width(460.0);
+                    ui.set_max_width((ctx.content_rect().width() - 48.0).clamp(350.0, 460.0));
                     ui.heading(t("Восстановить черновик?", "Recover draft?"));
                     ui.monospace(name.as_str());
                     warning(ui, t("Новый файл будет содержать открытый текст. Защищённая копия останется в профиле.", "The new file will contain plaintext. The protected copy will remain in the profile."));
@@ -801,7 +997,33 @@ impl PtsrApp {
             };
             let dismiss = if matches!(dialog, Dialog::About | Dialog::Security(_)) { t("Закрыть", "Close") } else { t("Отмена", "Cancel") };
             let dismiss = if matches!(&dialog,Dialog::Keys(_)) {t("Закрыть","Close")} else {dismiss};
-            if ui.button(dismiss).clicked() {
+            let dismiss = if let Dialog::Security(form) = &dialog {
+                // Keep retry feedback visible even when the overview is scrolled.
+                // Do not display unrelated workspace notices inside this dialog.
+                ui.horizontal(|ui| {
+                    let button = ui.button(dismiss);
+                    if form.read_busy && !self.ws.offline {
+                        warning(ui, t("Служба занята. Повторите действие.", "Backend busy. Try again."));
+                    }
+                    button
+                }).inner
+            } else {
+                ui.button(dismiss)
+            };
+            // A centered modal may start a resize frame with the old height.
+            if matches!(dialog, Dialog::Security(_))
+                && ctx.current_pass_index() == 0
+                && !ctx.content_rect().contains_rect(dismiss.rect)
+                && ui.min_rect().height() <= ctx.content_rect().height()
+            {
+                ctx.request_discard("recenter security overview");
+            }
+            let close = if matches!(dialog, Dialog::Security(_)) {
+                security_clicked(&dismiss)
+            } else {
+                dismiss.clicked()
+            };
+            if close {
                 DialogAction::Close
             } else {
                 action
@@ -963,6 +1185,32 @@ impl PtsrApp {
                 Dialog::ReaderOnce(target) => self
                     .ws
                     .confirm_rdp_once(target, crate::state::RdpOnce::Reader),
+                Dialog::AudioOnce {
+                    profile,
+                    selected,
+                    playback,
+                    capture,
+                } if self.system_audio_available && (playback || capture) => {
+                    let devices = self.audio_devices.as_ref().map_or([None, None], |list| {
+                        [
+                            selected[0].and_then(|i| list.playback.get(i)).cloned(),
+                            selected[1].and_then(|i| list.capture.get(i)).cloned(),
+                        ]
+                    });
+                    if self.audio_devices.is_none()
+                        || ((!playback || devices[0].is_some())
+                            && (!capture || devices[1].is_some()))
+                    {
+                        self.ws.confirm_rdp_once(
+                            profile,
+                            crate::state::RdpOnce::Audio {
+                                playback,
+                                capture,
+                                devices,
+                            },
+                        );
+                    }
+                }
                 Dialog::DuplexOnce(target) => self
                     .ws
                     .confirm_rdp_once(target, crate::state::RdpOnce::Duplex),
@@ -974,6 +1222,28 @@ impl PtsrApp {
                     .confirm_rdp_once(target, crate::state::RdpOnce::Sound),
                 _ => {}
             },
+            DialogAction::SubmitPrint => {
+                use crate::rdp_view::PrintJob;
+                let mut keep = false;
+                if let Dialog::ChoosePrinter { pane, selection } = &mut dialog
+                    && self.ws.active == Some(*pane)
+                    && let Some(tab) = self.ws.tab_mut(*pane)
+                    && let crate::state::Content::Desktop(desktop) = &mut tab.content
+                    && let Some(PrintJob::Ready(bytes)) = &mut desktop.print
+                {
+                    // The asynchronous recheck finished in this pane's dialog.
+                    match selection.start_checked(std::mem::take(bytes)) {
+                        Ok(delivery) => desktop.print = Some(PrintJob::Delivery(delivery)),
+                        Err(original) => {
+                            *bytes = original;
+                            keep = true;
+                        }
+                    }
+                }
+                if keep {
+                    self.dialog = Some(dialog);
+                }
+            }
             DialogAction::WritePrint(path) => {
                 if let Dialog::SavePrint { pane, failed, .. } = &mut dialog
                     && self.ws.active == Some(*pane)
@@ -1509,12 +1779,38 @@ impl PtsrApp {
         &mut self,
         ui: &mut Ui,
         lang: Language,
-        stop: &mut crate::forms::LiveStop,
+        form: &mut crate::forms::SecurityForm,
     ) -> DialogAction {
         use crate::forms::{LiveStop, StopTargets};
+        let stop = &mut form.stop;
         use crate::state::{SecurityChange, SecurityState};
         let t = |a, b| lang.text(a, b);
         ui.heading(t("Центр безопасности", "Security center"));
+        let profiles_changed = t(
+            "Профили изменились. Обновите сводку.",
+            "Profiles changed. Refresh the overview.",
+        );
+        let mut stale_offscreen = false;
+        // The overview reads counts, not protected data. Never infer unlock from it.
+        if cfg!(windows) {
+            ui.small(t(
+                "Защита: Windows DPAPI. Доступ не проверялся.",
+                "Protection: Windows DPAPI. Access not checked.",
+            ));
+        } else if cfg!(target_os = "linux") {
+            ui.small(t(
+                "Защита: Secret Service. Доступ не проверялся.",
+                "Protection: Secret Service. Access not checked.",
+            ));
+        } else {
+            warning(
+                ui,
+                t(
+                    "Хранилище недоступно. Пароли не сохраняются.",
+                    "Storage unavailable. Passwords are not saved.",
+                ),
+            );
+        }
         // Local policy takes effect immediately; a later Snapshot may roll it back.
         let settings = &self.ws.snapshot.settings;
         let can_edit = matches!(stop, LiveStop::Idle)
@@ -1583,6 +1879,23 @@ impl PtsrApp {
                 "SSH: auto-copy off · Aa → Copy",
             )
         });
+        let lock = ui.horizontal_wrapped(|ui| {
+            let button =
+                ui.add_enabled(can_edit, Button::new(t("Блокировка окна…", "Window lock…")));
+            if let Some(timer) = &self.idle_lock {
+                ui.label(format!(
+                    "{} {}",
+                    timer.minutes,
+                    t("мин простоя", "min idle")
+                ));
+            } else {
+                ui.label(t("Выключена", "Off"));
+            }
+            security_clicked(&button)
+        });
+        if can_edit && lock.inner {
+            return DialogAction::Open(Dialog::WindowLock(Box::default()));
+        }
         let (timer, ssh_options) = ui
             .horizontal_wrapped(|ui| {
                 let timer = ui.add_enabled(
@@ -1850,13 +2163,16 @@ impl PtsrApp {
                     }
                 }
                 if *stale {
-                    warning(
-                        ui,
-                        t(
-                            "Профили изменились. Обновите сводку.",
-                            "Profiles changed. Refresh the overview.",
-                        ),
-                    );
+                    stale_offscreen = ui.next_widget_position().y < ui.clip_rect().top();
+                    // Keep the row's height when moving the message to Refresh.
+                    ui.scope(|ui| {
+                        if stale_offscreen {
+                            // Reserve space without publishing a second AccessKit label.
+                            let _ = egui::Label::new(profiles_changed).layout_in_ui(ui);
+                        } else {
+                            warning(ui, profiles_changed);
+                        }
+                    });
                 }
                 ui.separator();
                 ui.strong(t(
@@ -1933,30 +2249,64 @@ impl PtsrApp {
         ui.separator();
         let mut action = DialogAction::Stay;
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(t("Ключи серверов SSH", "SSH host keys"))
-                .clicked()
-                && self.ws.ssh_pins_load()
-            {
-                action = DialogAction::Open(Dialog::Trust(TrustForm {
-                    ssh: true,
-                    ..Default::default()
-                }));
+            for ssh in [true, false] {
+                let title = if ssh {
+                    t("Ключи серверов SSH", "SSH host keys")
+                } else {
+                    t("Сертификаты RDP", "RDP certificates")
+                };
+                if security_clicked(&ui.button(title)) {
+                    let sent = if ssh {
+                        self.ws.center_read(Workspace::ssh_pins_load)
+                    } else {
+                        self.ws.center_read(Workspace::pins_load)
+                    };
+                    form.read_busy = !sent;
+                    if sent {
+                        action = DialogAction::Open(Dialog::Trust(TrustForm {
+                            ssh,
+                            ..Default::default()
+                        }));
+                    }
+                }
             }
-            if ui
-                .button(t("Сертификаты RDP", "RDP certificates"))
-                .clicked()
-                && self.ws.pins_load()
-            {
-                action = DialogAction::Open(Dialog::Trust(TrustForm::default()));
-            }
-            if ui.button(t("Черновики", "Drafts")).clicked() && self.ws.load_drafts() {
-                action = DialogAction::Open(Dialog::Drafts);
+            if security_clicked(&ui.button(t("Черновики", "Drafts"))) {
+                form.read_busy = !self.ws.center_read(Workspace::load_drafts);
+                if !form.read_busy {
+                    action = DialogAction::Open(Dialog::Drafts);
+                }
             }
         });
-        if ui.button(t("Обновить", "Refresh")).clicked() {
-            self.ws.load_security();
-        }
+        // Preserve keyboard focus when a busy queue replaces Ready with Unavailable.
+        let refresh_id = ui.make_persistent_id("security-refresh");
+        ui.scope_builder(egui::UiBuilder::new().id(refresh_id), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let refresh = ui.button(t("Обновить", "Refresh"));
+                // Shift+Tab from the footer can skip the stale confirmation entirely.
+                if stale_offscreen {
+                    warning(ui, profiles_changed);
+                }
+                // A failed refresh shortens the scrolled content. Let ScrollArea
+                // clamp its old offset before presenting the retry button.
+                if form.read_busy
+                    && refresh.has_focus()
+                    && refresh.rect.top() < ui.clip_rect().top()
+                    && ui.ctx().current_pass_index() == 0
+                {
+                    ui.ctx().request_discard("shorter security overview");
+                }
+                // Enter or an accessibility action may refresh the overview while
+                // the pointer is held. Its later release is not a second request.
+                let (pressed, down) =
+                    ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+                let consumed = form.refresh_held && !pressed;
+                let clicked = security_clicked(&refresh);
+                form.refresh_held = down && (clicked || consumed);
+                if clicked && !(consumed && refresh.clicked_by(egui::PointerButton::Primary)) {
+                    form.read_busy = !self.ws.center_read(Workspace::load_security);
+                }
+            });
+        });
         action
     }
 

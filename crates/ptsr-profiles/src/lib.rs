@@ -24,6 +24,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid {0}")]
     InvalidInput(&'static str),
+    #[error("Неверная защищённая копия / Invalid protected copy")]
+    InvalidProtectedCopy,
     #[error("store size limit exceeded")]
     Limit,
     #[error("editor draft exceeds the recovery size limit")]

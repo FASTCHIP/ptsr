@@ -1,11 +1,18 @@
+mod kdc;
+#[cfg(test)]
+mod nla;
+mod package;
+mod spnego;
+
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ironrdp_connector::credssp::CredsspSequence;
-use ironrdp_connector::sspi::generator::GeneratorState;
+use ironrdp_connector::sspi::credssp::{NStatusCode, TsRequest};
+use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{
     ClientConnector, ClientConnectorState, Config, ConnectionOutcome, ConnectionResult,
-    Credentials, DesktopSize, Sequence, ServerName,
+    Credentials, DesktopSize, Sequence,
 };
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
@@ -19,14 +26,14 @@ use super::clipboard::Cliprdr;
 #[cfg(test)]
 use super::rdpdr::Drive;
 use super::rdpdr::Rdpdr;
-use super::wire::{MAX_RDP_PDU, Wire};
+use super::wire::{MAX_RDP_PDU, ReadError, Wire};
 use super::{Failure, TlsStream};
 use crate::peer::Trusted;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(12);
 const HANDSHAKE_POLL: Duration = Duration::from_millis(250);
 const HANDSHAKE_WRITE: Duration = Duration::from_secs(1);
-// Nonce-based binding starts at v5; pinned SSPI 0.23.0 advertises v6.
+// Nonce-based binding starts at v5; pinned SSPI 0.24.0 advertises v6.
 // Preview deliberately rejects unknown versions rather than assuming compatibility
 // beyond the versions supported by the pinned implementation.
 const MIN_CREDSSP_VERSION: u32 = 5;
@@ -36,6 +43,11 @@ const MAX_ACTIVATION_STEPS: usize = 64;
 const MAX_CREDENTIAL_BYTES: usize = 1024;
 const ADVERTISED: SecurityProtocol = SecurityProtocol::SSL.union(SecurityProtocol::HYBRID);
 
+/// Build capability, not a prediction of which package a login negotiated.
+pub fn system_kerberos_available() -> bool {
+    package::system_mode_available()
+}
+
 pub(super) fn connect(
     tls: Trusted,
     username: &str,
@@ -44,13 +56,13 @@ pub(super) fn connect(
     opts: ptsr_model::rdp::Options,
     device: Option<Rdpdr>,
     audio: Option<super::Audio>,
-) -> Result<(Wire<TlsStream>, ConnectionResult), Failure> {
+) -> Result<(Wire<TlsStream>, ConnectionResult, crate::Protocol), Failure> {
     let deadline = Instant::now() + AUTH_TIMEOUT;
     if username.is_empty()
         || username.len() > MAX_CREDENTIAL_BYTES
         || secret.expose().len() > MAX_CREDENTIAL_BYTES
     {
-        return Err(Failure::Credssp);
+        return Err(Failure::Provider);
     }
     let addr = tls.wire.sock.local_addr().map_err(|_| Failure::Transport)?;
     let mut connector = connector(addr, &tls.confirm, resolution, opts, device, audio)?;
@@ -63,23 +75,27 @@ pub(super) fn connect(
         .set_write_timeout(Some(HANDSHAKE_WRITE))
         .map_err(|_| Failure::Transport)?;
     let mut wire = Wire::new(tls.wire);
-    credssp(
-        &mut wire,
-        username,
-        secret,
-        tls.host,
-        tls.public_key,
-        deadline,
-    )?;
-    // Connector credentials never contain the password. NLA already delegated
-    // it and Client Info must not send it again (nor set AUTOLOGON).
-    connector.config.credentials = Credentials::UsernamePassword {
-        username: username.to_owned(),
-        password: String::new(),
+    let (mechanism, ready) = {
+        let mut io = WireIo {
+            wire: &mut wire,
+            connector: &mut connector,
+            username,
+        };
+        authenticate(
+            &mut io,
+            &package::SspiFactory,
+            AuthRequest {
+                mode: opts.nla,
+                host: &tls.host,
+                username,
+                secret,
+                key: tls.public_key,
+                deadline,
+                cancelled: &tls.cancelled,
+            },
+        )?
     };
-    connector.mark_credssp_as_done();
-    let ready = activate(&mut wire, &mut connector, deadline)?;
-    Ok((wire, ready))
+    Ok((wire, ready, mechanism))
 }
 
 fn connector(
@@ -160,72 +176,366 @@ fn channel_connector(
     connector
 }
 
-fn credssp(
-    wire: &mut Wire<TlsStream>,
-    username: &str,
+struct AuthRequest<'a> {
+    mode: ptsr_model::rdp::Nla,
+    host: &'a str,
+    username: &'a str,
     secret: SecretText,
-    host: String,
     key: Vec<u8>,
     deadline: Instant,
-) -> Result<(), Failure> {
-    let credentials = Credentials::UsernamePassword {
-        username: username.to_owned(),
-        password: secret.expose().to_owned(),
-    };
-    // A lack of Kerberos configuration selects NTLM directly. Never drive a
-    // generator's external network request, even if a future version yields one.
-    let sequence = CredsspSequence::init(
-        credentials,
-        None,
-        SecurityProtocol::HYBRID,
-        ServerName::new(host),
-        key,
-        None,
-    );
-    drop(secret);
-    let (mut sequence, initial_request) = sequence.map_err(|_| Failure::Credssp)?;
-    // The local initial request advertises our version, not the peer's.
-    let mut initial_request = Some(initial_request);
-    let mut versions = CredsspVersionPolicy::default();
-    let mut output = WriteBuf::new();
-    for _ in 0..MAX_CREDSSP_STEPS {
-        if Instant::now() >= deadline {
-            return Err(Failure::Credssp);
-        }
-        let (request, from_server) = if let Some(request) = initial_request.take() {
-            (request, false)
-        } else {
-            wire.read_credssp(deadline).map_err(|_| Failure::Credssp)?;
-            let request = sequence
-                .decode_server_message(&wire.bytes)
-                .map_err(|_| Failure::Credssp)?
-                .ok_or(Failure::Credssp)?;
-            wire.bytes.clear();
-            (request, true)
-        };
-        if Instant::now() >= deadline {
-            return Err(Failure::Credssp);
-        }
-        let result = versions.process(request.version, from_server, || {
-            sequence.process_ts_request(request).start()
-        })?;
-        let progress = match result {
-            GeneratorState::Completed(result) => result.map_err(|_| Failure::Credssp)?,
-            GeneratorState::Suspended(_) => return Err(Failure::Credssp),
-        };
-        output.clear();
-        sequence
-            .handle_process_result(progress, &mut output)
-            .map_err(|_| Failure::Credssp)?;
-        if Instant::now() >= deadline {
-            return Err(Failure::Credssp);
-        }
-        wire.send(output.filled()).map_err(|_| Failure::Transport)?;
-        if sequence.next_pdu_hint().is_none() {
-            return Ok(());
+    cancelled: &'a AtomicBool,
+}
+
+/// The transport/activation boundary of one login attempt. Production uses the
+/// live TLS `Wire` and RDP connector; tests use a socket-free scripted boundary
+/// and never bypass the production decision flow above it.
+trait SessionIo {
+    type Activated;
+    fn read_request(
+        &mut self,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<TsRequest, Failure>;
+    fn send_request(
+        &mut self,
+        request: &TsRequest,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Failure>;
+    fn exchange_kdc(
+        &mut self,
+        target: SocketAddr,
+        request: &[u8],
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, Failure>;
+    fn activate(
+        &mut self,
+        mechanism: crate::Protocol,
+        deadline: Instant,
+    ) -> Result<Self::Activated, Failure>;
+}
+
+struct WireIo<'a> {
+    wire: &'a mut Wire<TlsStream>,
+    connector: &'a mut ClientConnector,
+    username: &'a str,
+}
+
+fn stop_reason(cancelled: &AtomicBool, deadline: Instant) -> Result<(), Failure> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(Failure::Cancelled)
+    } else if Instant::now() >= deadline {
+        Err(Failure::Timeout)
+    } else {
+        Ok(())
+    }
+}
+
+impl SessionIo for WireIo<'_> {
+    type Activated = ConnectionResult;
+
+    fn read_request(
+        &mut self,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<TsRequest, Failure> {
+        stop_reason(cancelled, deadline)?;
+        match self.wire.read_credssp(deadline) {
+            Ok(()) => {
+                let request =
+                    TsRequest::from_buffer(&self.wire.bytes).map_err(|_| Failure::ServerRefused)?;
+                self.wire.bytes.clear();
+                Ok(request)
+            }
+            Err(ReadError::Invalid) => Err(Failure::ServerRefused),
+            Err(ReadError::Io) => match stop_reason(cancelled, deadline) {
+                Err(reason) => Err(reason),
+                Ok(()) => Err(Failure::Transport),
+            },
         }
     }
-    Err(Failure::Credssp)
+
+    fn send_request(
+        &mut self,
+        request: &TsRequest,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Failure> {
+        stop_reason(cancelled, deadline)?;
+        let len = request.buffer_len().map_err(|_| Failure::Credssp)?;
+        let mut bytes = vec![0; usize::from(len)];
+        request
+            .encode_ts_request(bytes.as_mut_slice())
+            .map_err(|_| Failure::Credssp)?;
+        stop_reason(cancelled, deadline)?;
+        if let Err(error) = self.wire.send(&bytes) {
+            return match stop_reason(cancelled, deadline) {
+                Err(reason) => Err(reason),
+                Ok(()) => {
+                    let _ = error;
+                    Err(Failure::Transport)
+                }
+            };
+        }
+        stop_reason(cancelled, deadline)
+    }
+
+    fn exchange_kdc(
+        &mut self,
+        _target: SocketAddr,
+        _request: &[u8],
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, Failure> {
+        stop_reason(cancelled, deadline)?;
+        // A system provider must own its own exchanges. No auxiliary socket.
+        Err(Failure::ProviderUnavailable)
+    }
+
+    fn activate(
+        &mut self,
+        _mechanism: crate::Protocol,
+        deadline: Instant,
+    ) -> Result<ConnectionResult, Failure> {
+        // Connector credentials never contain the password. NLA already delegated
+        // it and Client Info must not send it again (nor set AUTOLOGON).
+        self.connector.config.credentials = Credentials::UsernamePassword {
+            username: self.username.to_owned(),
+            password: String::new(),
+        };
+        self.connector.mark_credssp_as_done();
+        activate(self.wire, self.connector, deadline)
+    }
+}
+
+#[derive(Default)]
+struct Evidence {
+    offered: bool,
+    selected: bool,
+    binding_sent: bool,
+    exchanges: usize,
+    server_steps: usize,
+}
+
+impl Evidence {
+    fn peer(&mut self, mode: ptsr_model::rdp::Nla, token: Option<&[u8]>) -> Result<(), Failure> {
+        if mode.requires_kerberos() {
+            if let Some(token) = token.filter(|t| !t.is_empty()) {
+                spnego::response(token, !self.selected).ok_or(Failure::Unconfirmed)?;
+                self.selected = true;
+            } else if !self.selected {
+                return Err(Failure::Unconfirmed);
+            }
+        }
+        Ok(())
+    }
+
+    fn outgoing(
+        &mut self,
+        mode: ptsr_model::rdp::Nla,
+        token: Option<&[u8]>,
+    ) -> Result<(), Failure> {
+        if !mode.requires_kerberos() {
+            return Ok(());
+        }
+        if !self.offered {
+            self.offered = token.is_some_and(spnego::offer);
+            if !self.offered {
+                return Err(Failure::Unconfirmed);
+            }
+        } else if let Some(token) = token.filter(|t| !t.is_empty()) {
+            spnego::response(token, false).ok_or(Failure::Unconfirmed)?;
+        }
+        Ok(())
+    }
+
+    fn kdc_target(
+        &mut self,
+        mode: ptsr_model::rdp::Nla,
+        request: &NetworkRequest,
+    ) -> Result<SocketAddr, Failure> {
+        let ptsr_model::rdp::Nla::KerberosOnly { kdc_port } = mode else {
+            return Err(Failure::Unconfirmed);
+        };
+        let target = SocketAddr::from(([127, 0, 0, 1], kdc_port));
+        let declared = request
+            .data
+            .len()
+            .checked_sub(4)
+            .and_then(|len| u32::try_from(len).ok());
+        if !self.selected
+            || self.exchanges >= 8
+            || request.protocol != ironrdp_connector::sspi::NetworkProtocol::Tcp
+            || request.url.as_str() != format!("tcp://{target}")
+            || !(5..=kdc::LIMIT + 4).contains(&request.data.len())
+            || declared
+                != Some(u32::from_be_bytes(
+                    request.data[..4].try_into().unwrap_or([0; 4]),
+                ))
+            || !matches!(request.data[4], 0x6a | 0x6c)
+        {
+            return Err(Failure::Unconfirmed);
+        }
+        Ok(target)
+    }
+}
+
+fn exchange_request<I: SessionIo>(
+    mode: ptsr_model::rdp::Nla,
+    evidence: &mut Evidence,
+    io: &mut I,
+    request: NetworkRequest,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, Failure> {
+    stop_reason(cancelled, deadline)?;
+    let target = evidence.kdc_target(mode, &request)?;
+    let reply = io.exchange_kdc(target, &request.data, deadline, cancelled)?;
+    stop_reason(cancelled, deadline)?;
+    evidence.exchanges += 1;
+    Ok(reply)
+}
+
+/// A local package report permits the final send, not activation. Only a
+/// successful send returns the session to the activation step.
+struct FinalGate<'a> {
+    attempt: package::Attempt,
+    mode: ptsr_model::rdp::Nla,
+    selected: bool,
+    deadline: Instant,
+    cancelled: &'a AtomicBool,
+}
+
+impl FinalGate<'_> {
+    fn finish<T, A>(
+        self,
+        confirmed: Result<package::Confirmation, Failure>,
+        send: impl FnOnce() -> Result<T, Failure>,
+        activate: impl FnOnce(T, crate::Protocol) -> Result<A, Failure>,
+    ) -> Result<(crate::Protocol, A), Failure> {
+        use package::Confirmed;
+        use ptsr_model::rdp::Nla;
+
+        stop_reason(self.cancelled, self.deadline)?;
+        let protocol = match (self.attempt.accept(confirmed?)?, self.mode) {
+            (Confirmed::Ntlm, Nla::Ntlm) => crate::Protocol::Ntlm,
+            (Confirmed::Kerberos, mode) if mode.requires_kerberos() && self.selected => {
+                crate::Protocol::Kerberos
+            }
+            _ => return Err(Failure::Unconfirmed),
+        };
+        let session = send()?;
+        stop_reason(self.cancelled, self.deadline)?;
+        let ready = activate(session, protocol)?;
+        stop_reason(self.cancelled, self.deadline)?;
+        Ok((protocol, ready))
+    }
+}
+
+/// One login attempt over the supplied provider factory and session boundary.
+/// The completed provider context must report the package required by `mode`;
+/// no configured or remembered label is accepted.
+fn authenticate<I: SessionIo>(
+    io: &mut I,
+    factory: &dyn package::ProviderFactory,
+    auth: AuthRequest<'_>,
+) -> Result<(crate::Protocol, I::Activated), Failure> {
+    let AuthRequest {
+        mode,
+        host,
+        username,
+        secret,
+        key,
+        deadline,
+        cancelled,
+    } = auth;
+    stop_reason(cancelled, deadline)?;
+    if mode == ptsr_model::rdp::Nla::ConfirmNtlm || !mode.valid_for(host, username) {
+        return Err(Failure::Provider);
+    }
+    let attempt = package::Attempt::default();
+    let provider = factory.open(attempt.clone(), mode, host, username, secret, key);
+    stop_reason(cancelled, deadline)?;
+    let mut provider = provider?;
+    let mut evidence = Evidence::default();
+    let mut versions = CredsspVersionPolicy::default();
+    // The local initial request advertises our version, not the peer's.
+    versions.process(TsRequest::default().version, false, || ())?;
+    // Native acquisition can block independently of the RDP socket. Drop the
+    // prepared provider without starting negotiation if ownership expired.
+    stop_reason(cancelled, deadline)?;
+    let prepared = provider.prepare();
+    stop_reason(cancelled, deadline)?;
+    prepared?;
+    let mut step = {
+        let mut exchange = |request: NetworkRequest| {
+            exchange_request(mode, &mut evidence, io, request, deadline, cancelled)
+        };
+        let initial = provider.initial(&mut exchange);
+        stop_reason(cancelled, deadline)?;
+        initial?
+    };
+    for _ in 0..MAX_CREDSSP_STEPS {
+        let package::ProviderStep::Message {
+            request,
+            final_message,
+        } = step;
+        evidence.outgoing(mode, request.nego_tokens.as_deref())?;
+        if final_message {
+            if !evidence.binding_sent
+                || evidence.server_steps == 0
+                || request.auth_info.as_ref().is_none_or(Vec::is_empty)
+            {
+                return Err(Failure::Unconfirmed);
+            }
+            return FinalGate {
+                attempt,
+                mode,
+                selected: evidence.selected,
+                deadline,
+                cancelled,
+            }
+            .finish(
+                provider.confirm(),
+                move || {
+                    io.send_request(&request, deadline, cancelled)?;
+                    Ok(io)
+                },
+                |io, protocol| io.activate(protocol, deadline),
+            );
+        }
+        if request.auth_info.is_some() {
+            return Err(Failure::Unconfirmed);
+        }
+        evidence.binding_sent |= request
+            .pub_key_auth
+            .as_ref()
+            .is_some_and(|value| !value.is_empty());
+        io.send_request(&request, deadline, cancelled)?;
+        stop_reason(cancelled, deadline)?;
+        let server = io.read_request(deadline, cancelled)?;
+        stop_reason(cancelled, deadline)?;
+        if server
+            .error_code
+            .is_some_and(|code| code.0 != NStatusCode::SUCCESS.0)
+        {
+            return Err(Failure::ServerRefused);
+        }
+        versions.process(server.version, true, || ())?;
+        evidence.peer(mode, server.nego_tokens.as_deref())?;
+        evidence.server_steps += 1;
+        step = {
+            let mut exchange = |request: NetworkRequest| {
+                exchange_request(mode, &mut evidence, io, request, deadline, cancelled)
+            };
+            stop_reason(cancelled, deadline)?;
+            let reply = provider.server(server, &mut exchange);
+            stop_reason(cancelled, deadline)?;
+            reply?
+        };
+    }
+    Err(Failure::Unconfirmed)
 }
 
 #[derive(Default)]

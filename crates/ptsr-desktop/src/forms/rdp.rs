@@ -1,5 +1,7 @@
 //! Protocol-specific RDP pages. The outer form owns Save and Cancel.
 use super::*;
+#[cfg(test)]
+mod nla;
 impl ProfileForm {
     pub(super) fn rdp_options_ui(
         &mut self,
@@ -195,9 +197,16 @@ impl ProfileForm {
                             ui.monospace(root.display().to_string());
                         }
                     } else if !answered {
+                        // The page waits for the store either way, but says which
+                        // operation it is waiting for: a write is not a read.
+                        let saving = self.share.written.as_deref() == Some(id.as_str());
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(t("Чтение согласия…", "Reading the grant…"));
+                            ui.label(if saving {
+                                t("Сохранение согласия…", "Saving the grant…")
+                            } else {
+                                t("Чтение согласия…", "Reading the grant…")
+                            });
                         });
                     } else if !known {
                         ui.label(t("Статус папки неизвестен.", "Folder status unknown."));
@@ -487,7 +496,64 @@ impl ProfileForm {
                 ),
             );
             ui.label(t("При первом входе сверьте SHA-256 сертификата. Изменившийся сертификат блокирует подключение до отправки пароля.","Verify the certificate SHA-256 on first use. A changed certificate blocks the connection before credentials are sent."));
-            ui.small(t("Встроенный клиент: NLA / NTLM, сертификат RSA. Kerberos и перенаправление локальных устройств не поддерживаются.","Built-in client: NLA / NTLM and RSA certificate. Kerberos and local device redirection are not supported."));
+            ui.small(t("Нужен сертификат RSA.", "RSA certificate required."));
+            ui.separator();
+            nla_ui(ui, lang, &mut self.draft.rdp_options.nla);
         }
+    }
+}
+
+fn nla_ui(ui: &mut egui::Ui, lang: Language, mode: &mut ptsr_model::rdp::Nla) {
+    use ptsr_model::rdp::Nla;
+    let t = |a, b| lang.text(a, b);
+    ui.strong("NLA / CredSSP");
+    ui.radio_value(
+        mode,
+        Nla::ConfirmNtlm,
+        t(
+            "Спрашивать разрешение на NTLM при каждом входе",
+            "Ask before using NTLM on every login",
+        ),
+    );
+    ui.radio_value(mode, Nla::Ntlm, "NLA / NTLM");
+    if ui
+        .radio(
+            matches!(mode, Nla::KerberosOnly { .. }),
+            t("Только Kerberos (без NTLM)", "Kerberos only (no NTLM)"),
+        )
+        .clicked()
+        && !matches!(mode, Nla::KerberosOnly { .. })
+    {
+        *mode = Nla::KerberosOnly { kdc_port: 0 };
+    }
+    if cfg!(windows) || *mode == Nla::SystemKerberosOnly {
+        ui.radio_value(
+            mode,
+            Nla::SystemKerberosOnly,
+            t(
+                "Только Kerberos · Windows SSPI",
+                "Kerberos only · Windows SSPI",
+            ),
+        );
+    }
+    if *mode == Nla::SystemKerberosOnly {
+        ui.small(t(
+            "Требуется Windows. KDC выбирает система. Нужны полное DNS-имя и пользователь@ДОМЕН. Без перехода на NTLM.",
+            "Requires Windows. The system selects the KDC. Use a DNS FQDN and user@REALM. No NTLM fallback.",
+        ));
+    }
+    if let Nla::KerberosOnly { kdc_port } = mode {
+        ui.label(t(
+            "Для локального KDC системный провайдер Kerberos недоступен. Вход заблокирован, перехода на NTLM не будет.",
+            "The system Kerberos provider is unavailable for a local KDC. Login is blocked without NTLM fallback.",
+        ));
+        ui.horizontal(|ui| {
+            ui.label("KDC TCP 127.0.0.1:");
+            ui.add_enabled(false, egui::DragValue::new(kdc_port));
+        });
+        ui.small(t(
+            "Порт KDC сохранён для совместимости. Запросы к локальному KDC не отправляются. Для отказа от изменений нажмите «Отмена».",
+            "The KDC port is retained for compatibility. No request goes to the local KDC. Cancel to discard changes.",
+        ));
     }
 }

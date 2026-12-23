@@ -25,6 +25,17 @@ pub struct Row {
     pub tags: Vec<String>,
 }
 pub enum Operation {
+    /// Portable copies use a one-shot passphrase, never an OS vault credential.
+    PreviewPortable {
+        request: u64,
+        path: PathBuf,
+        passphrase: crate::SecretText,
+    },
+    ExportPortable {
+        request: u64,
+        path: PathBuf,
+        passphrase: crate::SecretText,
+    },
     Preview {
         request: u64,
         path: PathBuf,
@@ -45,6 +56,15 @@ pub enum Operation {
         format: ExportFormat,
     },
 }
+/// Actionable reasons for a failed preview; never infer these from display text.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PreviewIssue {
+    Busy,
+    FileAccess,
+    StorageUnavailable,
+    ProtectedCopy,
+    PortableCopy,
+}
 #[derive(Debug)]
 pub enum ResultEvent {
     Preview {
@@ -64,6 +84,7 @@ pub enum ResultEvent {
     },
     Rejected {
         request: u64,
+        preview_issue: Option<PreviewIssue>,
         message: String,
     },
 }

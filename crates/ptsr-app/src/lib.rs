@@ -1,4 +1,8 @@
 //! In-process application controller. Only the trusted backend has access to the store or sockets.
+#[cfg(test)]
+mod audio_headless;
+#[cfg(test)]
+mod audio_shutdown;
 mod clipboard;
 mod interchange;
 #[cfg(feature = "desktop")]
@@ -7,10 +11,11 @@ mod rdp;
 mod routing;
 mod socks_lane;
 mod ssh;
+mod system_audio;
 mod terminals;
 use anyhow::{Context, Result, anyhow, bail};
 #[cfg(feature = "desktop")]
-pub use launch::desktop_entry;
+pub use launch::{desktop_entry, desktop_entry_with_audio_devices};
 use ptsr_model::command_queue::{
     self, COMMAND_CAPACITY, CommandReceiver, CommandSender, Delivery, MAX_PANES,
     RDP_INPUT_CANCELLED,
@@ -30,6 +35,7 @@ use std::{
     thread,
     time::Duration,
 };
+pub use system_audio::{AudioDevices, AudioFailure, CaptureCallback, PlaybackCallback};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::{mpsc as aq, watch},
@@ -51,6 +57,7 @@ pub fn start(profile_dir: &Path) -> Result<(CommandSender, Receiver<Event>, Back
 }
 
 use ptsr_rdp::session::Audio;
+pub use ptsr_rdp::session::system_audio::Start as AudioStart;
 pub use ptsr_rdp::session::{PcmBlock, PcmSink, PcmSource, PrintSink, ReaderSource, SourceState};
 
 enum LoginGrant {
@@ -61,6 +68,7 @@ enum LoginGrant {
 struct RdpSetup {
     playback: PcmFactory,
     grant: Option<(PaneId, ProfileMeta, LoginGrant)>,
+    audio: Option<AudioStart>,
 }
 
 /// Grant a source only to the first connection, for this exact pane and target.
@@ -97,6 +105,7 @@ fn start_with_login_audio(
         RdpSetup {
             playback: Arc::new(|_, _| None),
             grant: Some((pane, target, LoginGrant::Audio(audio))),
+            audio: system_audio::provider(),
         },
     )
 }
@@ -114,6 +123,7 @@ pub fn start_with_reader(
         RdpSetup {
             playback: Arc::new(|_, _| None),
             grant: Some((pane, target, LoginGrant::Reader(source))),
+            audio: system_audio::provider(),
         },
     )
 }
@@ -131,6 +141,7 @@ pub fn start_with_printer(
         RdpSetup {
             playback: Arc::new(|_, _| None),
             grant: Some((pane, target, LoginGrant::Printer(sink))),
+            audio: system_audio::provider(),
         },
     )
 }
@@ -148,6 +159,23 @@ pub fn start_with_pcm(
         RdpSetup {
             playback: pcm,
             grant: None,
+            audio: system_audio::provider(),
+        },
+    )
+}
+
+/// Controller whose host adapter receives system audio ports for one-shot
+/// grants. No device is opened until the server selects a granted direction.
+pub fn start_with_audio_adapter(
+    profile_dir: &Path,
+    adapter: Option<AudioStart>,
+) -> Result<(CommandSender, Receiver<Event>, Backend)> {
+    start_with_setup(
+        profile_dir,
+        RdpSetup {
+            playback: Arc::new(|_, _| None),
+            grant: None,
+            audio: adapter,
         },
     )
 }
@@ -233,13 +261,56 @@ impl ReaderSource for TestReader {
     }
 }
 
-struct PrintOnce(Option<std::sync::mpsc::SyncSender<Vec<u8>>>);
+struct PrintOnce {
+    job: std::sync::mpsc::SyncSender<Vec<u8>>,
+    attempted: bool,
+    stage: ptsr_model::rdp::PrintStageSender,
+}
 
 impl PrintSink for PrintOnce {
     fn accept(&mut self, job: &[u8]) -> bool {
-        self.0
-            .take()
-            .is_some_and(|tx| tx.try_send(job.to_vec()).is_ok())
+        // Consume the attempt, but keep the sender alive until Printer reports
+        // Received or DeliveryFailed and drops this sink.
+        !std::mem::replace(&mut self.attempted, true) && self.job.try_send(job.to_vec()).is_ok()
+    }
+
+    fn stage(&self, stage: ptsr_model::rdp::PrintStage) {
+        let _ = self.stage.try_send(stage);
+    }
+}
+
+#[test]
+fn d5_print_once_keeps_sender_until_failure_report_and_never_retries() {
+    use ptsr_model::rdp::{PrintStage, print_stages};
+    use std::sync::mpsc::{TryRecvError, sync_channel};
+
+    for capacity in [0, 1] {
+        let (job, bytes) = sync_channel(capacity);
+        let (stage, updates) = print_stages();
+        let mut sink = PrintOnce {
+            job,
+            attempted: false,
+            stage,
+        };
+        for _ in 0..64 {
+            sink.stage(PrintStage::Confirmed);
+        }
+        assert_eq!(sink.accept(&[0, 255, 7]), capacity == 1);
+        if capacity == 1 {
+            assert_eq!(bytes.try_recv().unwrap(), vec![0, 255, 7]);
+            sink.stage(PrintStage::Received);
+        } else {
+            assert_eq!(bytes.try_recv(), Err(TryRecvError::Empty));
+            sink.stage(PrintStage::DeliveryFailed);
+        }
+        assert!(!sink.accept(&[9]));
+        drop(sink);
+        assert_eq!(bytes.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(
+            updates.take_stop_reason(),
+            (capacity == 0).then_some(PrintStage::DeliveryFailed)
+        );
+        assert_eq!(updates.take_stop_reason(), None);
     }
 }
 
@@ -419,6 +490,10 @@ fn drive(
         bus,
         store,
     };
+    drive_loop(rt, commands, &mut app)
+}
+
+fn drive_loop(rt: Runtime, commands: CommandReceiver, app: &mut Controller) -> Result<()> {
     loop {
         let next = commands.recv();
         let closing = match &next {
@@ -457,6 +532,9 @@ fn drive(
             break;
         }
     }
+    // Refuse late submissions and release grants still sitting in the FIFO
+    // before any pane sees halt.
+    drop(commands);
     for r in app.panes.values() {
         r.halt.send_replace(true);
     }
@@ -643,6 +721,7 @@ impl Controller {
         let stops = Arc::new(rdp::Stops {
             drive: AtomicBool::new(restricted),
             text: AtomicBool::new(restricted),
+            printer: AtomicBool::new(restricted),
         });
         let worker_stops = stops.clone();
         let task = rt.spawn(async move {
@@ -932,8 +1011,13 @@ impl Controller {
                 cols,
                 rows,
                 job,
+                stage,
             } => {
-                let grant = LoginGrant::Printer(Box::new(PrintOnce(Some(job))));
+                let grant = LoginGrant::Printer(Box::new(PrintOnce {
+                    job,
+                    attempted: false,
+                    stage,
+                }));
                 self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
             }
             Command::ConnectReaderOnce {
@@ -970,6 +1054,12 @@ impl Controller {
                 });
                 self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
             }
+            audio @ Command::ConnectAudioOnce {
+                pane, cols, rows, ..
+            } => match system_audio::admit(audio, self.rdp_setup.audio.clone()) {
+                Ok(request) => self.opening(rt, pane, request, cols, rows),
+                Err(event) => self.bus.send(*event),
+            },
             Command::ConnectSoundOnce {
                 pane,
                 target,
@@ -1018,7 +1108,9 @@ impl Controller {
                 })?;
                 Ok(())
             }
-            action @ (Command::StopRdpText { pane } | Command::StopRdpDrive { pane }) => {
+            action @ (Command::StopRdpText { pane }
+            | Command::StopRdpDrive { pane }
+            | Command::StopRdpPrinter { pane }) => {
                 let route = self.route(pane)?;
                 if !route.graphical {
                     bail!("Требуется панель RDP / RDP pane required");
@@ -1027,6 +1119,7 @@ impl Controller {
                 // Only the worker reports a change in effective access.
                 let stop = match action {
                     Command::StopRdpDrive { .. } => &route.stops.drive,
+                    Command::StopRdpPrinter { .. } => &route.stops.printer,
                     _ => &route.stops.text,
                 };
                 stop.store(true, Ordering::Release);

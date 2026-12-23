@@ -123,13 +123,7 @@ impl Tab {
 
     pub(super) fn reset_finished_desktop(&mut self) {
         if let Content::Desktop(view) = &mut self.content {
-            // A completed job can still be queued before the next paint. Keep
-            // its local receiver, not the transport or a grant for another login.
-            let print = view.print.take();
-            let restricted = view.no_drive_or_text;
-            **view = Default::default();
-            view.no_drive_or_text = restricted;
-            view.print = print;
+            view.reset_after_session();
         }
     }
 }

@@ -34,7 +34,7 @@ pub enum Protocol {
     /// NTLMv2 inside CredSSP (MS-NLMP). The only exchange this build implements.
     #[default]
     Ntlm,
-    /// Kerberos inside CredSSP. Declared, deliberately not implemented here.
+    /// Kerberos inside CredSSP. Implemented by the desktop-session NLA path through SSPI; the loopback CLI refuses it.
     Kerberos,
 }
 
@@ -626,25 +626,25 @@ fn read_integer(body: &[u8]) -> Result<u32, CredsspError> {
     u32::try_from(value).map_err(|_| CredsspError::BadInteger)
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, position: 0 }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.position >= self.bytes.len()
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.bytes.get(self.position).copied()
     }
 
-    fn expect(&mut self, tag: u8) -> Result<&'a [u8], CredsspError> {
+    pub(crate) fn expect(&mut self, tag: u8) -> Result<&'a [u8], CredsspError> {
         let found = self.peek().ok_or(CredsspError::Unterminated)?;
         if found != tag {
             return Err(CredsspError::BadTag(found));

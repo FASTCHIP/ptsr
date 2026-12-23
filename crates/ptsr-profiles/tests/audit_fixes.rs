@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod support;
 use ptsr_model::{
     PasswordChange, ProfileDraft, Protocol, SessionIcon, Settings,
     interchange::Source,
@@ -13,6 +15,7 @@ fn default_format_preserves_display_options_but_not_clipboard_consent() {
     let h = tempfile::tempdir().unwrap();
     let mut src = Store::open(&h.path().join("source")).unwrap();
     let opts = Options {
+        nla: ptsr_model::rdp::Nla::ConfirmNtlm,
         strict_name: true,
         dual_monitor: true,
         link: ptsr_model::rdp::LinkProfile::Low,
@@ -137,9 +140,13 @@ fn old_mouse_behaviour_migrated_once_and_explicit_off_survives() {
     let db = fs::read_to_string(&p).unwrap();
     assert!(!db.contains("terminal_font") && !db.contains("rdp_quality"));
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn recovery_is_private_survives_reopen_and_never_clobbers_or_prunes() {
+    #[cfg(target_os = "linux")]
+    if !support::child(true) {
+        return;
+    }
     let h = tempfile::tempdir().unwrap();
     let dir = h.path().join("profile");
     let s = Store::open(&dir).unwrap();
@@ -165,7 +172,10 @@ fn recovery_is_private_survives_reopen_and_never_clobbers_or_prunes() {
     Store::recover_editor_copy(&draft, &output).unwrap();
     assert_eq!(fs::read(&output).unwrap(), body);
     assert!(Store::recover_editor_copy(&draft, &output).is_err());
-    let corrupt = h.path().join("broken.dpapi");
+    let corrupt = h
+        .path()
+        .join("broken")
+        .with_extension(draft.extension().unwrap());
     fs::write(&corrupt, b"bad").unwrap();
     assert!(Store::recover_editor_copy(&corrupt, &h.path().join("absent")).is_err());
     assert!(!h.path().join("absent").exists());
@@ -205,9 +215,13 @@ fn recovery_quota_reports_only_protected_names_and_propagates_errors() {
     assert!(store.draft_inventory().is_err());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn audit_recovery_quota_counts_only_real_drafts_and_preserves_after_drop() {
+    #[cfg(target_os = "linux")]
+    if !support::child(true) {
+        return;
+    }
     let h = tempfile::tempdir().unwrap();
     let dir = h.path().join("profile");
     let s = Store::open(&dir).unwrap();
@@ -415,6 +429,7 @@ fn draft_with(policy: ptsr_model::rdp::clipboard::Policy) -> ProfileDraft {
         gateway: None,
         icon: None,
         rdp_options: Options {
+            nla: ptsr_model::rdp::Nla::ConfirmNtlm,
             strict_name: true,
             dual_monitor: false,
             link: ptsr_model::rdp::LinkProfile::Manual,

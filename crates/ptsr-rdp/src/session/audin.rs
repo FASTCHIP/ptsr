@@ -20,10 +20,30 @@ pub enum SourceState {
     End,
 }
 
-/// One nonblocking poll per desktop tick at most. Fill the entire slice with
+/// Nonblocking poll, once per tick unless already buffered. Fill the slice with
 /// 16 kHz mono samples and return Ready, or Empty to retry, End to release.
 /// The caller supplies the source; the transport never opens a device.
 pub trait PcmSource: Send + Sync {
+    /// Only pre-buffered sources may catch up within a single desktop tick.
+    fn buffered_samples(&self) -> usize {
+        0
+    }
+    /// The permission that admits each wire write of captured samples.
+    fn delivery_permit(&self) -> Option<&ptsr_model::rdp::audio::Permit> {
+        None
+    }
+    /// False once this direction was stopped, failed, refused or finished.
+    fn allowed(&self) -> bool {
+        true
+    }
+    /// The login ended normally; release the endpoint without claiming a device error.
+    fn finish(&self) {}
+    /// The server closed the channel or sent a request it must not send.
+    fn server_stopped(&self) {}
+    /// The latest FORMATS list has no format this client accepts.
+    fn unsupported_format(&self) {}
+    /// A new FORMATS list starts a fresh negotiation.
+    fn renegotiated(&self) {}
     fn poll(&mut self, mono: &mut [i16]) -> SourceState;
 }
 
@@ -84,11 +104,45 @@ impl Audin {
             source: Some(source),
         }
     }
-    fn stop(&mut self) {
+    pub(super) fn allowed(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.allowed())
+    }
+    /// Keep an admitted send visible to the UI until the writer returns.
+    pub(super) fn deliver<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        let source = self.source.as_ref()?;
+        let _activity = match source.delivery_permit() {
+            Some(permit) => Some(permit.begin()?),
+            None => None,
+        };
+        source.allowed().then(send)
+    }
+    fn release(&mut self) {
         self.phase = Phase::Closed;
         self.source = None;
     }
+    pub(super) fn finish(&mut self) {
+        if let Some(source) = &self.source {
+            source.finish();
+        }
+        self.release();
+    }
+    fn server_stopped(&mut self) {
+        if let Some(source) = &self.source {
+            source.server_stopped();
+        }
+        self.release();
+    }
+    fn unsupported_format(&mut self) {
+        if let Some(source) = &self.source {
+            source.unsupported_format();
+        }
+        self.release();
+    }
     fn receive(&mut self, p: &[u8]) -> Vec<DvcMessage> {
+        if !self.allowed() {
+            self.release();
+            return vec![];
+        }
         match (self.phase, p) {
             (Phase::Version, [VERSION, 1 | 2, 0, 0, 0]) => {
                 self.phase = Phase::Formats;
@@ -96,15 +150,22 @@ impl Audin {
             }
             (Phase::Formats, [FORMATS, body @ ..]) if offers_mono(body) => {
                 self.phase = Phase::Open;
+                if let Some(source) = &self.source {
+                    source.renegotiated();
+                }
                 let mut reply = vec![FORMATS, 1, 0, 0, 0, 27, 0, 0, 0];
                 reply.extend(MONO);
                 vec![packet(vec![INCOMING]), packet(reply)]
+            }
+            (Phase::Formats, [FORMATS, ..]) => {
+                self.unsupported_format();
+                vec![]
             }
             (Phase::Open, [OPEN, body @ ..]) => {
                 // Only one format in our reply, so the sole valid index is zero.
                 if body.len() == 26 && word(&body[4..]) == 0 && body[8..] == MONO {
                     let frames = word(body) as usize;
-                    if (1..=MAX_FRAMES).contains(&frames) {
+                    if (1..=MAX_FRAMES).contains(&frames) && self.allowed() {
                         self.phase = Phase::Streaming(frames);
                         return vec![
                             packet(vec![CHANGE, 0, 0, 0, 0]),
@@ -112,26 +173,55 @@ impl Audin {
                         ];
                     }
                 }
-                self.stop();
+                // The server rejected our selected format/index or sent a bad OPEN.
+                self.server_stopped();
                 vec![packet(vec![OPEN_REPLY, 1, 0, 0, 0])]
             }
             (Phase::Streaming(_), [CHANGE, 0, 0, 0, 0]) => vec![packet(p.to_vec())],
             _ => {
-                self.stop();
+                self.server_stopped();
                 vec![]
             }
         }
     }
+    pub(super) fn pull_tick(&mut self) -> Option<Vec<DvcMessage>> {
+        let Phase::Streaming(frames) = self.phase else {
+            return None;
+        };
+        // One bounded snapshot, not a loop chasing a live producer. A quiet
+        // 25 ms tick accumulates 400 samples at 16 kHz. Keep OPEN boundaries
+        // and send all pairs in a single permission-checked transport write.
+        let queued = self.source.as_ref()?.buffered_samples().min(MAX_FRAMES);
+        let mut packets = self.pull()?;
+        for _ in 1..queued / frames {
+            let Some(next) = self.pull() else {
+                break;
+            };
+            packets.extend(next);
+        }
+        self.allowed().then_some(packets)
+    }
+
     pub(super) fn pull(&mut self) -> Option<Vec<DvcMessage>> {
         let Phase::Streaming(frames) = self.phase else {
             return None;
         };
         let mut buf = [0i16; MAX_FRAMES];
         let samples = &mut buf[..frames];
-        match self.source.as_mut()?.poll(samples) {
+        if !self.allowed() {
+            self.release();
+            return None;
+        }
+        let result = self.source.as_mut()?.poll(samples);
+        // A stop may arrive during the poll: discard the completed block.
+        if !self.allowed() {
+            self.release();
+            return None;
+        }
+        match result {
             SourceState::Empty => None,
             SourceState::End => {
-                self.stop();
+                self.finish();
                 None
             }
             SourceState::Ready => {
@@ -158,7 +248,7 @@ impl DvcProcessor for Audin {
         Ok(self.receive(payload))
     }
     fn close(&mut self, _: u32) {
-        self.stop();
+        self.finish();
     }
 }
 

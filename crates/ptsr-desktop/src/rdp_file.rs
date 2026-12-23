@@ -33,6 +33,13 @@ impl Export {
         display: (Resolution, Options),
     ) {
         let t = |a, b| l.text(a, b);
+        if display.1.nla.requires_kerberos() {
+            ui.label(t(
+                "Экспорт отключён: файл .rdp не гарантирует режим «Только Kerberos».",
+                "Export disabled: a .rdp file cannot enforce Kerberos-only login.",
+            ));
+            return;
+        }
         ui.label(t("Для отдельного клиента Windows (файл .rdp). Эти устройства не передаются во встроенную вкладку.","For the separate Windows client (.rdp file). These devices are not forwarded into the built-in tab."));
         ui.horizontal_wrapped(|ui| {
             for (v, a, b) in [
@@ -106,7 +113,8 @@ impl Export {
                             && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
                     }))
         };
-        if !valid_host(host)
+        if opt.nla.requires_kerberos()
+            || !valid_host(host)
             || !gw.is_empty() && !valid_host(gw)
             || user.len() > 512
             || user
@@ -449,5 +457,30 @@ mod tests {
         Export::save(&p, &bytes).unwrap();
         assert!(Export::save(&p, b"other").is_err());
         assert_eq!(std::fs::read(p).unwrap(), bytes);
+    }
+
+    #[test]
+    fn kerberos_only_profile_cannot_be_exported_as_a_weaker_rdp_file() {
+        let export = Export::default();
+        let mut display = (Resolution::default(), Options::default());
+        let encode = |opts| export.bytes("desk.lab.invalid", "3389", "qa@LAB.INVALID", opts);
+        assert!(encode(display).is_ok());
+        display.1.nla = ptsr_model::rdp::Nla::SystemKerberosOnly;
+        assert!(encode(display).is_err());
+        display.1.nla = ptsr_model::rdp::Nla::KerberosOnly { kdc_port: 1088 };
+        assert!(encode(display).is_err());
+        let ctx = egui::Context::default();
+        let mut export = Export::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            export.ui(
+                ui,
+                Language::En,
+                "desk.lab.invalid",
+                "3389",
+                "qa@LAB.INVALID",
+                display,
+            );
+        });
+        // The UI path stops before offering a file path or write action.
     }
 }

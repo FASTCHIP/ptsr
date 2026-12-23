@@ -209,6 +209,7 @@ impl PtsrApp {
     fn rdp_area(&mut self, ui: &mut Ui, pane: PaneId, lang: Language, blocked: bool) {
         let t = |a, b| lang.text(a, b);
         let can_reconnect = !self.ws.offline && !blocked;
+        let allow_delivery = can_reconnect && self.ws.active == Some(pane);
         if self
             .ws
             .tab(pane)
@@ -229,6 +230,7 @@ impl PtsrApp {
         let mut restrict_retry = false;
         let mut stop_text = false;
         let mut stop_drive = false;
+        let mut revoke_print = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("RDP · {}", stage_name(lang, tab.stage)));
             // The profile supplies the initial settings. A resize request is not
@@ -247,12 +249,66 @@ impl PtsrApp {
             if desktop.no_drive_or_text {
                 ui.strong(t("Без диска и обмена текстом", "No drive or text sharing"));
             }
-            if desktop.print_controls(ui, lang, blocked) {
-                self.dialog = Some(Dialog::SavePrint {
-                    pane,
-                    selection: Default::default(),
-                    failed: false,
-                });
+            for (direction, control, name, stop) in [
+                (
+                    "capture",
+                    &desktop.input_audio,
+                    t("Микрофон", "Microphone"),
+                    t("Остановить микрофон", "Stop microphone"),
+                ),
+                (
+                    "playback",
+                    &desktop.output_audio,
+                    t("Воспроизведение", "Playback"),
+                    t("Остановить воспроизведение", "Stop playback"),
+                ),
+            ] {
+                use ptsr_model::rdp::audio::State;
+                let Some(control) = control else {
+                    if desktop.audio_choice.is_some() {
+                        ui.strong(format!("{name}: {}", t("выключено", "off")));
+                    }
+                    continue;
+                };
+                let state = control.state();
+                let status = match state {
+                    State::Waiting => t("ожидание", "waiting"),
+                    State::Streaming => t("поток PCM", "PCM stream"),
+                    State::Failed => t("устройство недоступно", "device unavailable"),
+                    State::UnsupportedFormat => {
+                        t("формат не поддерживается", "unsupported audio format")
+                    }
+                    State::ServerRefused => t("отказ сервера", "server refused"),
+                    State::Stopped => t("остановлено", "stopped"),
+                    State::Stopping => t("остановка…", "stopping…"),
+                    State::Finished => t("сеанс завершён", "session ended"),
+                };
+                ui.strong(format!("{name}: {status}"));
+                if matches!(state, State::Waiting | State::Streaming) {
+                    // A release must belong to the same pane and direction as the press.
+                    ui.push_id(("audio-stop", pane, direction), |ui| {
+                        if ui.add_enabled(!blocked, Button::new(stop)).clicked() {
+                            control.stop();
+                        }
+                    });
+                }
+            }
+            match desktop.print_controls(ui, lang, blocked, pane) {
+                crate::rdp_view::PrintControl::Save => {
+                    self.dialog = Some(Dialog::SavePrint {
+                        pane,
+                        selection: Default::default(),
+                        failed: false,
+                    });
+                }
+                crate::rdp_view::PrintControl::Choose => {
+                    self.dialog = Some(Dialog::ChoosePrinter {
+                        pane,
+                        selection: crate::print::Selection::load(self.print_backend.clone()),
+                    });
+                }
+                crate::rdp_view::PrintControl::Revoke => revoke_print = true,
+                crate::rdp_view::PrintControl::None => {}
             }
             if connected {
                 if let Some(requested) = desktop.reader_requested.upgrade() {
@@ -301,6 +357,9 @@ impl PtsrApp {
                 if let Some(label) = desktop.text_access_label(lang) {
                     ui.strong(label);
                     if desktop.text_access().is_some_and(|(policy, _)| policy.advertised()) {
+                        if desktop.text_stop_requested {
+                            ui.small(t("Остановка обмена текстом не подтверждена", "Text sharing stop not confirmed"));
+                        }
                         stop_text = ui.add_enabled(!blocked, Button::new(t("Остановить обмен текстом", "Stop text sharing")))
                             .on_hover_text(t("Только в этой панели, включая автовосстановление. Профиль не изменится.", "Only in this pane, including automatic retries. The profile will not change."))
                             .clicked();
@@ -308,6 +367,9 @@ impl PtsrApp {
                 }
                 if let Some(access) = desktop.drive_access() {
                     use ptsr_model::rdp::{DriveAccess, RDP_SHARE_DOS_NAME};
+                    if desktop.drive_stop_requested {
+                        ui.small(t("Отключение P: не подтверждено", "P: disconnect not confirmed"));
+                    }
                     let mode = match access {
                         DriveAccess::WritableFolder => {
                             t("папка, чтение и запись", "folder, read and write")
@@ -327,6 +389,7 @@ impl PtsrApp {
                         .on_hover_text(t("Прекратить доступ к файлам только в этой панели, включая автовосстановление. Профиль не изменится.", "Stop file access only in this pane, including automatic retries. The profile will not change."))
                         .clicked();
                 }
+                desktop.delivery_controls(ui, lang, pane, allow_delivery);
                 ui.checkbox(
                     &mut desktop.shrink_only,
                     t("Без увеличения", "Don't upscale"),
@@ -335,13 +398,30 @@ impl PtsrApp {
                     "Щёлкните изображение для ввода",
                     "Click the image to send input",
                 ));
+                // A changing package label must not reflow consent or stop buttons.
+                ui.small(desktop.nla_label(lang));
             } else if matches!(tab.stage, Stage::Closed | Stage::Failed) {
                 let can_reconnect = can_reconnect && desktop.print.is_none();
-                if matches!(desktop.print, Some(crate::rdp_view::PrintJob::Ready(_))) {
-                    ui.small(t(
-                        "Сохраните или сбросьте задание перед повтором.",
-                        "Save or discard the job before reconnecting.",
-                    ));
+                match &desktop.print {
+                    Some(crate::rdp_view::PrintJob::Ready(_)) => {
+                        ui.small(t(
+                            "Сохраните или сбросьте задание перед повтором.",
+                            "Save or discard the job before reconnecting.",
+                        ));
+                    }
+                    Some(crate::rdp_view::PrintJob::Delivery(_)) => {
+                        ui.small(t(
+                            "Прекратите ожидание или закройте результат перед повтором.",
+                            "Stop waiting or dismiss the result before reconnecting.",
+                        ));
+                    }
+                    Some(crate::rdp_view::PrintJob::Waiting(_)) => {
+                        ui.small(t(
+                            "Дождитесь задания или отзовите приём перед повтором.",
+                            "Wait for the job or revoke receipt before reconnecting.",
+                        ));
+                    }
+                    None => {}
                 }
                 reconnect = ui
                     .add_enabled(
@@ -394,6 +474,14 @@ impl PtsrApp {
         } else if reconnect {
             self.ws.reconnect_rdp(pane);
             ui.ctx().request_repaint();
+        }
+        // The grant exists even before the connection becomes active.
+        if revoke_print && !self.ws.send(Command::StopRdpPrinter { pane }) {
+            self.ws.notice = t(
+                "Отзыв приёма печати не передан: повторите попытку.",
+                "The print receipt was not revoked: try again.",
+            )
+            .into();
         }
         if lost_resize
             && let Some(tab) = self.ws.tab_mut(pane)

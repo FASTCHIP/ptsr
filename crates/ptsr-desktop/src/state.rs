@@ -12,6 +12,11 @@ use std::{
 };
 
 pub(crate) enum RdpOnce {
+    Audio {
+        playback: bool,
+        capture: bool,
+        devices: [Option<ptsr_model::rdp::audio::Device>; 2],
+    },
     NoDriveOrText,
     Print,
     Sound,
@@ -55,6 +60,8 @@ struct SessionStart {
 }
 
 mod events;
+#[cfg(test)]
+mod print_tests;
 mod tab;
 #[cfg(test)]
 use tab::base_appearance;
@@ -574,6 +581,8 @@ pub(crate) enum DraftList {
 
 pub(crate) struct Workspace {
     tx: std::sync::Arc<CommandSink>,
+    #[cfg(test)]
+    pub before_audio_cancel_send: Option<Box<dyn FnOnce() + Send>>,
     rx: Receiver<Event>,
     pub editors: Vec<crate::editor::Editor>,
     pub exchange: crate::exchange::Exchange,
@@ -647,6 +656,8 @@ impl Workspace {
     pub fn new(tx: impl Into<CommandSink>, rx: Receiver<Event>) -> Self {
         Self {
             tx: std::sync::Arc::new(tx.into()),
+            #[cfg(test)]
+            before_audio_cancel_send: None,
             rx,
             editors: Vec::new(),
             exchange: crate::exchange::Exchange::default(),
@@ -808,7 +819,10 @@ impl Workspace {
         };
         let request = match &command {
             Command::Interchange(
-                Operation::Preview { request, .. } | Operation::Export { request, .. },
+                Operation::Preview { request, .. }
+                | Operation::Export { request, .. }
+                | Operation::PreviewPortable { request, .. }
+                | Operation::ExportPortable { request, .. },
             ) => Some(*request),
             _ => None,
         };
@@ -817,8 +831,43 @@ impl Workspace {
             Command::Input { pane, bytes } => Some((*pane, bytes.len())),
             _ => None,
         };
+        if let Command::AnswerTrust {
+            pane,
+            accept: false,
+            ..
+        } = &command
+        {
+            self.revoke_login_print(*pane);
+            self.stop_rdp_login_audio(*pane);
+            #[cfg(test)]
+            if let Some(probe) = self.before_audio_cancel_send.take() {
+                probe();
+            }
+        }
+        let stop = match &command {
+            Command::StopRdpText { pane } => Some((*pane, true)),
+            Command::StopRdpDrive { pane } => Some((*pane, false)),
+            _ => None,
+        };
+        // A busy worker cannot prevent withdrawal of a local one-shot offer.
+        if let Some((pane, text)) = stop
+            && let Some(tab) = self.tab_mut(pane)
+            && let Content::Desktop(view) = &mut tab.content
+        {
+            view.cancel_delivery(text);
+        }
         match self.tx.send(command) {
             Ok(()) => {
+                if let Some((pane, text)) = stop
+                    && let Some(tab) = self.tab_mut(pane)
+                    && let Content::Desktop(view) = &mut tab.content
+                {
+                    if text {
+                        view.text_stop_requested = true;
+                    } else {
+                        view.drive_stop_requested = true;
+                    }
+                }
                 if let Some(id) = cancel {
                     self.exchange.cancel_admitted(id);
                 }
@@ -857,6 +906,7 @@ impl Workspace {
                     self.exchange.receive(ResultEvent::Rejected {
                         request,
                         message: self.notice.clone(),
+                        preview_issue: None,
                     });
                 }
                 if let Some(pane) = auth {
@@ -895,6 +945,12 @@ impl Workspace {
     }
     fn cancel_consumed_answer(&mut self, pane: PaneId) {
         // The dialog consumed its answer; the mailbox reserves capacity for Close.
+        self.revoke_login_print(pane);
+        self.stop_rdp_login_audio(pane);
+        #[cfg(test)]
+        if let Some(probe) = self.before_audio_cancel_send.take() {
+            probe();
+        }
         if self.tx.send(Command::Close(pane)).is_err() {
             self.backend_closed();
         } else {
@@ -907,6 +963,7 @@ impl Workspace {
     }
     fn backend_closed(&mut self) {
         self.offline = true;
+        self.security = SecurityState::Unavailable;
         self.exchange.disconnected();
         self.challenges.clear();
         for index in 0..self.tabs.len() {
@@ -928,11 +985,17 @@ impl Workspace {
             .text("Служба отключена.", "Backend disconnected.")
             .into();
     }
-    pub fn poll(&mut self) {
+    /// Only an observed empty queue permits a one-shot delivery. A full batch
+    /// may still be followed by a revocation for the selected pane.
+    pub fn poll(&mut self) -> bool {
+        let mut drained = false;
         for _ in 0..256 {
             match self.rx.try_recv() {
                 Ok(event) => self.event(event),
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => {
+                    drained = true;
+                    break;
+                }
                 Err(TryRecvError::Disconnected) => {
                     self.backend_closed();
                     break;
@@ -941,6 +1004,7 @@ impl Workspace {
         }
         self.expire_lists(Instant::now());
         self.expire_share(Instant::now());
+        drained
     }
     /// The grant page has exactly one read, and its answer travels on the same
     /// bus as the rest of the window. When that answer never comes the page must
@@ -1108,6 +1172,11 @@ impl Workspace {
     pub fn set_active(&mut self, next: Option<PaneId>) {
         if self.active != next {
             if let Some(previous) = self.active {
+                if let Some(tab) = self.tab_mut(previous)
+                    && let Content::Desktop(view) = &mut tab.content
+                {
+                    view.delivery = None;
+                }
                 if let Some(term) = self.tab_mut(previous).and_then(Tab::term_mut) {
                     term.mouse.deactivate();
                 }
@@ -1235,12 +1304,41 @@ impl Workspace {
         group.focus = fresh;
         group.target = Some(profile);
     }
+    // The worker may already own both permits. Revoke before publishing the
+    // cancellation, keeping observers until normal pane cleanup.
+    fn stop_rdp_login_audio(&self, pane: PaneId) {
+        if let Some(tab) = self.tab(pane)
+            && tab.protocol == Some(Protocol::Rdp)
+            && let Content::Desktop(view) = &tab.content
+        {
+            if let Some(output) = &view.output_audio {
+                output.stop();
+            }
+            if let Some(input) = &view.input_audio {
+                input.stop();
+            }
+        }
+    }
+    /// Withdraw only a pending grant. Keep a job queued before withdrawal.
+    fn revoke_login_print(&mut self, pane: PaneId) {
+        use crate::rdp_view::PrintJob;
+        if let Some(tab) = self.tab_mut(pane)
+            && tab.protocol == Some(Protocol::Rdp)
+            && tab.can_authenticate()
+            && let Content::Desktop(view) = &mut tab.content
+            && let Some(PrintJob::Waiting(wait)) = &view.print
+        {
+            view.print = wait.job.try_recv().ok().map(PrintJob::Ready);
+        }
+    }
     pub fn cancel_rdp_login(&mut self, pane: PaneId) {
+        self.revoke_login_print(pane);
         if let Some(tab) = self
             .tab_mut(pane)
             .filter(|tab| tab.protocol == Some(Protocol::Rdp) && tab.can_authenticate())
         {
             tab.stage = Stage::Closed;
+            self.stop_rdp_login_audio(pane);
             self.send(Command::Close(pane));
         }
     }
@@ -1274,12 +1372,33 @@ impl Workspace {
         let (cols, rows) = self.geometry;
         let mut print = None;
         let mut sound = None;
+        let mut output = None;
+        let mut input = None;
+        let mut audio_choice = None;
         let mut tone = None;
         let mut reader_requested = std::sync::Weak::new();
         let no_drive_or_text = matches!(once, Some(RdpOnce::NoDriveOrText));
         let command = if let Some(once) = once {
             let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
             match once {
+                RdpOnce::Audio {
+                    playback,
+                    capture,
+                    devices,
+                } => {
+                    let selection = ptsr_model::rdp::audio::select_devices(
+                        pane,
+                        target,
+                        (cols, rows),
+                        playback,
+                        capture,
+                        devices,
+                    )?;
+                    output = selection.output;
+                    input = selection.input;
+                    audio_choice = Some((playback, capture));
+                    selection.command
+                }
                 RdpOnce::NoDriveOrText => Command::ConnectRdpRestricted {
                     pane,
                     target,
@@ -1326,13 +1445,17 @@ impl Workspace {
                 }
                 RdpOnce::Print => {
                     let (job, rx) = std::sync::mpsc::sync_channel(1);
-                    print = Some(crate::rdp_view::PrintJob::Waiting(rx));
+                    let (stage, stage_rx) = ptsr_model::rdp::print_stages();
+                    print = Some(crate::rdp_view::PrintJob::Waiting(
+                        crate::rdp_view::PrintWaiting::new(rx, stage_rx),
+                    ));
                     Command::ConnectPrintOnce {
                         pane,
                         target,
                         cols,
                         rows,
                         job,
+                        stage,
                     }
                 }
                 RdpOnce::Sound => {
@@ -1363,6 +1486,9 @@ impl Workspace {
                 let mut desktop = crate::rdp_view::Desktop::default();
                 desktop.print = print;
                 desktop.sound = sound;
+                desktop.output_audio = output;
+                desktop.input_audio = input;
+                desktop.audio_choice = audio_choice;
                 desktop.tone = tone;
                 desktop.no_drive_or_text = no_drive_or_text;
                 desktop.reader_requested = reader_requested;
@@ -1405,7 +1531,15 @@ impl Workspace {
         tab.stop_journal("disconnect");
         self.finish_session(pane);
         self.challenges.retain(|c| c.pane() != pane);
-        if !tab.ended() {
+        let ended = tab.ended();
+        // Audio controls are owned by the removed view: release them before
+        // the worker can receive Close and act on a stale grant.
+        drop(tab);
+        if !ended {
+            #[cfg(test)]
+            if let Some(probe) = self.before_audio_cancel_send.take() {
+                probe();
+            }
             self.send(Command::Close(pane));
         }
     }
@@ -1574,14 +1708,27 @@ impl Workspace {
         self.keys = SavedKeys::default();
         true
     }
-    pub fn load_security(&mut self) {
+    /// These synchronous list requests report queue pressure in the center's
+    /// footer, not in the global status. A disconnect still owns the status.
+    pub(crate) fn center_read(&mut self, read: fn(&mut Self) -> bool) -> bool {
+        let previous = self.notice.clone();
+        let accepted = read(self);
+        if !accepted && !self.offline {
+            self.notice = previous;
+        }
+        accepted
+    }
+
+    pub fn load_security(&mut self) -> bool {
         // Each opening supersedes any read still in flight, even on queue refusal.
         let request = self.id();
-        self.security = if self.send(Command::ReadSecurityOverview { request }) {
+        let accepted = self.send(Command::ReadSecurityOverview { request });
+        self.security = if accepted {
             SecurityState::Loading(request)
         } else {
             SecurityState::Unavailable
         };
+        accepted
     }
 
     pub fn revoke_rdp_drives(&mut self) {
@@ -1600,6 +1747,8 @@ impl Workspace {
         let request = self.id();
         self.security = if self.send(Command::RevokeRdpDrives { request, expected }) {
             SecurityState::Saving(request)
+        } else if self.offline {
+            SecurityState::Unavailable
         } else {
             SecurityState::Refused
         };
@@ -1623,6 +1772,8 @@ impl Workspace {
         let request = self.id();
         self.security = if self.send(Command::RevokeRdpText { request, expected }) {
             SecurityState::Saving(request)
+        } else if self.offline {
+            SecurityState::Unavailable
         } else {
             SecurityState::Refused
         };

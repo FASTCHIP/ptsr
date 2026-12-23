@@ -44,10 +44,19 @@ pub struct Candidate {
     fingerprint: String,
 }
 pub struct Trusted {
+    /// Stops the separate KDC transport when the owner interrupts this socket.
+    pub(super) cancelled: Arc<std::sync::atomic::AtomicBool>,
     pub(super) wire: StreamOwned<ClientConnection, TcpStream>,
     pub(super) confirm: [u8; CONFIRM_SIZE],
     pub(super) host: String,
     pub(super) public_key: Vec<u8>,
+}
+impl Trusted {
+    /// Bind this login's cancellation scope to the separate KDC socket as well.
+    pub fn with_cancellation(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.cancelled = flag;
+        self
+    }
 }
 impl Candidate {
     pub fn name_mismatch(&self) -> bool {
@@ -218,6 +227,7 @@ pub fn inspect_with_ip_warning(
         mismatch: mismatch.load(std::sync::atomic::Ordering::Acquire),
         fingerprint: fp,
         socket: Trusted {
+            cancelled: Arc::default(),
             wire: StreamOwned::new(conn, socket),
             confirm,
             host,

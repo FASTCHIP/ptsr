@@ -484,6 +484,76 @@ fn wait_for_local_write(e: &mut Editor) {
 }
 
 #[test]
+fn native_close_reveals_unsaved_edits_and_both_choices() {
+    use egui::{Pos2, Rect, ViewportEvent, ViewportId};
+    let mut ed = Editor::new(1, 17, "sample.ini".into());
+    ed.receive(
+        EditorReply::Opened {
+            text: SecretText::new("edited".into()),
+            encoding: EditorEncoding::Utf8,
+        },
+        Language::En,
+    );
+    ed.dirty = true;
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(840., 400.));
+    let mut frame = |close: bool| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        if close {
+            raw.viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(ViewportEvent::Close);
+        }
+        ctx.run_ui(raw, |ui| {
+            ed.guard_hidden_close(ui.ctx());
+            egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    assert!(matches!(
+                        ed.controls(ui, Language::En, true, false, false, true),
+                        Action::Stay
+                    ));
+                });
+            });
+        })
+    };
+    frame(false);
+    let closing = frame(true);
+    assert!(
+        closing.viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose))
+    );
+    // ScrollArea applies its target after laying out the next frame.
+    frame(false);
+    let visible = frame(false);
+    for label in [
+        "There are unsaved edits.",
+        "Keep editing",
+        "Discard and close",
+    ] {
+        assert!(
+            visible.shapes.iter().any(|s| {
+                let egui::Shape::Text(t) = &s.shape else {
+                    return false;
+                };
+                t.galley.job.text == label
+                    && s.clip_rect
+                        .intersect(screen)
+                        .contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+            }),
+            "close choice clipped: {label}"
+        );
+    }
+    assert!(ed.discard && ed.dirty && ed.body().unwrap().expose() == "edited");
+}
+
+#[test]
 fn save_guard_local_write_dismisses_discard_and_waits_for_ack() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copy.txt");

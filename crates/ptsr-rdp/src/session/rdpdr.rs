@@ -1283,41 +1283,86 @@ fn encode_directory_entry(name: &str, meta: &fs::Metadata) -> Vec<u8> {
 /// наборы по объявленному `CapabilityLength` (`rdpdr_capabilities.c:72-120`).
 /// Тела версий 1 и 2 совпадают до extendedPDU: osType 0, osVersion 4, major 8,
 /// minor 10, ioCode1 12, ioCode2 16, extendedPDU 20.
-/// Повреждённый список (None) не равнозначен серверу без USER_LOGGEDON.
-fn server_capabilities(body: &[u8], required: Option<u16>) -> Option<bool> {
+/// Повреждённый список (`Malformed`) не равнозначен серверу без USER_LOGGEDON.
+/// Набор без обязательной возможности устройства (`MissingRequired`) тоже
+/// отличается от повреждённого: принтер сообщает о нём панели отдельно.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CapsCheck {
+    Accepted(bool),
+    MissingRequired {
+        wait_for_logon: bool,
+        drive_v2: bool,
+    },
+    Malformed,
+}
+
+fn server_capabilities(body: &[u8], required: Option<u16>) -> CapsCheck {
+    let Some(count) = body.get(..2) else {
+        return CapsCheck::Malformed;
+    };
+    let count = u16::from_le_bytes([count[0], count[1]]);
+    let Some(mut rest) = body.get(4..) else {
+        return CapsCheck::Malformed;
+    };
     let mut found = false;
-    let count = u16::from_le_bytes(body.get(..2)?.try_into().ok()?);
-    let mut rest = body.get(4..)?;
+    let mut drive_v2 = None;
     let mut logged_on = None;
     for _ in 0..count {
-        let header = rest.get(..usize::from(CAPSET_HEADER_LEN))?;
+        let Some(header) = rest.get(..usize::from(CAPSET_HEADER_LEN)) else {
+            return CapsCheck::Malformed;
+        };
         let kind = u16::from_le_bytes([header[0], header[1]]);
         let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
-        let (set, tail) = rest.split_at_checked(length)?;
-        let data = set.get(header.len()..)?;
+        let Some((set, tail)) = rest.split_at_checked(length) else {
+            return CapsCheck::Malformed;
+        };
+        let Some(data) = set.get(header.len()..) else {
+            return CapsCheck::Malformed;
+        };
         if Some(kind) == required {
             if found || !data.is_empty() || header[4..] != 1u32.to_le_bytes() {
-                return None;
+                return CapsCheck::Malformed;
             }
             found = true;
         }
+        if required == Some(CAP_PRINTER_TYPE) && kind == CAP_DRIVE_TYPE {
+            drive_v2 = Some(
+                drive_v2.is_none()
+                    && data.is_empty()
+                    && header[4..] == DRIVE_CAPABILITY_VERSION_02.to_le_bytes(),
+            );
+        }
         if kind == CAP_GENERAL_TYPE {
-            let version = u32::from_le_bytes(header[4..].try_into().ok()?);
+            let Some(version) = header[4..].try_into().ok().map(u32::from_le_bytes) else {
+                return CapsCheck::Malformed;
+            };
             // Версия 1 не содержит завершающего поля SpecialTypeDeviceCap.
             let expected = match version {
                 1 => GENERAL_CAPSET_BODY - 4,
                 GENERAL_CAPABILITY_VERSION_02 => GENERAL_CAPSET_BODY,
-                _ => return None,
+                _ => return CapsCheck::Malformed,
             };
             if logged_on.is_some() || data.len() != usize::from(expected) {
-                return None;
+                return CapsCheck::Malformed;
             }
-            let extended = u32::from_le_bytes(data.get(20..24)?.try_into().ok()?);
-            logged_on = Some(extended & EXTENDED_PDU != 0);
+            let Some(extended) = data.get(20..24).and_then(|v| v.try_into().ok()) else {
+                return CapsCheck::Malformed;
+            };
+            logged_on = Some(u32::from_le_bytes(extended) & EXTENDED_PDU != 0);
         }
         rest = tail;
     }
-    logged_on.filter(|_| rest.is_empty() && (required.is_none() || found))
+    if !rest.is_empty() {
+        return CapsCheck::Malformed;
+    }
+    match logged_on {
+        None => CapsCheck::Malformed,
+        Some(logged_on) if required.is_none() || found => CapsCheck::Accepted(logged_on),
+        Some(wait_for_logon) => CapsCheck::MissingRequired {
+            wait_for_logon,
+            drive_v2: drive_v2 == Some(true),
+        },
+    }
 }
 
 /// Первый набор возможностей определяет, нужно ли ждать USER_LOGGEDON.
@@ -1421,6 +1466,22 @@ impl Rdpdr {
     /// device alive; later disk IRPs still receive a typed failure completion.
     pub fn stop_drive(&mut self) {
         self.drive = None;
+    }
+
+    /// Withdraw the printer grant of this channel. The sink is released with
+    /// `PrintStage::Revoked` and the device disappears from later handshakes;
+    /// CREATE/WRITE that arrive afterwards are denied, while the drive (if any)
+    /// keeps its handles and permissions.
+    pub fn stop_printer(&mut self) {
+        if let Some(Peripheral::Printer(p)) = &mut self.peripheral {
+            p.revoke();
+            self.peripheral = None;
+        }
+    }
+
+    /// Whether a printer grant is still present in this channel.
+    pub fn has_printer(&self) -> bool {
+        matches!(self.peripheral, Some(Peripheral::Printer(_)))
     }
 
     /// Общий набор возможностей и по одному на каждое устройство.
@@ -1626,8 +1687,30 @@ impl SvcProcessor for Rdpdr {
                 if packet_id == PKT_SERVER_CAPABILITY && self.state != State::WaitAnnounce =>
             {
                 let required = self.peripheral.as_ref().map(Peripheral::capability);
-                let Some(wait_for_logon) = server_capabilities(&body, required) else {
-                    return Ok(Vec::new());
+                let wait_for_logon = match server_capabilities(&body, required) {
+                    CapsCheck::Accepted(wait_for_logon) => wait_for_logon,
+                    CapsCheck::MissingRequired {
+                        wait_for_logon,
+                        drive_v2,
+                    } => {
+                        let Some(Peripheral::Printer(p)) = &mut self.peripheral else {
+                            return Ok(Vec::new());
+                        };
+                        if self.server_caps != ServerCaps::Missing {
+                            return Ok(Vec::new());
+                        }
+                        // Only an explicitly offered, already admitted drive can
+                        // proceed independently. Do not advertise PRN1 or allow
+                        // a late device reply to resurrect this grant.
+                        if !drive_v2 || self.drive.is_none() {
+                            p.capability_missing();
+                            return Ok(Vec::new());
+                        }
+                        p.unsupported();
+                        self.peripheral = None;
+                        wait_for_logon
+                    }
+                    CapsCheck::Malformed => return Ok(Vec::new()),
                 };
                 out.push(self.capability_response());
                 if self.server_caps == ServerCaps::Missing {
@@ -1675,7 +1758,11 @@ impl SvcProcessor for Rdpdr {
                 result_code,
             } if self.state == State::Ready => {
                 if let Some(Peripheral::Printer(p)) = &mut self.peripheral {
-                    p.confirm(result_code == STATUS_SUCCESS);
+                    if result_code == STATUS_SUCCESS {
+                        p.confirm(true);
+                    } else {
+                        p.reject();
+                    }
                 }
             }
             _ => {}
@@ -1943,6 +2030,186 @@ mod tests {
     }
 
     #[test]
+    fn printer_rejected_device_cannot_be_revived_by_late_reply() {
+        struct Sink;
+        impl super::super::PrintSink for Sink {
+            fn accept(&mut self, _: &[u8]) -> bool {
+                panic!("rejected printer")
+            }
+        }
+        let mut channel = Rdpdr::printer(Box::new(Sink));
+        let mut caps = server_capability();
+        caps[4] = 2;
+        caps.extend_from_slice(&[2, 0, 8, 0, 1, 0, 0, 0]);
+        channel.process(&server_announce()).unwrap();
+        channel.process(&confirm_id()).unwrap();
+        channel.process(&caps).unwrap();
+        assert!(channel.ready());
+        for result_code in [STATUS_UNSUCCESSFUL, STATUS_SUCCESS] {
+            channel
+                .process(&rdpdr::encode(&Pdu::DeviceReply {
+                    device_id: printer::DEVICE,
+                    result_code,
+                }))
+                .unwrap();
+        }
+        let create = create_request("", GENERIC_WRITE, FILE_OPEN);
+        let result = channel.io_request(printer::DEVICE, 0, 17, rdpdr::IRP_CREATE, 0, &create);
+        assert_eq!(completion(&result).2, STATUS_INVALID_HANDLE);
+    }
+
+    fn d5_print_grant() -> (
+        Box<dyn super::super::PrintSink>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        ptsr_model::rdp::PrintStageReceiver,
+    ) {
+        use ptsr_model::rdp::{PrintStage, PrintStageSender, print_stages};
+        use std::sync::mpsc::{SyncSender, sync_channel};
+
+        struct Sink(SyncSender<Vec<u8>>, PrintStageSender);
+        impl super::super::PrintSink for Sink {
+            fn accept(&mut self, bytes: &[u8]) -> bool {
+                self.0.try_send(bytes.to_vec()).is_ok()
+            }
+            fn stage(&self, stage: PrintStage) {
+                let _ = self.1.try_send(stage);
+            }
+        }
+        let (tx, job) = sync_channel(1);
+        let (stage, updates) = print_stages();
+        (Box::new(Sink(tx, stage)), job, updates)
+    }
+
+    #[test]
+    fn d5_printer_capability_can_recover_before_exclusion() {
+        use ptsr_model::rdp::PrintStage;
+        use std::sync::mpsc::TryRecvError;
+
+        let (sink, job, updates) = d5_print_grant();
+        let mut channel = Rdpdr::printer(sink);
+        channel.process(&server_announce()).unwrap();
+        channel.process(&confirm_id()).unwrap();
+        assert!(channel.process(&server_capability()).unwrap().is_empty());
+        assert!(channel.has_printer());
+        assert_eq!(
+            updates.latest_progress(),
+            Some(PrintStage::CapabilityMissing)
+        );
+        assert_eq!(updates.take_stop_reason(), None);
+        assert_eq!(job.try_recv(), Err(TryRecvError::Empty));
+
+        let mut caps = server_capability();
+        caps[4] = 2;
+        caps.extend_from_slice(&[2, 0, 8, 0, 1, 0, 0, 0]);
+        channel.process(&caps).unwrap();
+        assert!(channel.ready());
+        channel
+            .process(&rdpdr::encode(&Pdu::DeviceReply {
+                device_id: printer::DEVICE,
+                result_code: STATUS_SUCCESS,
+            }))
+            .unwrap();
+        assert_eq!(updates.latest_progress(), Some(PrintStage::Confirmed));
+        let bytes = [0, 7, 255];
+        let mut request = |file, major, body: &[u8]| {
+            completion(&channel.io_request(printer::DEVICE, file, 1, major, 0, body)).2
+        };
+        assert_eq!(request(0, rdpdr::IRP_CREATE, &[0; 32]), STATUS_SUCCESS);
+        assert_eq!(
+            request(1, rdpdr::IRP_WRITE, &write_body(&bytes, 0)),
+            STATUS_SUCCESS
+        );
+        assert_eq!(job.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(request(1, rdpdr::IRP_CLOSE, &[0; 32]), STATUS_SUCCESS);
+        assert_eq!(job.try_recv().unwrap(), bytes);
+        assert_eq!(
+            request(1, rdpdr::IRP_CLOSE, &[0; 32]),
+            STATUS_INVALID_HANDLE
+        );
+        assert_eq!(job.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(updates.take_stop_reason(), None);
+    }
+
+    #[test]
+    fn d5_printer_capability_outcome_survives_progress_backlog() {
+        use ptsr_model::rdp::PrintStage;
+        use std::sync::mpsc::TryRecvError;
+
+        for backlog in [true, false] {
+            let (sink, job, updates) = d5_print_grant();
+            // An empty drive descriptor, never opened or sent an IO request.
+            let drive = Drive::configured(PathBuf::new(), "P:", None).unwrap();
+            let mut channel = Rdpdr::printer_with_drive(sink, Some(drive));
+            for _ in 0..if backlog { 16 } else { 1 } {
+                channel.process(&server_announce()).unwrap();
+            }
+            channel.process(&confirm_id()).unwrap();
+            if !backlog {
+                assert_eq!(updates.latest_progress(), Some(PrintStage::Negotiating));
+            }
+            let mut caps = server_capability_with(EXTENDED_PDU);
+            caps[4] = 2;
+            caps.extend_from_slice(&[4, 0, 8, 0, 2, 0, 0, 0]);
+            channel.process(&caps).unwrap();
+            assert_eq!(job.try_recv(), Err(TryRecvError::Disconnected));
+            assert_eq!(updates.take_stop_reason(), Some(PrintStage::Unsupported));
+            assert!(!channel.has_printer());
+            channel.process(&rdpdr::encode(&Pdu::UserLoggedOn)).unwrap();
+            assert!(channel.ready());
+            channel
+                .process(&rdpdr::encode(&Pdu::DeviceReply {
+                    device_id: printer::DEVICE,
+                    result_code: STATUS_SUCCESS,
+                }))
+                .unwrap();
+            let reply = channel.io_request(printer::DEVICE, 0, 1, rdpdr::IRP_CREATE, 0, &[0; 32]);
+            assert_eq!(completion(&reply).2, STATUS_INVALID_HANDLE);
+            assert_eq!(updates.take_stop_reason(), None);
+        }
+    }
+
+    #[test]
+    fn d5_drive_without_printer_capability_is_independent() {
+        struct Sink;
+        impl super::super::PrintSink for Sink {
+            fn accept(&mut self, _: &[u8]) -> bool {
+                panic!("printer unavailable")
+            }
+        }
+        // Metadata only: no open, filesystem service or path resolution.
+        let drive = Drive::configured(PathBuf::new(), "P:", None).unwrap();
+        let expected = drive.announce();
+        let mut channel = Rdpdr::printer_with_drive(Box::new(Sink), Some(drive));
+        channel.process(&server_announce()).unwrap();
+        channel.process(&confirm_id()).unwrap();
+        let mut caps = server_capability_with(EXTENDED_PDU);
+        caps[4] = 2;
+        caps.extend_from_slice(&[4, 0, 8, 0, 2, 0, 0, 0]);
+        let response = channel.process(&caps).unwrap();
+        assert_eq!(response.len(), 1);
+        assert_eq!(&bytes(&response[0])[52..], &[4, 0, 8, 0, 2, 0, 0, 0]);
+        assert!(!channel.ready());
+        let list = channel.process(&rdpdr::encode(&Pdu::UserLoggedOn)).unwrap();
+        assert_eq!(
+            rdpdr::decode(&bytes(&list[0])).unwrap(),
+            Pdu::DeviceListAnnounceRequest {
+                devices: vec![expected]
+            }
+        );
+        assert!(channel.ready());
+        assert!(!channel.has_printer());
+        channel
+            .process(&rdpdr::encode(&Pdu::DeviceReply {
+                device_id: printer::DEVICE,
+                result_code: 0,
+            }))
+            .unwrap();
+        let result = channel.io_request(printer::DEVICE, 0, 1, rdpdr::IRP_CREATE, 0, &[0; 32]);
+        assert_ne!(completion(&result).2, STATUS_SUCCESS);
+        assert!(channel.ready());
+    }
+
+    #[test]
     fn paired_printer_requires_its_own_capability_and_confirmation() {
         struct Sink;
         impl super::super::PrintSink for Sink {
@@ -2002,6 +2269,62 @@ mod tests {
                 assert_eq!(open(&mut channel), STATUS_SUCCESS);
             }
         }
+    }
+
+    #[test]
+    fn stopping_printer_leaves_the_paired_drive_granted() {
+        use ptsr_model::rdp::PrintStage;
+        use std::sync::{Arc, Mutex};
+        struct Sink(Arc<Mutex<Vec<PrintStage>>>);
+        impl super::super::PrintSink for Sink {
+            fn accept(&mut self, _: &[u8]) -> bool {
+                false
+            }
+            fn stage(&self, stage: PrintStage) {
+                self.0.lock().unwrap().push(stage);
+            }
+        }
+        let scratch = Scratch::new();
+        let path = scratch.0.join("read.txt");
+        fs::write(&path, b"sample").unwrap();
+        let file = Drive::single_file(path.canonicalize().unwrap(), "P:").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut channel = Rdpdr::printer_with_drive(Box::new(Sink(seen.clone())), Some(file));
+        let mut caps = server_capability();
+        caps[4] = 2;
+        caps.extend_from_slice(&[2, 0, 8, 0, 1, 0, 0, 0]);
+        channel.process(&server_announce()).unwrap();
+        channel.process(&confirm_id()).unwrap();
+        assert_eq!(channel.process(&caps).unwrap().len(), 2);
+        let confirm = |device_id| {
+            rdpdr::encode(&Pdu::DeviceReply {
+                device_id,
+                result_code: 0,
+            })
+        };
+        channel.process(&confirm(1)).unwrap();
+        channel.process(&confirm(printer::DEVICE)).unwrap();
+
+        // The drive works before the printer is revoked.
+        let open = create_request("\\read.txt", GENERIC_READ, FILE_OPEN);
+        let result = channel.io_request(1, 0, 21, rdpdr::IRP_CREATE, 0, &open);
+        assert_eq!(completion(&result).2, STATUS_SUCCESS);
+
+        channel.stop_printer();
+        assert!(!channel.has_printer());
+        assert!(
+            channel.drive().is_some(),
+            "revoking a printer dropped the drive"
+        );
+        assert!(seen.lock().unwrap().contains(&PrintStage::Revoked));
+
+        // The paired drive still serves new IRPs; the printer device is gone.
+        let open = create_request("\\read.txt", GENERIC_READ, FILE_OPEN);
+        let result = channel.io_request(1, 0, 22, rdpdr::IRP_CREATE, 0, &open);
+        assert_eq!(completion(&result).2, STATUS_SUCCESS);
+        let create = create_request("", GENERIC_WRITE, FILE_OPEN);
+        let result = channel.io_request(printer::DEVICE, 0, 23, rdpdr::IRP_CREATE, 0, &create);
+        assert_eq!(completion(&result).2, STATUS_INVALID_HANDLE);
     }
 
     #[test]

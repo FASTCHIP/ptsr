@@ -96,6 +96,8 @@ def original_notices(args,rows,locks,members):
         if not candidates and fallback.is_file():candidates=[fallback]
         assert candidates,('missing original archive',prefix);crate=candidates[0].read_bytes();assert sha(crate)==locks[spec],prefix
         found={};notes=[];metadata={};has_root=False
+        # scryptenc ships both complete license texts in its top-level REUSE directory.
+        required = {'LICENSES/Apache-2.0.txt', 'LICENSES/MIT.txt'} if spec == ('scryptenc', '0.10.0') else set()
         with tarfile.open(fileobj=io.BytesIO(crate),mode='r:gz') as archive:
             def selected_file(path):return archive.extractfile(archive.getmember(prefix+'/'+path)).read()
             pkg=tomllib.loads(selected_file('Cargo.toml').decode('utf-8-sig'))['package'];source=pkg.get('repository','');lic=pkg.get('license',pkg.get('license-file',''));assert lic
@@ -104,9 +106,13 @@ def original_notices(args,rows,locks,members):
             for member in archive:
                 if not member.isfile() or not member.name.startswith(prefix+'/'):continue
                 sub=PurePosixPath(member.name.removeprefix(prefix+'/'));assert '..' not in sub.parts and not sub.is_absolute()
-                if not(valid_notice(sub) or str(sub)==pkg.get('license-file')):continue
+                if not(valid_notice(sub) or str(sub) in required or str(sub)==pkg.get('license-file')):continue
                 b=archive.extractfile(member).read();assert b and len(b)<4*1024*1024
                 path='notices/'+prefix+'/'+str(sub);found[path]=b;notes.append({'file':path,'sha256':sha(b),'source':'crate:'+str(sub)});has_root=has_root or len(sub.parts)==1
+        if required:
+            if any('notices/'+prefix+'/'+file not in found for file in required):
+                raise ValueError('incomplete license directory: '+prefix)
+            has_root=True
         if not has_root:
             info=urlparse(source);assert info.hostname=='github.com',source;repo='/'.join(info.path.strip('/').split('/')[:2]).removesuffix('.git');pinned=pins.get(repo,{}).get(rev);assert pinned,(prefix,repo,rev,'missing audited notice location')
             for file,d in pinned.items():

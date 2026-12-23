@@ -1,5 +1,6 @@
 mod dialogs;
 mod home;
+pub(crate) mod idle_lock;
 mod interactive;
 #[cfg(test)]
 mod lane_tests;
@@ -7,6 +8,9 @@ mod mux;
 #[cfg(test)]
 mod mux_tests;
 mod pane_ui;
+#[cfg(test)]
+mod print_tests;
+pub mod rdp_delivery;
 mod relief;
 mod sidebar;
 mod splitter;
@@ -33,6 +37,7 @@ use ptsr_model::{
 };
 use std::{
     collections::{BTreeMap, HashSet},
+    sync::Arc,
     sync::mpsc::{Receiver, Sender},
     time::Duration,
 };
@@ -77,6 +82,93 @@ pub fn run_with(
     event_rx: Receiver<Event>,
     journal_dir: Option<std::path::PathBuf>,
 ) -> eframe::Result<()> {
+    run_with_audio(command_tx, event_rx, journal_dir, false)
+}
+
+/// The host states whether it supplies a system audio adapter. This is a
+/// preflight hint only, not device readiness or consent; admission re-checks
+/// the backend before any login is opened.
+pub fn run_with_audio(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+    system_audio_available: bool,
+) -> eframe::Result<()> {
+    run_with_audio_mode(
+        command_tx,
+        event_rx,
+        journal_dir,
+        system_audio_available,
+        false,
+    )
+}
+
+/// Like `run_with_audio`, with an explicit note that the host adapter is a
+/// local simulator rather than physical playback or a real microphone.
+pub fn run_with_audio_mode(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+    system_audio_available: bool,
+    system_audio_simulated: bool,
+) -> eframe::Result<()> {
+    run_audio_view(command_tx, event_rx, journal_dir, move |app| {
+        app.configure_audio(system_audio_available, system_audio_simulated);
+    })
+}
+
+pub fn run_with_audio_devices(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+    devices: ptsr_model::rdp::audio::DeviceList,
+) -> eframe::Result<()> {
+    run_audio_view(command_tx, event_rx, journal_dir, move |app| {
+        app.configure_audio_devices(devices);
+    })
+}
+
+pub type AudioDiscovery = Box<dyn FnOnce() -> ptsr_model::rdp::audio::DeviceList + Send>;
+
+enum AudioScan {
+    Idle(AudioDiscovery),
+    Pending(Receiver<ptsr_model::rdp::audio::DeviceList>),
+    Complete,
+}
+
+pub fn run_with_audio_discovery(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+    discover: Option<AudioDiscovery>,
+) -> eframe::Result<()> {
+    run_with_queues(command_tx, event_rx, journal_dir, discover, None)
+}
+
+/// Only a host that explicitly supplies a queue root enables virtual printing.
+pub fn run_with_queues(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+    discover: Option<AudioDiscovery>,
+    queue_root: Option<std::path::PathBuf>,
+) -> eframe::Result<()> {
+    run_audio_view(command_tx, event_rx, journal_dir, move |app| {
+        if let Some(root) = queue_root {
+            app.print_backend = Some(Arc::new(crate::print::DirectoryBackend::new(root)));
+        }
+        if let Some(discover) = discover {
+            app.configure_audio_discovery(discover);
+        }
+    })
+}
+
+fn run_audio_view(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+    configure: impl FnOnce(&mut PtsrApp) + 'static,
+) -> eframe::Result<()> {
     let command_tx = command_tx.into();
     let result = eframe::run_native(
         "PTSR",
@@ -89,11 +181,9 @@ pub fn run_with(
             ..Default::default()
         },
         Box::new(move |_| {
-            Ok(Box::new(PtsrApp::new_with_journal(
-                command_tx,
-                event_rx,
-                journal_dir.clone(),
-            )))
+            let mut app = PtsrApp::new_with_journal(command_tx, event_rx, journal_dir.clone());
+            configure(&mut app);
+            Ok(Box::new(app))
         }),
     );
     #[cfg(windows)]
@@ -104,6 +194,11 @@ pub fn run_with(
 /// An independent view with no transport or persistent UI storage of its own.
 pub struct PtsrApp {
     ws: Workspace,
+    print_backend: Option<Arc<dyn crate::print::QueueBackend>>,
+    audio_devices: Option<ptsr_model::rdp::audio::DeviceList>,
+    audio_scan: Option<AudioScan>,
+    system_audio_available: bool,
+    system_audio_simulated: bool,
     sidebar: bool,
     sidebar_drag: Option<splitter::Drag>,
     files: bool,
@@ -123,6 +218,7 @@ pub struct PtsrApp {
     folded: HashSet<String>,
     folder: String,
     dialog: Option<Dialog>,
+    idle_lock: Option<idle_lock::Timer>,
     challenge_secret: Secret,
     challenge_pane: Option<PaneId>,
     challenge_key: Option<dialogs::LoginKey>,
@@ -149,6 +245,11 @@ impl PtsrApp {
         ws.set_journal_dir(journal_dir);
         Self {
             ws,
+            print_backend: None,
+            audio_devices: None,
+            audio_scan: None,
+            system_audio_available: false,
+            system_audio_simulated: false,
             sidebar: true,
             sidebar_drag: None,
             files: false,
@@ -167,6 +268,7 @@ impl PtsrApp {
             folded: HashSet::new(),
             folder: String::new(),
             dialog: None,
+            idle_lock: None,
             challenge_secret: Secret::default(),
             challenge_pane: None,
             challenge_key: None,
@@ -176,9 +278,60 @@ impl PtsrApp {
             pending_click: None,
         }
     }
+    /// The host states whether its audio adapter is available and whether it
+    /// is only a local simulator; a simulator must be named as such in consent.
+    pub fn configure_audio(&mut self, available: bool, simulated: bool) {
+        if matches!(self.dialog, Some(Dialog::AudioOnce { .. })) {
+            self.dialog = None;
+        }
+        self.audio_devices = None;
+        self.audio_scan = None;
+        self.system_audio_available = available;
+        self.system_audio_simulated = simulated;
+    }
+
+    pub fn configure_audio_devices(&mut self, list: ptsr_model::rdp::audio::DeviceList) {
+        self.configure_audio(!list.playback.is_empty() || !list.capture.is_empty(), false);
+        self.audio_devices = Some(list);
+    }
+
+    pub fn configure_audio_discovery(&mut self, discover: AudioDiscovery) {
+        self.configure_audio(false, false);
+        self.audio_scan = Some(AudioScan::Idle(discover));
+    }
+
+    fn poll_audio_devices(&mut self, ctx: &egui::Context) {
+        let Some(AudioScan::Pending(rx)) = &self.audio_scan else {
+            return;
+        };
+        let list = match rx.try_recv() {
+            Ok(list) => list,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Default::default(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if matches!(self.dialog, Some(Dialog::AudioOnce { .. })) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                return;
+            }
+        };
+        self.audio_scan = Some(AudioScan::Complete);
+        self.system_audio_available = !list.playback.is_empty() || !list.capture.is_empty();
+        self.audio_devices = Some(list);
+    }
+
     /// Render a frame into an egui root UI (also usable by renderer-independent tests).
     pub fn show(&mut self, ui: &mut Ui) {
         self.ws.poll();
+        self.poll_audio_devices(ui.ctx());
+        // A discarded layout may have painted a tab that this pass hides.
+        if ui.ctx().current_pass_index() > 0 {
+            let frame = ui.ctx().cumulative_frame_nr();
+            for tab in &mut self.ws.tabs {
+                if let crate::state::Content::Desktop(view) = &mut tab.content {
+                    view.discard_first_paint(frame);
+                }
+            }
+        }
         // Persist the arrangement only when it changed; no-op on a quiet frame.
         self.ws.sync_layout();
         for ed in &mut self.ws.editors {
@@ -207,6 +360,9 @@ impl PtsrApp {
         {
             self.ws.expire_interactive(ui.ctx(), minutes);
         }
+        self.ws
+            .exchange
+            .expire_draft(ui.ctx(), settings.draft_idle_minutes);
         // A challenge or the exchange overlay can hide a still-open form.
         if let Some(dialog) = &mut self.dialog {
             dialog.expire_draft(ui.ctx(), settings.draft_idle_minutes);
@@ -222,6 +378,14 @@ impl PtsrApp {
         ui.ctx().set_theme(theme);
         ui.ctx().set_style_of(theme, style.clone());
         ui.set_style(style);
+        if self.lock_screen(ui, lang) {
+            for tab in &mut self.ws.tabs {
+                if let crate::state::Content::Desktop(view) = &mut tab.content {
+                    view.delivery = None;
+                }
+            }
+            return;
+        }
         let previous = self.ws.active;
         let embedded = ui.ctx().embed_viewports();
         let blocked = (embedded && self.ws.editors.iter().any(|ed| !ed.hidden))
@@ -489,6 +653,7 @@ impl PtsrApp {
                 }
             }
         }
+        self.finish_editor_input(ui);
     }
     fn take_prompt_text(ui: &Ui) -> Vec<egui::Event> {
         ui.input_mut(|i| {
@@ -738,8 +903,11 @@ impl PtsrApp {
             if in_menu {
                 ui.close();
             }
-            self.ws.load_security();
-            self.dialog = Some(Dialog::Security(Default::default()));
+            let read_busy = !self.ws.center_read(Workspace::load_security);
+            self.dialog = Some(Dialog::Security(crate::forms::SecurityForm {
+                read_busy,
+                ..Default::default()
+            }));
         }
     }
     fn sidebar_buttons(&mut self, ui: &mut Ui, lang: Language, in_menu: bool) {
@@ -915,6 +1083,38 @@ impl PtsrApp {
         {
             ui.close();
             self.dialog = Some(Dialog::DuplexOnce(target.clone()));
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t("RDP: системный звук", "RDP: system audio")),
+                )
+                .clicked()
+        {
+            ui.close();
+            if let Some(AudioScan::Idle(discover)) = self
+                .audio_scan
+                .take_if(|scan| matches!(scan, AudioScan::Idle(_)))
+            {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                self.audio_scan = Some(AudioScan::Pending(rx));
+                // A failed worker disconnects the channel. Never retry or
+                // reopen the dialog on completion after cancellation.
+                let _ = std::thread::Builder::new()
+                    .name("audio-catalog".into())
+                    .spawn(move || {
+                        let _ = tx.send(discover());
+                    });
+                ui.ctx().request_repaint();
+            }
+            // Microphone and playback start unchecked: both need explicit opt-in.
+            self.dialog = Some(Dialog::AudioOnce {
+                profile: target.clone(),
+                selected: [self.audio_scan.is_none().then_some(0); 2],
+                playback: false,
+                capture: false,
+            });
         }
         if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
             && ui
@@ -1743,10 +1943,14 @@ mod contrast_tests;
 #[cfg(test)]
 mod icon_tests;
 #[cfg(test)]
+mod nla_tests;
+#[cfg(test)]
 mod rdp_pins_tests;
 #[cfg(test)]
 mod rdp_tests;
 #[cfg(test)]
 mod splitter_tests;
+#[cfg(test)]
+mod system_audio_tests;
 #[cfg(test)]
 mod tests;

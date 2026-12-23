@@ -1,4 +1,4 @@
-use crate::start;
+use crate::{AudioDevices, start_with_audio_adapter};
 use anyhow::{Result, anyhow, bail};
 use ptsr_model::Event;
 use std::{
@@ -8,7 +8,7 @@ use std::{
     sync::mpsc,
     thread,
 };
-const USAGE: &str = "PTSR\n  ptsr [--profile-dir <absolute local directory>]\n  ptsr --recover-draft <absolute .dpapi file> <new absolute plaintext file>\n  ptsr --list-drafts <absolute profile directory>\n  ptsr --delete-draft <absolute draft file> --confirm\n  ptsr --list-rdp-pins <absolute profile directory> [--full]\n  ptsr --forget-rdp-pin <absolute profile directory> <host> <port> <SHA256:hex> --confirm\n  ptsr --set-rdp-share <absolute profile directory> <profile id> <absolute folder>\n  ptsr --clear-rdp-share <absolute profile directory> <profile id> --confirm\n  ptsr --diagnostics <absolute profile directory>\n  ptsr --version | --help\n";
+const USAGE: &str = "PTSR\n  ptsr [--profile-dir <absolute local directory>]\n  ptsr --recover-draft <absolute protected draft file> <new absolute plaintext file>\n  ptsr --list-drafts <absolute profile directory>\n  ptsr --delete-draft <absolute draft file> --confirm\n  ptsr --list-rdp-pins <absolute profile directory> [--full]\n  ptsr --forget-rdp-pin <absolute profile directory> <host> <port> <SHA256:hex> --confirm\n  ptsr --set-rdp-share <absolute profile directory> <profile id> <absolute folder>\n  ptsr --clear-rdp-share <absolute profile directory> <profile id> --confirm\n  ptsr --diagnostics <absolute profile directory>\n  ptsr --version | --help\n";
 enum Action {
     Run(PathBuf),
     Recover(PathBuf, PathBuf),
@@ -413,7 +413,32 @@ fn show_start_failure(message: String) {
     let _ = ptsr_desktop::run(tx, rx);
     let _ = sink.join();
 }
+fn desktop_audio_factory() -> Option<fn() -> AudioDevices> {
+    #[cfg(all(windows, feature = "system-audio"))]
+    {
+        Some(crate::system_audio::native::discover)
+    }
+    #[cfg(not(all(windows, feature = "system-audio")))]
+    {
+        None
+    }
+}
+
 pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    desktop_with_factory(args, desktop_audio_factory())
+}
+
+pub fn desktop_entry_with_audio_devices(
+    args: impl IntoIterator<Item = OsString>,
+    devices: AudioDevices,
+) -> ExitCode {
+    desktop_with_factory(args, Some(move || devices))
+}
+
+fn desktop_with_factory(
+    args: impl IntoIterator<Item = OsString>,
+    factory: Option<impl FnOnce() -> AudioDevices + Send + 'static>,
+) -> ExitCode {
     let action = match parse(args) {
         Ok(a) => a,
         Err(e) => {
@@ -507,7 +532,10 @@ pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Action::Run(path) => {
-            let (tx, rx, backend) = match secure_dir(&path).and_then(|_| start(&path)) {
+            let (discovery, adapter) = factory.map(AudioDevices::deferred).unzip();
+            let (tx, rx, backend) = match secure_dir(&path)
+                .and_then(|_| start_with_audio_adapter(&path, adapter))
+            {
                 Ok(v) => v,
                 Err(e) => {
                     show_start_failure(format!(
@@ -516,7 +544,13 @@ pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let view = ptsr_desktop::run_with(tx, rx, Some(path.join("journals")));
+            let view = ptsr_desktop::run_with_queues(
+                tx,
+                rx,
+                Some(path.join("journals")),
+                discovery,
+                Some(path.join("print-queues")),
+            );
             let result = backend.join();
             if let Err(err) = view {
                 eprintln!("PTSR window: {err}");
@@ -533,6 +567,15 @@ pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d3_desktop_factory_matches_build_without_probing_devices() {
+        let factory: Option<fn() -> AudioDevices> = desktop_audio_factory();
+        assert_eq!(
+            factory.is_some(),
+            cfg!(all(windows, feature = "system-audio"))
+        );
+    }
 
     #[cfg(windows)]
     #[test]
@@ -824,6 +867,25 @@ mod tests {
     }
     #[test]
     fn diagnostics_report_masks_every_value_and_reads_no_password() {
+        // This negative case requires an absent service, even on a desktop.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .args(["--exact", name])
+                .output()
+                .unwrap();
+            assert!(child.status.success());
+            let row = format!("test {name} ... ok");
+            assert!(
+                String::from_utf8_lossy(&child.stdout)
+                    .lines()
+                    .any(|line| line == row)
+            );
+            return;
+        }
         let dir = scratch_dir("diag-cli");
         {
             let mut store = ptsr_profiles::Store::open(&dir).unwrap();

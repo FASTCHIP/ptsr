@@ -19,6 +19,7 @@ eframe = { version = "=0.35.0", default-features = false, features = ["glow", "d
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 vt100 = "=0.18.1"
 arboard = { version = "=3.7.0", default-features = false }
+ring = "=0.17.14"
 zeroize = "1"
 tempfile = "=3.27.0"
 

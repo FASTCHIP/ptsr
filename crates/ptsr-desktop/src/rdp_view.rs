@@ -10,8 +10,17 @@ use ptsr_model::{
 use std::collections::BTreeSet;
 
 #[derive(Default)]
+enum Presentation {
+    #[default]
+    Live,
+    Waiting,
+    FirstFrame(u64),
+}
+
+#[derive(Default)]
 pub(crate) struct Desktop {
     screen: Option<Screen>,
+    presentation: Presentation,
     image: Option<(TextureHandle, (u16, u16))>,
     input: Capture,
     resize: super::rdp_resize::Planner,
@@ -21,7 +30,23 @@ pub(crate) struct Desktop {
     pub shrink_only: bool,
     /// Explicit opt-out follows this pane, never the saved profile.
     pub no_drive_or_text: bool,
+    // An admitted stop also covers automatic retries of this pane. Keep the
+    // measured access visible until the worker confirms the stop.
+    pub text_stop_requested: bool,
+    pub drive_stop_requested: bool,
+    pub delivery: Option<crate::rdp_delivery::Delivery>,
     pub print: Option<PrintJob>,
+    print_stage: ptsr_model::rdp::PrintStage,
+    print_notice: Option<PrintNotice>,
+    pub(crate) print_session_ended: bool,
+    /// Pane-owned controls for one-shot system audio; dropping either stops
+    /// that direction. They never outlive the login that was granted.
+    pub output_audio: Option<ptsr_model::rdp::audio::Control>,
+    pub input_audio: Option<ptsr_model::rdp::audio::Control>,
+    /// Directions explicitly chosen in the one-shot audio dialog. `Some` with a
+    /// missing control means the user left that direction off; it is shown as
+    /// "off" instead of being silently omitted.
+    pub audio_choice: Option<(bool, bool)>,
     pub sound: Option<std::sync::Weak<ptsr_model::rdp::SoundMeter>>,
     pub tone: Option<Box<ToneProgress>>,
     // A failed attempt can be retried before the first Connected event.
@@ -36,27 +61,190 @@ pub(crate) struct ToneProgress {
 
 /// One receiver per explicitly approved login, never stored in the group or layout.
 pub(crate) enum PrintJob {
-    Waiting(std::sync::mpsc::Receiver<Vec<u8>>),
+    Waiting(PrintWaiting),
     Ready(Vec<u8>),
+    Delivery(crate::print::Delivery),
+}
+
+pub(crate) struct PrintWaiting {
+    pub job: std::sync::mpsc::Receiver<Vec<u8>>,
+    stage: ptsr_model::rdp::PrintStageReceiver,
+    #[cfg(test)]
+    pub before_job_poll: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl PrintWaiting {
+    pub fn new(
+        job: std::sync::mpsc::Receiver<Vec<u8>>,
+        stage: ptsr_model::rdp::PrintStageReceiver,
+    ) -> Self {
+        Self {
+            job,
+            stage,
+            #[cfg(test)]
+            before_job_poll: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrintNotice {
+    Refused,
+    Revoked,
+    Aborted,
+    DeliveryFailed,
+    ConnectionLost,
+    ReceiverClosed,
+    Unsupported,
+    TrackingStopped,
+}
+
+impl PrintNotice {
+    fn message(self, lang: Language) -> &'static str {
+        match self {
+            Self::Refused => lang.text(
+                "Сервер отклонил устройство печати.",
+                "The server refused the printer device.",
+            ),
+            Self::Revoked => lang.text("Приём отозван.", "Receipt revoked."),
+            Self::Aborted => lang.text("Сервер прервал задание.", "The server aborted the job."),
+            Self::DeliveryFailed => lang.text(
+                "Локальный приёмник не принял задание.",
+                "The local receiver did not accept the job.",
+            ),
+            Self::ConnectionLost => lang.text(
+                "Соединение потеряно: задание не получено.",
+                "Connection lost: no job received.",
+            ),
+            Self::ReceiverClosed => lang.text(
+                "Приёмник закрыт до получения задания.",
+                "The receiver was closed before a job arrived.",
+            ),
+            Self::Unsupported => lang.text(
+                "Сервер не предложил печать. Приём завершён без задания.",
+                "Server did not offer printing. Receipt ended without a job.",
+            ),
+            Self::TrackingStopped => lang.text(
+                "Ожидание остановлено. Исход неизвестен, повторной отправки не будет.",
+                "Stopped waiting. Outcome unknown; the job will not be resent.",
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrintControl {
+    None,
+    Save,
+    Choose,
+    Revoke,
 }
 
 impl Desktop {
+    /// Only the mechanism actually confirmed by the active login is shown.
+    pub fn nla_label(&self, lang: Language) -> &'static str {
+        use ptsr_model::rdp::NlaPackage;
+        match self.screen.as_ref().and_then(Screen::nla_package) {
+            Some(NlaPackage::Kerberos) => lang.text(
+                "NLA / CredSSP: согласован Kerberos",
+                "NLA / CredSSP: Kerberos negotiated",
+            ),
+            Some(NlaPackage::Ntlm) => lang.text(
+                "NLA / CredSSP: согласован NTLM",
+                "NLA / CredSSP: NTLM negotiated",
+            ),
+            None => lang.text("NLA / CredSSP: неизвестно", "NLA / CredSSP: unknown"),
+        }
+    }
+
     /// Last texture submitted by this session, not a pending resize request.
     pub fn displayed_size(&self) -> Option<(u16, u16)> {
         self.image.as_ref().map(|(_, size)| *size)
     }
 
-    pub fn print_controls(&mut self, ui: &mut Ui, lang: Language, blocked: bool) -> bool {
+    pub fn print_controls(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        blocked: bool,
+        pane: PaneId,
+    ) -> PrintControl {
         use std::sync::mpsc::TryRecvError;
         let t = |a, b| lang.text(a, b);
-        if let Some(PrintJob::Waiting(rx)) = &self.print {
-            match rx.try_recv() {
-                Ok(bytes) => self.print = Some(PrintJob::Ready(bytes)),
-                Err(TryRecvError::Disconnected) => self.print = None,
-                Err(TryRecvError::Empty) => {
-                    ui.small(t("Ожидание задания печати", "Waiting for print job"));
+        let clicked = |ui: &mut Ui, action: &str, label: &str| {
+            ui.push_id(("print", pane, action), |ui| {
+                ui.add_enabled(!blocked, egui::Button::new(label)).clicked()
+            })
+            .inner
+        };
+        if let Some(PrintJob::Waiting(wait)) = &mut self.print {
+            use ptsr_model::rdp::PrintStage as Stage;
+            if let Some(stage) = wait.stage.latest_progress() {
+                self.print_stage = stage;
+            }
+            #[cfg(test)]
+            if let Some(publish) = wait.before_job_poll.take() {
+                publish();
+            }
+            // The worker publishes the terminal reason before dropping the sender.
+            let job = wait.job.try_recv();
+            let notice = match wait.stage.take_stop_reason() {
+                Some(Stage::Unsupported) => Some(PrintNotice::Unsupported),
+                Some(Stage::Refused) => Some(PrintNotice::Refused),
+                Some(Stage::Revoked) => Some(PrintNotice::Revoked),
+                Some(Stage::Aborted) => Some(PrintNotice::Aborted),
+                Some(Stage::DeliveryFailed) => Some(PrintNotice::DeliveryFailed),
+                _ if matches!(job, Err(TryRecvError::Disconnected)) => {
+                    Some(if self.print_session_ended {
+                        PrintNotice::ConnectionLost
+                    } else {
+                        PrintNotice::ReceiverClosed
+                    })
+                }
+                _ => None,
+            };
+            if let Some(reason) = notice {
+                self.print = None;
+                self.print_notice = Some(reason);
+            } else if let Ok(bytes) = job {
+                self.print = Some(PrintJob::Ready(bytes));
+                self.print_notice = None;
+            } else {
+                let status = match self.print_stage {
+                    Stage::Negotiating => t(
+                        "Согласование канала печати…",
+                        "Negotiating the print channel…",
+                    ),
+                    Stage::Confirmed => t(
+                        "Сервер подтвердил устройство печати; ожидание задания…",
+                        "The server confirmed the printer device; waiting for a job…",
+                    ),
+                    Stage::Receiving => t("Получение задания…", "Receiving the job…"),
+                    Stage::Received => t("Задание получено…", "Job received…"),
+                    Stage::CapabilityMissing => t(
+                        "Сервер не предложил поддержку печати; задание не будет принято без новой возможности.",
+                        "The server did not offer printer support; no job will be accepted without a new capability.",
+                    ),
+                    _ => t("Ожидание задания печати", "Waiting for print job"),
+                };
+                ui.small(status);
+                if clicked(ui, "revoke", t("Отозвать приём", "Revoke receipt")) {
+                    return PrintControl::Revoke;
                 }
             }
+        }
+        if let Some(notice) = self.print_notice {
+            ui.small(notice.message(lang));
+        }
+        if let Some(PrintJob::Delivery(sent)) = &mut self.print
+            && ui
+                .push_id(("print", pane, "delivery"), |ui| sent.ui(ui, lang, blocked))
+                .inner
+        {
+            if sent.tracking_stopped() {
+                self.print_notice = Some(PrintNotice::TrackingStopped);
+            }
+            self.print = None;
         }
         if let Some(PrintJob::Ready(bytes)) = &self.print {
             ui.label(format!(
@@ -65,26 +253,17 @@ impl Desktop {
                 bytes.len(),
                 t("байт", "bytes")
             ));
-            if ui
-                .add_enabled(
-                    !blocked,
-                    egui::Button::new(t("Сохранить .prn…", "Save .prn…")),
-                )
-                .clicked()
-            {
-                return true;
+            if clicked(ui, "save", t("Сохранить .prn…", "Save .prn…")) {
+                return PrintControl::Save;
             }
-            if ui
-                .add_enabled(
-                    !blocked,
-                    egui::Button::new(t("Сбросить задание", "Discard job")),
-                )
-                .clicked()
-            {
+            if clicked(ui, "choose", t("Выбрать принтер…", "Choose printer…")) {
+                return PrintControl::Choose;
+            }
+            if clicked(ui, "discard", t("Сбросить задание", "Discard job")) {
                 self.print = None;
             }
         }
-        false
+        PrintControl::None
     }
 }
 
@@ -108,9 +287,29 @@ impl Desktop {
     /// The state publishes exactly one `Event::RdpScreen` per connect, so this
     /// runs once per session; calling it per frame would drop the planner and
     /// the input capture on every frame.
-    pub fn attach(&mut self, screen: Screen) {
+    fn attach(&mut self, screen: Screen) {
+        if screen.activation_expired() {
+            return;
+        }
         self.detach();
         self.screen = Some(screen);
+    }
+
+    // The app drains its queue after egui has already sampled RawInput. Until
+    // this image has been painted, that input belongs to a different surface.
+    pub fn attach_queued(&mut self, screen: Screen) {
+        if screen.activation_expired() {
+            return;
+        }
+        self.attach(screen);
+        self.presentation = Presentation::Waiting;
+    }
+
+    /// Only the last pass of a frame can present a new screen to the user.
+    pub(crate) fn discard_first_paint(&mut self, frame: u64) {
+        if matches!(self.presentation, Presentation::FirstFrame(n) if n == frame) {
+            self.presentation = Presentation::Waiting;
+        }
     }
 
     /// Retire the dead session before the next Connected can paint it.
@@ -123,10 +322,27 @@ impl Desktop {
         self.reading = None;
         self.drive_access = None;
         self.text_access = None;
+        self.delivery = None;
+    }
+
+    /// Keep the local job and receipt across transport teardown, not the grant.
+    pub(crate) fn reset_after_session(&mut self) {
+        let waiting = matches!(self.print, Some(PrintJob::Waiting(_)));
+        *self = Self {
+            no_drive_or_text: self.no_drive_or_text,
+            print: self.print.take(),
+            print_stage: self.print_stage,
+            print_notice: self.print_notice,
+            print_session_ended: self.print_session_ended || waiting,
+            ..Self::default()
+        };
     }
 
     pub fn set_text_access(&mut self, policy: ptsr_model::rdp::clipboard::Policy, ready: bool) {
         if self.screen.is_some() {
+            if self.text_access != Some((policy, ready)) {
+                self.cancel_delivery(true);
+            }
             self.text_access = Some((policy, ready));
         }
     }
@@ -160,6 +376,9 @@ impl Desktop {
 
     pub fn set_drive_access(&mut self, access: Option<ptsr_model::rdp::DriveAccess>) {
         if self.screen.is_some() {
+            if self.drive_access != access {
+                self.cancel_delivery(false);
+            }
             self.drive_access = access;
         }
     }
@@ -182,6 +401,13 @@ impl Desktop {
     }
 
     pub fn release(&mut self) -> Vec<Input> {
+        // Tab switches can release a drag before show() sees a smaller surface.
+        if self.input.buttons.contains(&true)
+            && let Some(size) = self.screen.as_ref().and_then(Screen::dimensions)
+        {
+            self.input.last.0 = self.input.last.0.min(size.0 - 1);
+            self.input.last.1 = self.input.last.1.min(size.1 - 1);
+        }
         self.input.release()
     }
 
@@ -290,11 +516,41 @@ impl Desktop {
                 lang.text("Удалённый рабочий стол", "RDP desktop"),
             )
         });
+        // A texture upload alone is not a presentation. All layout passes of
+        // one egui frame share the same input boundary, even after a discard.
+        let frame = ui.ctx().cumulative_frame_nr();
+        match self.presentation {
+            Presentation::Waiting if ui.is_visible() => {
+                self.presentation = Presentation::FirstFrame(frame);
+            }
+            Presentation::FirstFrame(first) if frame != first => {
+                self.presentation = Presentation::Live;
+            }
+            _ => {}
+        }
         if !enabled || !response.enabled() || egui::Popup::is_any_open(ui.ctx()) {
             response.surrender_focus();
             return self.inactive_frame(ui);
         }
-        let inputs = self.input.frame(&response, *size);
+        let inputs = if matches!(self.presentation, Presentation::Live) {
+            self.input.frame(&response, *size)
+        } else {
+            // Keep existing focus, but never capture a stale down (or its
+            // eventual up). Aggregate modifiers can outlive the raw events.
+            self.input.active &= response.has_focus();
+            ui.input(|input| {
+                if window_focused(input) {
+                    let m = input.modifiers;
+                    self.input.suppressed_modifiers = [m.ctrl, m.shift, m.alt];
+                    if self.input.active {
+                        self.input.pointer = input.pointer.hover_pos();
+                    }
+                } else {
+                    self.input.active = false;
+                }
+            });
+            Vec::new()
+        };
         // Points are not pixels: on a 150 % display the desktop has to be 1.5x
         // the pane in points to stay crisp. The planner decides whether this
         // viewport is worth a request at all.
@@ -1019,7 +1275,12 @@ mod tests {
 
     #[test]
     fn smaller_frame_bounds_button_up_even_on_early_return() {
-        for (hidden, enabled) in [(false, true), (true, true), (false, false)] {
+        for (hidden, enabled, release_first) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
             for (last, expected) in [
                 ((191, 107), (63, 47)),
                 ((12, 8), (12, 8)),
@@ -1048,6 +1309,11 @@ mod tests {
                 assert_eq!(view.input.last, last);
                 assert!(screen.update(64, 48, &vec![0; 64 * 48 * 4]));
                 let mut inputs = Vec::new();
+                // Switching tabs can lose capture before the new image is drawn.
+                if release_first {
+                    inputs.extend(view.release());
+                    assert_eq!(inputs.len(), 1);
+                }
                 let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                     if hidden {
                         ui.set_clip_rect(Rect::NOTHING);
@@ -1055,7 +1321,7 @@ mod tests {
                     inputs.extend(view.show(ui, 1, Language::En, enabled).inputs);
                 });
                 assert_eq!(view.image.as_ref().unwrap().1, (64, 48));
-                if enabled && !hidden {
+                if enabled && !hidden && !release_first {
                     assert!(inputs.is_empty() && view.input.buttons[0]);
                     inputs.extend(view.release());
                 }

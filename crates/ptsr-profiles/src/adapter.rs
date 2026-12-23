@@ -12,6 +12,9 @@ use zeroize::Zeroizing;
 
 use crate::{Error, MetadataExport, Result, Store, data::*};
 
+mod portable;
+pub use portable::{export_portable, preview_portable};
+
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +224,6 @@ mod protected {
     // Versioned binary envelope: magic, exact LE blob length, user-bound DPAPI blob.
     const MAGIC: &[u8; 8] = b"PTSRLOC1";
     const BINDING: &[u8] = b"PTSR.LocalMetadata.v1";
-    const INVALID: &str = "Неверная защищённая копия / Invalid protected copy";
 
     pub(super) fn encode(data: &MetadataExport) -> Result<Vec<u8>> {
         let json = Zeroizing::new(crate::storage::encode_bounded(data)?);
@@ -241,13 +243,13 @@ mod protected {
         let (size, blob) = bytes
             .strip_prefix(MAGIC)
             .and_then(|rest| rest.split_first_chunk::<4>())
-            .ok_or(Error::InvalidInput(INVALID))?;
+            .ok_or(Error::InvalidProtectedCopy)?;
         if blob.is_empty() || u32::from_le_bytes(*size) as usize != blob.len() {
-            return Err(Error::InvalidInput(INVALID));
+            return Err(Error::InvalidProtectedCopy);
         }
         let json = Zeroizing::new(
             decrypt_data(blob, Scope::User, Some(BINDING))
-                .map_err(|_| Error::InvalidInput(INVALID))?,
+                .map_err(|_| Error::InvalidProtectedCopy)?,
         );
         if json.len() as u64 > MAX_FILE {
             return Err(Error::Limit);
@@ -256,7 +258,10 @@ mod protected {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod protected;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod protected {
     use super::*;
     pub(super) fn encode(_: &MetadataExport) -> Result<Vec<u8>> {
@@ -340,7 +345,7 @@ impl Store {
         })
     }
 
-    /// A local Windows user copy, never a portable or unprotected fallback.
+    /// A local OS-protected user copy, never a portable or unprotected fallback.
     pub fn export_protected_file(&self, path: &Path) -> Result<()> {
         selected_path(path)?;
         let root = path.parent().ok_or(Error::InvalidInput("export path"))?;
@@ -637,4 +642,44 @@ fn putty(text: &str) -> Result<ImportPreview> {
         return Err(Error::InvalidInput("PuTTY sessions section"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod nla_tests {
+    use super::*;
+    use ptsr_model::rdp::Nla;
+    use serde_json::json;
+
+    #[test]
+    fn d9_native_preview_preserves_nla_without_granting_legacy_ntlm() {
+        let mut book = json!({
+            "format": EXPORT_FORMAT,
+            "folders": [],
+            "sessions": [{
+                "name": "QA", "folder": "", "protocol": "rdp",
+                "host": "desk.lab.invalid", "port": 3389, "username": "qa@LAB.INVALID",
+                "rdp_options": {"strict_name": true, "dual_monitor": true}
+            }]
+        });
+        let preview = |book: &serde_json::Value| native_preview(&serde_json::to_vec(book).unwrap());
+        for (value, expected) in [
+            (None, Nla::ConfirmNtlm),
+            (Some(json!("SystemKerberosOnly")), Nla::SystemKerberosOnly),
+            (Some(json!("Ntlm")), Nla::Ntlm),
+        ] {
+            if let Some(value) = value {
+                book["sessions"][0]["rdp_options"]["nla"] = value;
+            }
+            let parsed = preview(&book).unwrap();
+            let [row] = parsed.rows() else {
+                panic!("expected one preview row");
+            };
+            let options = row.fields().unwrap().rdp_options;
+            assert_eq!(options, row.rdp_options);
+            assert!(options.strict_name && options.dual_monitor);
+            assert_eq!(options.nla, expected);
+        }
+        book["sessions"][0]["rdp_options"]["nla"] = json!("Unknown");
+        assert!(preview(&book).is_err());
+    }
 }

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod support;
 use std::fs;
 
 use ptsr_model::{Language, PasswordChange, ProfileDraft, ProfileMeta, Protocol, Settings, Theme};
@@ -524,6 +526,10 @@ fn folder_subtree_operations_are_atomic_and_do_not_escape() {
 
 #[test]
 fn duplicate_profile_and_folder_copy_without_touching_the_source() {
+    #[cfg(target_os = "linux")]
+    if !support::child(true) {
+        return;
+    }
     let tmp = fixture();
     let mut store = Store::open(tmp.path()).unwrap();
     let original = store
@@ -657,6 +663,10 @@ fn duplicate_profile_and_folder_copy_without_touching_the_source() {
 
 #[test]
 fn profile_move_changes_only_the_folder_and_refuses_a_name_clash() {
+    #[cfg(target_os = "linux")]
+    if !support::child(true) {
+        return;
+    }
     let tmp = fixture();
     let mut store = Store::open(tmp.path()).unwrap();
     let moving = store
@@ -1074,6 +1084,10 @@ mod windows {
 #[cfg(not(windows))]
 #[test]
 fn without_verified_backend_refuses_to_persist_even_a_new_secret() {
+    #[cfg(target_os = "linux")]
+    if !support::child(false) {
+        return;
+    }
     let tmp = fixture();
     let mut store = Store::open(tmp.path()).unwrap();
     let secret = || ptsr_model::SecretText::new("Synthetic-value-only".into());

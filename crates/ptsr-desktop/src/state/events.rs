@@ -226,6 +226,9 @@ impl Workspace {
                         && let Content::Desktop(view) = &mut tab.content
                     {
                         if tab.stage == Stage::Connected {
+                            view.input_audio = None;
+                            view.output_audio = None;
+                            view.audio_choice = None;
                             view.sound = None;
                             view.tone = None;
                             view.reader_requested = std::sync::Weak::new();
@@ -322,10 +325,13 @@ impl Workspace {
                 self.receive_interactive(pane, round, title, instructions, fields);
             }
             Event::RdpScreen { pane, screen } => {
-                if let Some(tab) = self.tab_mut(pane).filter(|tab| !tab.ended())
+                if !screen.activation_expired()
+                    && let Some(tab) = self
+                        .tab_mut(pane)
+                        .filter(|tab| tab.stage == Stage::Connected)
                     && let Content::Desktop(view) = &mut tab.content
                 {
-                    view.attach(screen);
+                    view.attach_queued(screen);
                 }
             }
             // A refused resize keeps the session alive: report it on the pane

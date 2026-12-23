@@ -100,6 +100,7 @@ pub fn opening(c: &Command) -> Option<PaneId> {
         | Command::ConnectReaderOnce { pane, .. }
         | Command::ConnectToneOnce { pane, .. }
         | Command::ConnectDuplexOnce { pane, .. }
+        | Command::ConnectAudioOnce { pane, .. }
         | Command::ConnectSoundOnce { pane, .. }
         | Command::ConnectAgent { pane, .. }
         | Command::ConnectInteractive { pane, .. } => Some(*pane),
@@ -118,6 +119,7 @@ fn target(c: &Command) -> Option<PaneId> {
         | Command::RdpInput { pane, .. }
         | Command::StopRdpText { pane }
         | Command::StopRdpDrive { pane }
+        | Command::StopRdpPrinter { pane }
         | Command::RdpResize { pane, .. }
         | Command::Mux { pane, .. }
         | Command::Input { pane, .. }

@@ -2,8 +2,8 @@
 use crate::clipboard::{Bridge, Offered, Peer, System};
 use crate::routing::{Expected, Lane, Op, Reply, SharedStore, cancelled, guard};
 use anyhow::{Result, anyhow, bail};
-use ptsr_model::rdp::DriveAccess;
 use ptsr_model::rdp::reconnect::{Decision, Policy};
+use ptsr_model::rdp::{DriveAccess, Nla, NlaPackage};
 use ptsr_model::{Event, ProfileMeta, Protocol, SecretText, Stage, rdp::Screen};
 use ptsr_profiles::{RDP_SHARE_DOS_NAME, Store};
 use ptsr_rdp::{
@@ -22,9 +22,10 @@ use tokio::{
 };
 
 // Interrupt the owning blocking read on close, timeout or task cancellation. No other pane knows its socket.
-struct StopSocket(TcpStream);
+struct StopSocket(TcpStream, Arc<std::sync::atomic::AtomicBool>);
 impl StopSocket {
     fn interrupt(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
         let _ = self.0.shutdown(Shutdown::Both);
     }
 }
@@ -33,9 +34,7 @@ impl Drop for StopSocket {
         self.interrupt();
     }
 }
-// Recheck at each admission boundary, including after a prompt. A retry may
-// lose permissions, but only a new explicit connection gets a fresh grant.
-fn refresh_login(store: &Store, p: &mut ProfileMeta) -> Result<()> {
+fn saved_destination(store: &Store, p: &ProfileMeta) -> Result<ProfileMeta> {
     let Some(saved) = store
         .snapshot()
         .profiles
@@ -44,6 +43,12 @@ fn refresh_login(store: &Store, p: &mut ProfileMeta) -> Result<()> {
     else {
         bail!("Назначение RDP изменилось / RDP destination changed")
     };
+    Ok(saved)
+}
+// Recheck at each admission boundary, including after a prompt. A retry may
+// lose permissions, but only a new explicit connection gets a fresh grant.
+fn refresh_login(store: &Store, p: &mut ProfileMeta) -> Result<()> {
+    let saved = saved_destination(store, p)?;
     p.rdp_options.clipboard.to_remote &= saved.rdp_options.clipboard.to_remote;
     p.rdp_options.clipboard.to_local &= saved.rdp_options.clipboard.to_local;
     Ok(())
@@ -53,11 +58,14 @@ fn refresh_login(store: &Store, p: &mut ProfileMeta) -> Result<()> {
 pub(crate) struct Stops {
     pub text: std::sync::atomic::AtomicBool,
     pub drive: std::sync::atomic::AtomicBool,
+    pub printer: std::sync::atomic::AtomicBool,
 }
 
 /// One explicit connection, including all its automatic attempts. A missing
 /// disk is a closed permission, not an instruction to fetch a new grant.
 struct Login {
+    // A reconnect belongs to this pane, not to another pane that re-pinned the host.
+    pin: Option<String>,
     profile: ProfileMeta,
     disk: Option<(std::path::PathBuf, DriveAccess)>,
     stops: Arc<Stops>,
@@ -71,6 +79,9 @@ impl Login {
             store.rdp_grant(&profile.id)?
         };
         Ok(Self {
+            pin: store
+                .rdp_pin(&profile.host, profile.port)?
+                .map(str::to_owned),
             profile,
             disk,
             stops,
@@ -100,11 +111,17 @@ impl Login {
     }
 }
 
-fn trusted(store: &Store, login: &mut Login, fp: &str) -> Result<()> {
+fn trust_changed(lane: &Lane) -> anyhow::Error {
+    anyhow!(lane.text(
+        "Доверие к RDP изменилось. Подключитесь заново.",
+        "RDP trust changed. Reconnect."
+    ))
+}
+fn trusted(lane: &Lane, store: &Store, login: &mut Login, fp: &str) -> Result<()> {
     login.refresh(store)?;
     let p = &login.profile;
-    if store.rdp_pin(&p.host, p.port)? != Some(fp) {
-        bail!("Доверие к RDP изменилось / RDP trust changed")
+    if login.pin.as_deref() != Some(fp) || store.rdp_pin(&p.host, p.port)? != Some(fp) {
+        return Err(trust_changed(lane));
     }
     Ok(())
 }
@@ -115,22 +132,50 @@ fn alive(lane: &Lane) -> Result<()> {
     Ok(())
 }
 fn failure(lane: &Lane, f: Failure) -> anyhow::Error {
-    anyhow!(match f {
+    anyhow!(failure_text(lane, f))
+}
+
+fn failure_text(lane: &Lane, f: Failure) -> String {
+    match f {
         Failure::Credssp => lane.text(
             "Вход NLA не выполнен: проверьте учётную запись и разрешение NTLM.",
             "NLA login failed. Check the credentials and whether NTLM is allowed."
-        ),
+        ).to_owned(),
+        Failure::Provider => lane.text(
+            "Не удалось запустить провайдера NLA с выбранным режимом и целью. Проверьте профиль.",
+            "The NLA provider could not be started for the selected mode and target. Check the profile."
+        ).to_owned(),
+        Failure::ProviderUnavailable => lane.text(
+            "Провайдер NLA или служба домена (KDC) недоступны.",
+            "The NLA provider or domain service (KDC) is unavailable."
+        ).to_owned(),
+        Failure::ServerRefused => lane.text(
+            "Сервер отклонил вход NLA.",
+            "The server refused the NLA logon."
+        ).to_owned(),
+        Failure::Timeout => lane.text(
+            "Истекло время ожидания входа NLA.",
+            "The NLA logon timed out."
+        ).to_owned(),
+        Failure::Cancelled => lane.text(
+            "Вход NLA отменён.",
+            "The NLA logon was cancelled."
+        ).to_owned(),
+        Failure::Unconfirmed => lane.text(
+            "Согласованный механизм NLA не подтверждён; переход на другой механизм запрещён.",
+            "The negotiated NLA mechanism was not confirmed; fallback to another mechanism is disabled."
+        ).to_owned(),
         Failure::Activation => lane.text(
             "Не удалось открыть рабочий стол RDP.",
             "RDP desktop activation failed."
-        ),
+        ).to_owned(),
         Failure::Graphics => lane.text(
             "Ошибка графики RDP или неподдерживаемый размер.",
             "RDP graphics failed or the desktop size is unsupported."
-        ),
-        Failure::Input => lane.text("Сервер не принял ввод RDP.", "RDP input failed."),
-        Failure::Transport => lane.text("Соединение RDP прервано.", "RDP transport disconnected."),
-    })
+        ).to_owned(),
+        Failure::Input => lane.text("Сервер не принял ввод RDP.", "RDP input failed.").to_owned(),
+        Failure::Transport => lane.text("Соединение RDP прервано.", "RDP transport disconnected.").to_owned(),
+    }
 }
 /// A pane message that must not rewrite the stage: the session is still alive.
 fn tell(lane: &Lane, message: String) -> Result<()> {
@@ -370,32 +415,82 @@ impl Peer for Desktop {
     }
 }
 
+// Private storage boundary. The caller owns the lock, NLA decision and prompt;
+// the production source always rechecks the pinned destination in Store.
+trait CredentialSource {
+    fn verify_login(&mut self, lane: &Lane, login: &mut Login, fp: &str) -> Result<()>;
+    fn verify_prompt(&mut self, lane: &Lane, p: &ProfileMeta, pin: Option<&str>) -> Result<()>;
+    fn read_saved(&mut self, p: &ProfileMeta) -> Result<Option<SecretText>>;
+}
+
+impl CredentialSource for Store {
+    fn verify_login(&mut self, lane: &Lane, login: &mut Login, fp: &str) -> Result<()> {
+        trusted(lane, self, login, fp)
+    }
+
+    fn verify_prompt(&mut self, lane: &Lane, p: &ProfileMeta, pin: Option<&str>) -> Result<()> {
+        if self.rdp_pin(&p.host, p.port)? != pin {
+            return Err(trust_changed(lane));
+        }
+        saved_destination(self, p)?;
+        Ok(())
+    }
+
+    fn read_saved(&mut self, p: &ProfileMeta) -> Result<Option<SecretText>> {
+        Ok(self.with_transport_password(
+            &p.id,
+            Protocol::Rdp,
+            &p.host,
+            p.port,
+            &p.username,
+            |v| v.map(|pw| SecretText::new(pw.to_owned())),
+        )?)
+    }
+}
+
+// Keep the store locked only through the nonblocking bus send. A prompt queued
+// behind other events must not outlive its destination, NLA policy or pin.
+fn prompt_guard<'a, S: CredentialSource>(
+    lane: &Lane,
+    store: &'a Mutex<S>,
+    profile: &ProfileMeta,
+    pin: Option<&str>,
+) -> Result<std::sync::MutexGuard<'a, S>> {
+    let mut s = guard(store)?;
+    s.verify_prompt(lane, profile, pin)?;
+    Ok(s)
+}
+
 async fn credential(
     lane: &Lane,
-    s: &SharedStore,
+    s: &Mutex<impl CredentialSource>,
     login: &mut Login,
     fp: &str,
 ) -> Result<SecretText> {
     alive(lane)?;
     let stored = {
-        let store = guard(s)?;
-        trusted(&store, login, fp)?;
+        let mut store = guard(s)?;
+        store.verify_login(lane, login, fp)?;
         alive(lane)?;
         let p = &login.profile;
-        store.with_transport_password(&p.id, Protocol::Rdp, &p.host, p.port, &p.username, |v| {
-            v.map(|pw| SecretText::new(pw.to_owned()))
-        })?
+        match p.rdp_options.nla {
+            // A saved/imported password cannot silently authorize NTLM on a
+            // legacy profile or a Kerberos login. Each one needs this login's prompt.
+            Nla::ConfirmNtlm | Nla::KerberosOnly { .. } | Nla::SystemKerberosOnly => None,
+            Nla::Ntlm => store.read_saved(p)?,
+        }
     };
     let p = &login.profile;
     let secret = match stored {
         Some(secret) => secret,
         None => match lane
-            .ask(
+            .ask_checked(
                 Expected::PasswordOnly,
                 Event::Password {
                     pane: lane.id,
-                    label: format!("{}@{}:{} · NLA / NTLM", p.username, p.host, p.port),
+                    label: login_label(p, lane.lang),
                 },
+                || prompt_guard(lane, s, p, Some(fp)),
             )
             .await?
         {
@@ -403,10 +498,7 @@ async fn credential(
             _ => bail!("Invalid RDP credential reply"),
         },
     };
-    {
-        let store = guard(s)?;
-        trusted(&store, login, fp)?;
-    }
+    guard(s)?.verify_login(lane, login, fp)?;
     alive(lane)?;
     if secret.expose().is_empty() || secret.expose().len() > 64 * 1024 {
         bail!(lane.text(
@@ -415,6 +507,119 @@ async fn credential(
         ))
     }
     Ok(secret)
+}
+fn login_label(p: &ProfileMeta, lang: ptsr_model::Language) -> String {
+    let target = format!("{}@{}:{}", p.username, p.host, p.port);
+    match p.rdp_options.nla {
+        Nla::ConfirmNtlm => {
+            let consent = lang.text(
+                "Продолжая, вы разрешаете NTLM только для этого входа. Для Kerberos отмените вход и измените профиль.",
+                "Continuing permits NTLM for this login only. For Kerberos, cancel and edit the profile.",
+            );
+            format!("{target} · NLA / NTLM\n{consent}")
+        }
+        Nla::Ntlm => format!("{target} · NLA / NTLM"),
+        Nla::SystemKerberosOnly => {
+            let consent = lang.text(
+                "Продолжая, вы разрешаете Windows выбрать KDC для Kerberos только для данного входа. Переход на NTLM запрещён.",
+                "Continuing permits Windows to select the Kerberos KDC for this login only. NTLM fallback is disabled.",
+            );
+            format!("Kerberos-only · Windows SSPI\n{consent}\n{target}")
+        }
+        Nla::KerberosOnly { kdc_port } => {
+            let consent = lang.text(
+                "Продолжая, вы разрешаете запрос к этому KDC только для данного входа.",
+                "Continuing authorizes this KDC for this login only.",
+            );
+            format!("Kerberos-only · KDC 127.0.0.1:{kdc_port}\n{consent}\n{target}")
+        }
+    }
+}
+
+fn pin_unchanged(prior: Option<&str>, current: Option<&str>, leaf: &str) -> bool {
+    current == prior && prior.is_none_or(|pin| pin == leaf)
+}
+
+fn nla_transport<T>(
+    lane: &Lane,
+    mode: Nla,
+    host: &str,
+    user: &str,
+    connect: impl FnOnce() -> T,
+) -> Result<T> {
+    alive(lane)?;
+    if !mode.valid_for(host, user) {
+        bail!(lane.text(
+            "Kerberos: нужны полное DNS-имя, пользователь@ДОМЕН и допустимые параметры профиля. NTLM отключён.",
+            "Kerberos requires a DNS FQDN, user@REALM and valid profile settings. NTLM is disabled."
+        ));
+    }
+    if matches!(mode, Nla::KerberosOnly { .. }) {
+        bail!(lane.text(
+            "Для заданного локального KDC нет системного провайдера Kerberos. Вход остановлен без перехода на NTLM.",
+            "There is no system Kerberos provider for the specified local KDC. Login stopped without NTLM fallback."
+        ));
+    }
+    if mode == Nla::SystemKerberosOnly && !ptsr_rdp::session::system_kerberos_available() {
+        bail!(lane.text(
+            "В этой сборке нет системного провайдера Kerberos для NLA. Вход остановлен без перехода на NTLM.",
+            "This build has no system Kerberos provider for NLA. Login stopped without NTLM fallback."
+        ));
+    }
+    Ok(connect())
+}
+
+/// A trust decision and cancellation source belong to exactly one attempt.
+struct NlaAttempt<'a> {
+    lane: &'a Lane,
+    mode: Nla,
+}
+
+impl<'a> NlaAttempt<'a> {
+    fn trusted(lane: &'a Lane, mode: Nla, decision: Result<()>) -> Result<Self> {
+        decision?;
+        alive(lane)?;
+        Ok(Self { lane, mode })
+    }
+
+    fn open<T>(&self, start: impl FnOnce() -> T) -> Result<T> {
+        alive(self.lane)?;
+        Ok(start())
+    }
+
+    async fn publish(self, confirmed: ptsr_rdp::Protocol) -> Result<(Screen, Arc<NlaPackage>)> {
+        alive(self.lane)?;
+        if !matches!(
+            (self.mode, confirmed),
+            (
+                Nla::KerberosOnly { .. } | Nla::SystemKerberosOnly,
+                ptsr_rdp::Protocol::Kerberos
+            ) | (Nla::Ntlm | Nla::ConfirmNtlm, ptsr_rdp::Protocol::Ntlm)
+        ) {
+            return Err(failure(self.lane, Failure::Unconfirmed));
+        }
+        publish_activation(self.lane, confirmed).await
+    }
+}
+
+/// Publish the confirmed mechanism with the screen, returning the session's
+/// strong owner of that mechanism. The status event precedes the screen.
+async fn publish_activation(
+    lane: &Lane,
+    mechanism: ptsr_rdp::Protocol,
+) -> Result<(Screen, Arc<NlaPackage>)> {
+    let package = Arc::new(match mechanism {
+        ptsr_rdp::Protocol::Ntlm => NlaPackage::Ntlm,
+        ptsr_rdp::Protocol::Kerberos => NlaPackage::Kerberos,
+    });
+    let screen = Screen::activated(&package);
+    lane.connected().await?;
+    lane.publish(Event::RdpScreen {
+        pane: lane.id,
+        screen: screen.clone(),
+    })
+    .await?;
+    Ok((screen, package))
 }
 /// What the login may do with the disk of this profile, decided from the recorded
 /// grant alone and always before the first socket byte leaves.
@@ -487,6 +692,70 @@ fn prepare_drive(lane: &Lane, login: &Login) -> Result<Option<ptsr_rdp::session:
     Ok(share)
 }
 
+async fn ask_trust(
+    lane: &Lane,
+    store: &SharedStore,
+    login: &mut Login,
+    fp: &str,
+    name_mismatch: bool,
+    prior: Option<&str>,
+) -> Result<()> {
+    let p = &login.profile;
+    match prior {
+        Some(v) if v != fp => bail!("RDP certificate changed"),
+        Some(_) => {}
+        None => {
+            let ans = lane
+                .ask_checked(
+                    Expected::Trust(fp.to_owned()),
+                    Event::Trust {
+                        name_mismatch,
+                        pane: lane.id,
+                        host: p.host.clone(),
+                        port: p.port,
+                        fingerprint: fp.to_owned(),
+                    },
+                    || prompt_guard(lane, store, p, None),
+                )
+                .await?;
+            if !matches!(ans, Reply::Trust { accept: true, .. }) {
+                bail!(lane.text(
+                    "Сертификат RDP не принят. Вход отменён.",
+                    "RDP certificate not trusted. Login cancelled."
+                ));
+            }
+        }
+    }
+    alive(lane)?;
+    let s = guard(store)?;
+    login.refresh(&s)?;
+    let p = &login.profile;
+    alive(lane)?;
+    if !pin_unchanged(prior, s.rdp_pin(&p.host, p.port)?, fp) {
+        return Err(trust_changed(lane));
+    }
+    Ok(())
+}
+
+fn pin_trust(
+    lane: &Lane,
+    store: &SharedStore,
+    login: &mut Login,
+    fp: &str,
+    prior: Option<&str>,
+) -> Result<()> {
+    let mut s = guard(store)?;
+    login.refresh(&s)?;
+    let p = &login.profile;
+    alive(lane)?;
+    if !pin_unchanged(prior, s.rdp_pin(&p.host, p.port)?, fp) {
+        return Err(trust_changed(lane));
+    }
+    s.pin_rdp_leaf(&p.host, p.port, fp)?;
+    login.pin = Some(fp.to_owned());
+    Ok(())
+}
+
 /// One connection attempt from the first byte to the last frame. Every attempt
 /// is a brand-new TCP connection, a fresh certificate check and a fresh login:
 /// a retry never reuses a socket.
@@ -505,11 +774,18 @@ async fn session(
             "Set a username in the RDP profile."
         ));
     }
-    let prior = {
+    let (prior, connect) = {
         let s = guard(&store)?;
         login.refresh(&s)?;
         let p = &login.profile;
-        s.rdp_pin(&p.host, p.port)?.map(str::to_owned)
+        // Construct a lazy future only. Do not poll until pin and grants are checked.
+        let connect = nla_transport(lane, p.rdp_options.nla, &p.host, &p.username, || {
+            tokio::net::TcpStream::connect((p.host.clone(), p.port))
+        })?;
+        if s.rdp_pin(&p.host, p.port)? != login.pin.as_deref() {
+            return Err(trust_changed(lane));
+        }
+        (login.pin.clone(), connect)
     };
     if login.disk.is_some() && matches!(grant, Some(crate::LoginGrant::Reader(_))) {
         bail!(lane.text(
@@ -522,7 +798,7 @@ async fn session(
     prepare_drive(lane, login)?;
     let p = &login.profile;
     let mut stop = lane.stop.clone();
-    let opened = tokio::select! {biased;_=cancelled(&mut stop)=>bail!("Closed"),result=timeout(Duration::from_secs(8),tokio::net::TcpStream::connect((p.host.as_str(),p.port)))=>result};
+    let opened = tokio::select! {biased;_=cancelled(&mut stop)=>bail!("Closed"),result=timeout(Duration::from_secs(8),connect)=>result};
     // A refused or timed-out connect is exactly what a retry is for: the server
     // may be restoring the same port. It stays a lost link, not a hard failure.
     let stream = match opened.ok().and_then(Result::ok) {
@@ -537,10 +813,10 @@ async fn session(
     .into_std()?;
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
-    let socket = StopSocket(stream.try_clone()?);
+    let socket = StopSocket(stream.try_clone()?, Arc::default());
     let host = p.host.clone();
     let known = prior.clone();
-    let warn_ip = !p.rdp_options.strict_name;
+    let warn_ip = !p.rdp_options.strict_name && !p.rdp_options.nla.requires_kerberos();
     let candidate = bounded(
         lane,
         &socket,
@@ -575,41 +851,21 @@ async fn session(
     })?;
     alive(lane)?;
     let fp = candidate.fingerprint().to_owned();
-    match &prior {
-        Some(v) if v != &fp => bail!("RDP certificate changed"),
-        Some(_) => {}
-        None => {
-            let ans = lane
-                .ask(
-                    Expected::Trust(fp.clone()),
-                    Event::Trust {
-                        name_mismatch: candidate.name_mismatch(),
-                        pane: lane.id,
-                        host: p.host.clone(),
-                        port: p.port,
-                        fingerprint: fp.clone(),
-                    },
-                )
-                .await?;
-            if !matches!(ans, Reply::Trust { accept: true, .. }) {
-                bail!(lane.text(
-                    "Сертификат RDP не принят. Вход отменён.",
-                    "RDP certificate not trusted. Login cancelled."
-                ));
-            }
-        }
-    }
-    alive(lane)?;
+    let decision = ask_trust(
+        lane,
+        &store,
+        login,
+        &fp,
+        candidate.name_mismatch(),
+        prior.as_deref(),
+    )
+    .await;
+    let attempt = NlaAttempt::trusted(lane, login.profile.rdp_options.nla, decision)?;
     let verified = candidate
         .approve(&fp)
-        .map_err(|_| anyhow!("RDP certificate approval mismatch"))?;
-    {
-        let mut s = guard(&store)?;
-        login.refresh(&s)?;
-        let p = &login.profile;
-        alive(lane)?;
-        s.pin_rdp_leaf(&p.host, p.port, &fp)?;
-    }
+        .map_err(|_| anyhow!("RDP certificate approval mismatch"))?
+        .with_cancellation(socket.1.clone());
+    pin_trust(lane, &store, login, &fp, prior.as_deref())?;
     lane.publish(lane.state(Stage::Authenticating, String::new()))
         .await?;
     let secret = credential(lane, &store, login, &fp).await?;
@@ -619,6 +875,11 @@ async fn session(
     let mut disk = login.disk.clone();
     // Freeze the same permissions for channel negotiation and the local bridge.
     let mut p = login.profile.clone();
+    // Only the one login that answered the explicit NTLM prompt is authorized.
+    // Reconnect starts from the original profile, not from this local copy.
+    if p.rdp_options.nla == Nla::ConfirmNtlm {
+        p.rdp_options.nla = Nla::Ntlm;
+    }
     let stops = login.stops.clone();
     if stops.text.load(std::sync::atomic::Ordering::Acquire) {
         p.rdp_options.clipboard = Default::default();
@@ -633,35 +894,37 @@ async fn session(
         Some(crate::LoginGrant::Audio(audio)) => (share.map(Rdpdr::new), Some(audio)),
         None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
     };
+    let nla = p.rdp_options.nla;
     let user = p.username;
     let cancel = lane.stop.clone();
-    let login = task::spawn_blocking(move || {
-        if *cancel.borrow() {
-            return Err(Failure::Transport);
-        }
-        Desktop::login_with_devices(
-            verified,
-            &user,
-            secret,
-            p.resolution,
-            p.rdp_options,
-            device,
-            audio,
-        )
-    });
+    let login = attempt.open(|| {
+        task::spawn_blocking(move || {
+            if *cancel.borrow() {
+                return Err(Failure::Cancelled);
+            }
+            Desktop::login_with_devices(
+                verified,
+                &user,
+                secret,
+                p.resolution,
+                p.rdp_options,
+                device,
+                audio,
+            )
+        })
+    })?;
     let mut desktop = bounded(lane, &socket, login, Duration::from_secs(25))
         .await?
-        .map_err(|e| failure(lane, e))?;
-    alive(lane)?;
-    let screen = Screen::default();
-    lane.connected().await?;
+        .map_err(|e| match (nla, e) {
+            (mode, Failure::Credssp) if mode.requires_kerberos() => anyhow!(lane.text(
+                "Вход Kerberos не выполнен: проверьте учётные данные и политику NLA. Переход на NTLM запрещён.",
+                "Kerberos login failed: check the credentials and NLA policy. NTLM fallback is disabled."
+            )),
+            _ => failure(lane, e),
+        })?;
+    let (screen, _active_package) = attempt.publish(desktop.mechanism()).await?;
     // A login that reached the desktop resets the automatic retry budget.
     policy.settled();
-    lane.publish(Event::RdpScreen {
-        pane: lane.id,
-        screen: screen.clone(),
-    })
-    .await?;
     // Report this login's policy even when no clipboard channel was requested.
     let pane = lane.id;
     let text_access = move |ready| Event::RdpTextAccess {
@@ -738,6 +1001,11 @@ async fn session(
                         "Drive P: access is off in this pane.",
                     ),
                 )?;
+            }
+            // A revoked printer grant stops the PRN1 device before the server
+            // can open it; the drive and clipboard of this channel stay as granted.
+            if stops.printer.load(std::sync::atomic::Ordering::Acquire) {
+                desktop.stop_printer();
             }
             // Serialize revocation with both protocol replies and local polling.
             // Never report "off" while an old offer can still be served.
@@ -958,6 +1226,8 @@ fn discard(ops: &Arc<Mutex<mpsc::Receiver<Op>>>) -> usize {
     }
     dropped
 }
+#[cfg(test)]
+mod nla;
 #[cfg(test)]
 mod retry_tests {
     use super::*;
@@ -1632,7 +1902,12 @@ mod entry_tests {
         for kept in [true, false] {
             let stand = Stand::open(kept).await;
             let (tx, rx) = sync_channel(1);
-            let printer = crate::LoginGrant::Printer(Box::new(crate::PrintOnce(Some(tx))));
+            let (stage_tx, _stage_rx) = ptsr_model::rdp::print_stages();
+            let printer = crate::LoginGrant::Printer(Box::new(crate::PrintOnce {
+                job: tx,
+                attempted: false,
+                stage: stage_tx,
+            }));
             let result = stand.attempt_with(Some(printer)).await;
             if !kept {
                 let error = result.unwrap().unwrap_err();

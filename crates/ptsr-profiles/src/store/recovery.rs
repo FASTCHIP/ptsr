@@ -8,13 +8,35 @@ use std::{
 const MAX: usize = 256 * 1024;
 #[cfg(windows)]
 const BINDING: &[u8] = b"PTSR.EditorRecovery.v1";
+#[cfg(target_os = "linux")]
+use crate::vault::linux::{self, Purpose};
+#[cfg(target_os = "linux")]
+const BINDING: &[u8] = b"PTSR.Linux.EditorRecovery.v1";
+#[cfg(target_os = "linux")]
+const SUFFIX: &str = ".ptsr";
+#[cfg(not(target_os = "linux"))]
+const SUFFIX: &str = ".dpapi";
+
+fn protected(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "dpapi" || ext == &SUFFIX[1..])
+}
+
 fn seal(bytes: &[u8]) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
         windows_dpapi::encrypt_data(bytes, windows_dpapi::Scope::User, Some(BINDING))
             .map_err(|_| Error::VaultUnavailable)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::seal(
+            Purpose::EditorDraft,
+            BINDING,
+            zeroize::Zeroizing::new(bytes.to_vec()),
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = bytes;
         Err(Error::VaultUnavailable)
@@ -27,7 +49,11 @@ fn open_blob(blob: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
             .map(zeroize::Zeroizing::new)
             .map_err(|_| Error::CredentialLocked)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::open(Purpose::EditorDraft, BINDING, blob)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = blob;
         Err(Error::VaultUnavailable)
@@ -43,11 +69,7 @@ fn is_draft(p: &Path) -> Result<bool> {
         .and_then(|v| v.to_str())
         .and_then(|s| s.strip_prefix("draft-"))
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric()));
-    let ext_ok = matches!(
-        p.extension().and_then(|v| v.to_str()),
-        Some("txt" | "dpapi"),
-    );
-    Ok(stem_ok && ext_ok)
+    Ok(stem_ok && (protected(p) || p.extension().is_some_and(|ext| ext == "txt")))
 }
 
 /// Count unrelated entries without reading any bodies. The visitor can stop early
@@ -104,7 +126,7 @@ impl Store {
         }
         let mut tmp = tempfile::Builder::new()
             .prefix("draft-")
-            .suffix(".dpapi")
+            .suffix(SUFFIX)
             .tempfile_in(&dir)?;
         tmp.write_all(&payload)?;
         tmp.as_file().sync_all()?;
@@ -149,7 +171,7 @@ impl Store {
     pub fn draft_inventory(&self) -> Result<ptsr_model::DraftInventory> {
         let mut inventory = ptsr_model::DraftInventory::default();
         inventory.ignored = Self::visit_editor_copies(&self.root, |path| {
-            if path.extension().is_some_and(|ext| ext == "dpapi") {
+            if protected(&path) {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -202,7 +224,7 @@ impl Store {
         let mut source = None;
         Self::visit_editor_copies(&self.root, |p| {
             if source.is_none()
-                && p.extension().is_some_and(|ext| ext == "dpapi")
+                && protected(&p)
                 && p.file_name().and_then(|s| s.to_str()) == Some(name)
             {
                 source = Some(p);
@@ -233,7 +255,7 @@ impl Store {
     pub fn recover_editor_copy(source: &Path, destination: &Path) -> Result<()> {
         if !source.is_absolute()
             || !destination.is_absolute()
-            || source.extension().and_then(|s| s.to_str()) != Some("dpapi")
+            || source.extension().and_then(|ext| ext.to_str()) != Some(&SUFFIX[1..])
         {
             return Err(Error::InvalidInput("draft paths"));
         }

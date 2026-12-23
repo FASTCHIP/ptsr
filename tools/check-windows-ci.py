@@ -19,6 +19,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +75,20 @@ def expected_skip(name, reason):
     return PRIVATE_CASES.get(name, PRIVATE_CASES.get(name.rsplit('.', 1)[0])) == reason
 
 
+def package_inputs():
+    # The desktop digest intentionally excludes the CI drivers and Python QA.
+    paths = ('Cargo.toml', 'PREVIEW_BUILD', 'tools/check-windows-ci.py', 'tools/ci-desktop.py', 'tools/ci-rust.py',
+             'tools/windows-tests.json', 'tools/linux-source-archive.py', 'tools/sbom.py',
+             'tools/check-linux-ci.py',
+             'qa/tests/test_linux_source_archive.py', 'qa/tests/test_sbom.py',
+             'qa/tests/test_r5_archive.py', 'qa/tests/test_r5_package_gates.py')
+    return {name: digest(ROOT / name) for name in paths}
+
+
+def verify_package_inputs(expected):
+    require(expected == package_inputs(), 'Windows package check inputs changed')
+
+
 def python_checks():
     report = {}
     for module in ('test_r5_archive', 'test_r5_package_gates', 'test_sbom',
@@ -89,15 +104,11 @@ def python_checks():
                 and count == result.testsRun == len(result.passed) + len(skipped)
                 and all(expected_skip(name, reason) for name, reason in skipped),
                 f'{module}: failed, empty or unexpected skip')
-        if module == 'test_linux_source_archive':
-            artwork = module + '.SourceArchive.test_misplaced_artwork'
-            require(result.passed.count(artwork) == 1 and
-                    sorted(sub for case, sub in result.subtests if case == artwork) ==
-                    [artwork + f" (name='{name}')" for name in ('ptsr.png', 'session-icons.png')],
-                    'missing artwork regression or variant')
         print(module, 'passed', len(result.passed), 'NOT RUN', len(skipped), flush=True)
         report[module] = dict(passed=sorted(result.passed), skips=sorted(skipped),
                               subtests=sorted(result.subtests))
+    identity = runpy.run_path(str(Path(__file__).with_name('ci-desktop.py')))
+    identity['verify_package_variants'](ROOT, report)
     return report
 
 
@@ -140,6 +151,138 @@ def validate_rust(workspace, core):
                 offline_core=len(core))
 
 
+def verify_app_sources(sources, artifacts):
+    for name in ('diagnostics', 'protected_preview'):
+        src = f'tests/{name}.rs'
+        require(artifacts[f'{src}:{name}']['source'] == sources['crates/ptsr-app/' + src],
+                'integration source changed: ' + name)
+
+
+def diagnostics_path(root, out, build):
+    # Resolve from the compiler event, not the saved report or its Running lines.
+    source = root / 'crates/ptsr-app/tests/diagnostics.rs'
+    events = (json.loads(row) for row in build.read_bytes().splitlines())
+    hits = [Path(row['executable']) for row in events
+            if row['reason'] == 'compiler-artifact' and row['profile']['test'] is True
+            and row['target']['kind'] == ['test'] and row['target']['name'] == 'diagnostics'
+            and Path(row['target']['src_path']) == source
+            and Path(row['manifest_path']) == source.parents[1] / 'Cargo.toml']
+    require(len(hits) == 1, 'expected one diagnostics test executable')
+    path = hits[0]
+    require(path.parent == out / 'target/debug/deps'
+            and re.fullmatch(r'diagnostics-[0-9a-f]+\.exe', path.name),
+            'wrong diagnostics path')
+    return path
+
+
+def diagnostics_digest(path):
+    require(path.resolve(strict=True) == path and path.is_file() and path.stat().st_nlink == 1,
+            'expected an independent diagnostics executable')
+    return digest(path)
+
+
+def run_with_diagnostics(root, out, build, execute):
+    path = diagnostics_path(root, out, build)
+    before = diagnostics_digest(path)
+    result = execute()
+    require(diagnostics_path(root, out, build) == path and diagnostics_digest(path) == before,
+            'diagnostics changed during workspace tests')
+    return result, path, before
+
+
+def checked_diagnostics(out, path, expected, group, identity, raw, *, filtered=0):
+    item = group['artifacts']['tests/diagnostics.rs:diagnostics']
+    require(path == out / 'target/debug/deps' / item['exe']
+            and item['sha256'] == expected == diagnostics_digest(path),
+            'diagnostics changed after workspace tests')
+    log_hash = hashlib.sha256(raw).hexdigest()
+    require(log_hash == group['logs'][-1] == digest(out / 'workspace.log'),
+            'diagnostics log changed')
+    identity['verify_diagnostics_section'](raw, group, filtered, exact_path=path)
+    return identity['diagnostics_receipt'](item, log_hash, filtered)
+
+
+def record_diagnostics(out, path, expected, group, identity, raw, *, filtered=0):
+    receipt = checked_diagnostics(out, path, expected, group, identity, raw, filtered=filtered)
+    with (out / 'windows-diagnostics.sha256').open('xb') as stream:
+        stream.write(receipt)
+
+
+def publish_windows_evidence(out, diagnostic, preview, report, *, verify_inputs):
+    # Stage all bytes before linking anything. The report is the last file
+    # readers need. This is no-clobber publication, not crash atomicity.
+    files = {
+        out / 'windows-diagnostics.sha256': diagnostic,
+        out / 'windows-preview.sha256': preview,
+        out / 'headless.json': json.dumps(report, indent=2, allow_nan=False).encode('utf8'),
+    }
+    for path in files:
+        if os.path.lexists(path):
+            raise FileExistsError(path)
+    with tempfile.TemporaryDirectory(dir=out, prefix='.receipts-') as tmp:
+        stage = Path(tmp)
+        for path, data in files.items():
+            if (stage / path.name).write_bytes(data) != len(data):
+                raise OSError('short evidence write')
+        linked = []
+
+        def verify_snapshot():
+            verify_inputs()
+            for path, data in files.items():
+                source = stage / path.name
+                require(source.resolve(strict=True) == source and source.is_file()
+                        and (path not in linked or (path.resolve(strict=True) == path
+                                                    and source.samefile(path)))
+                        and source.read_bytes() == data, 'Windows evidence changed')
+
+        try:
+            for path in files:
+                if path.name == 'headless.json':
+                    # No completion marker until both receipts and their inputs agree.
+                    verify_snapshot()
+                os.link(stage / path.name, path)
+                linked.append(path)
+            # Catch changes during the last link too. Readers still validate independently.
+            verify_snapshot()
+        except BaseException:
+            for path in reversed(linked):
+                source = stage / path.name
+                try:
+                    if source.samefile(path) and source.read_bytes() == files[path]:
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # Try the remaining names even if one cannot be removed.
+                    print('could not clean up ' + path.name, file=sys.stderr)
+            raise
+
+
+def record_windows_run(out, path, expected, group, identity, raw, report, *, filtered=0):
+    item = group['artifacts']['tests/protected_preview.rs:protected_preview']
+    binary = out / 'target/debug/deps' / item['exe']
+    desktop = out / 'target/debug/ptsr.exe'
+
+    def receipts():
+        diagnostic = checked_diagnostics(out, path, expected, group, identity, raw, filtered=filtered)
+        preview = identity['preview_receipt'](out, 'windows', binary, item['sha256'], raw)
+        return diagnostic, preview
+
+    diagnostic, preview = receipts()
+
+    def verify_inputs():
+        require(desktop.resolve(strict=True) == desktop and desktop.is_file()
+                and digest(desktop) == report['desktop']['binary_sha256'],
+                'desktop changed before report')
+        require(receipts() == (diagnostic, preview), 'Windows runner inputs changed')
+        # Check the drivers before source_id loads the archive helper. Include
+        # integration sources outside the RPM payload in this final check.
+        verify_package_inputs(report['package_inputs'])
+        identity['verify_report_inputs'](ROOT, report)
+
+    publish_windows_evidence(out, diagnostic, preview, report, verify_inputs=verify_inputs)
+
+
 def check(out, offline):
     require(sys.platform == 'win32' and sys.flags.isolated, 'use python -I on Windows')
     require(not out.is_relative_to(ROOT), 'output must be outside the checkout')
@@ -148,6 +291,7 @@ def check(out, offline):
     entries = {p.name for p in tools.iterdir() if p.is_file()}
     for name in ('ci-rust.py', 'windows-tests.json'):
         require(name in entries, 'missing Windows CI input: tools/' + name)
+    package = package_inputs()
     validator = runpy.run_path(str(tools / 'ci-rust.py'))
     contract = validator['decode']((tools / 'windows-tests.json').read_bytes())
     contract = validator['qualify'](ROOT, contract)
@@ -188,16 +332,19 @@ def check(out, offline):
     prep = (sys.executable, '-I', '-B', ROOT / 'tools/prepare-rdp-deps.py')
     run('prepare', *prep, *([] if offline else ['--download']))
     verified = run('verify', *prep, '--check')
-    require(json.loads(verified.read_bytes())['verified_packages'] == 6, 'patch set mismatch')
+    require(json.loads(verified.read_bytes())['verified_packages'] == 7, 'patch set mismatch')
     identity = runpy.run_path(str(Path(__file__).with_name('ci-desktop.py')))
     before = identity['source_id'](ROOT)
+    sources = identity['report_sources'](ROOT)
     check_fixture_lock(json.loads((FIXTURE / 'package-lock.json').read_bytes()))
     run('npm', node, npm, 'ci', '--prefix', FIXTURE, '--ignore-scripts', '--omit=optional',
         '--no-audit', '--no-fund')
     env.update(PTSR_QA_NODE=str(node), PTSR_QA_SSH2=str(FIXTURE / 'node_modules/ssh2'),
                PTSR_QA_NODE_PTY=str(FIXTURE / 'node_modules/node-pty'))
     run('fixture', node, FIXTURE / 'check-ssh.cjs')
+    verify_package_inputs(package)
     checks = python_checks()
+    verify_package_inputs(package)
     run('fmt', cargo, 'fmt', '--all', '--', '--check')
     run('clippy', cargo, 'clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings')
     seed = run('seed', cargo, 'build', '--locked', '-p', 'ptsr-app', '--example',
@@ -221,9 +368,16 @@ def check(out, offline):
                    *opts, split=True)
         command = [cargo, 'test', *opts, *selection]
         build = run(key + '-build', *command, '--no-run', '--message-format=json', split=True)
-        evidence[key] = validator['suite'](
-            ROOT, folder, meta, build, contract[key],
-            lambda: run(key, *command, '--', '--test-threads=2'))
+        def execute_suite():
+            return validator['suite'](
+                ROOT, folder, meta, build, contract[key],
+                lambda: run(key, *command, '--', '--test-threads=2'))
+
+        if key == 'workspace':
+            evidence[key], diagnostic, diagnostic_hash = run_with_diagnostics(
+                ROOT, out, build, execute_suite)
+        else:
+            evidence[key] = execute_suite()
     env['CARGO_TARGET_DIR'] = str(out / 'target')
     require(digest(example) == original, 'example changed during tests')
     rust = validate_rust(test_results(out / 'workspace.log'), test_results(out / 'core.log'))
@@ -233,9 +387,19 @@ def check(out, offline):
           'offline-core passed', rust['offline_core'], flush=True)
     events = [json.loads(line) for line in build.read_bytes().splitlines()]
     desktop = identity['desktop'](ROOT, out / 'target', events, before, env)
-    with (out / 'headless.json').open('x', encoding='utf8') as f:
-        json.dump(dict(python=checks, rust=rust, desktop=desktop,
-                       example_sha256=original, native_gui='NOT RUN'), f, indent=2)
+    verify_package_inputs(package)
+    report = dict(python=checks, package_inputs=package, rust=rust, desktop=desktop, sources=sources,
+                  example_sha256=original, native_gui='NOT RUN')
+    verify_app_sources(sources, evidence['workspace']['artifacts'])
+    # suite() validated the Cargo path against the Running line before this read.
+    preview = evidence['workspace']['artifacts']['tests/protected_preview.rs:protected_preview']
+    identity['verify_preview_report'](ROOT, report, 'windows',
+                                      digest(out / 'target/debug/deps' / preview['exe']),
+                                      diagnostics_sha256=diagnostic_hash)
+    output = (out / 'workspace.log').read_bytes()
+    require(hashlib.sha256(output).hexdigest() == evidence['workspace']['logs'][-1],
+            'workspace log changed')
+    record_windows_run(out, diagnostic, diagnostic_hash, evidence['workspace'], identity, output, report)
 
 
 if __name__ == '__main__':

@@ -1,10 +1,94 @@
 //! Graphical sessions have a separate input type and a one-slot, non-serializable screen.
+pub mod audio;
 pub mod clipboard;
 pub mod file;
 pub mod metrics;
 pub mod rdpdr;
 pub mod reconnect;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+
+/// Lifecycle of the one-shot PRN1 channel, reported by the RDP worker to the
+/// pane that granted it. The UI must not infer these stages from the absence
+/// or presence of a job: negotiation, device confirmation, assembly, receipt
+/// and terminal failures are separate facts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrintStage {
+    /// Waiting for server capabilities and the device reply.
+    #[default]
+    Negotiating,
+    /// The server confirmed the printer device; waiting for CREATE.
+    Confirmed,
+    /// CREATE was accepted; WRITE data is being assembled.
+    Receiving,
+    /// The complete job was handed to the pane's receiver.
+    Received,
+    /// The server capability set did not offer printer redirection. The grant
+    /// is kept in case a later capability set in the same handshake has it.
+    CapabilityMissing,
+    /// Negotiation continued without PRN1. This grant cannot be recovered.
+    Unsupported,
+    /// The server explicitly refused the printer device.
+    Refused,
+    /// The pane withdrew the grant before the job was delivered.
+    Revoked,
+    /// The server broke the job after CREATE (bad shape, limit, reset).
+    Aborted,
+    /// The pane receiver refused the complete job.
+    DeliveryFailed,
+}
+
+/// A single PRN1 grant has one producer. Progress can be dropped, but cannot
+/// occupy the slot reserved for the reason the receiver stopped without a job.
+pub struct PrintStageSender {
+    progress: mpsc::SyncSender<PrintStage>,
+    stopped: mpsc::SyncSender<PrintStage>,
+}
+
+pub struct PrintStageReceiver {
+    progress: mpsc::Receiver<PrintStage>,
+    stopped: mpsc::Receiver<PrintStage>,
+}
+
+const PRINT_PROGRESS_CAPACITY: usize = 16;
+
+pub fn print_stages() -> (PrintStageSender, PrintStageReceiver) {
+    let (progress, updates) = mpsc::sync_channel(PRINT_PROGRESS_CAPACITY);
+    let (stopped, reason) = mpsc::sync_channel(1);
+    (
+        PrintStageSender { progress, stopped },
+        PrintStageReceiver {
+            progress: updates,
+            stopped: reason,
+        },
+    )
+}
+
+impl PrintStageSender {
+    pub fn try_send(&self, stage: PrintStage) -> Result<(), mpsc::TrySendError<PrintStage>> {
+        use PrintStage::*;
+        match stage {
+            Unsupported | Refused | Revoked | Aborted | DeliveryFailed => {
+                self.stopped.try_send(stage)
+            }
+            Negotiating | Confirmed | Receiving | Received | CapabilityMissing => {
+                self.progress.try_send(stage)
+            }
+        }
+    }
+}
+
+impl PrintStageReceiver {
+    pub fn latest_progress(&self) -> Option<PrintStage> {
+        self.progress
+            .try_iter()
+            .take(PRINT_PROGRESS_CAPACITY)
+            .last()
+    }
+
+    pub fn take_stop_reason(&self) -> Option<PrintStage> {
+        self.stopped.try_recv().ok()
+    }
+}
 
 /// One writer per login. No audio bytes or history cross into the UI.
 #[derive(Default)]
@@ -61,9 +145,64 @@ pub enum DriveAccess {
 /// DOS name advertised for the one directory explicitly granted to an RDP profile.
 pub const RDP_SHARE_DOS_NAME: &str = "P:";
 
+/// Explicit NLA package policy. Nothing is negotiated implicitly for an old profile.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum Nla {
+    /// A legacy profile without a package grant: ask even when a password is stored.
+    #[default]
+    ConfirmNtlm,
+    /// The user explicitly selected NTLM.
+    Ntlm,
+    /// Kerberos only, against the explicitly approved local KDC endpoint.
+    KerberosOnly { kdc_port: u16 },
+    /// Explicit system KDC selection. Never inferred from a local KDC grant.
+    SystemKerberosOnly,
+}
+
+impl Nla {
+    pub fn requires_kerberos(self) -> bool {
+        matches!(self, Self::KerberosOnly { .. } | Self::SystemKerberosOnly)
+    }
+
+    /// Both Kerberos routes need a DNS FQDN and UPN; local KDC also needs a port.
+    /// NTLM modes do not acquire these constraints here; their consent is separate.
+    pub fn valid_for(self, host: &str, user: &str) -> bool {
+        if !self.requires_kerberos() {
+            return true;
+        }
+        let dns = |s: &str| {
+            s.len() <= 253
+                && s.contains('.')
+                && s.rsplit('.')
+                    .next()
+                    .is_some_and(|label| label.bytes().any(|b| b.is_ascii_alphabetic()))
+                && s.split('.').all(|label| {
+                    (1..=63).contains(&label.len())
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        };
+        !matches!(self, Self::KerberosOnly { kdc_port: 0 })
+            && dns(host)
+            && user.split_once('@').is_some_and(|(name, realm)| {
+                !name.is_empty()
+                    && !name.contains(['\\', '/'])
+                    && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && dns(realm)
+            })
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {
+    /// Authentication package choice. Saved profiles from older builds load as ConfirmNtlm.
+    pub nla: Nla,
     pub strict_name: bool,
     /// Request two fixed 1024 × 768 displays. The single-display resolution is retained.
     pub dual_monitor: bool,
@@ -132,6 +271,7 @@ impl Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            nla: Nla::default(),
             strict_name: false,
             dual_monitor: false,
             link: LinkProfile::Manual,
@@ -223,10 +363,17 @@ pub enum Input {
         y: u16,
     },
 }
+/// The mechanism actually confirmed by SSPI for the active login, never a profile setting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NlaPackage {
+    Ntlm,
+    Kerberos,
+}
+
 /// Keep the latest complete desktop. The consumer drains accumulated damage,
 /// not a queue of intermediate screenshots. Coordinates are inclusive.
 #[derive(Default, Clone)]
-pub struct Screen(Arc<Mutex<Surface>>);
+pub struct Screen(Arc<Mutex<Surface>>, Option<std::sync::Weak<NlaPackage>>);
 #[derive(Default)]
 struct Surface {
     frame: Option<Frame>,
@@ -295,6 +442,35 @@ impl Frame {
 }
 pub type Damage = ((u16, u16), [usize; 2], Frame);
 impl Screen {
+    /// Only the active session owns the strong package reference. A queued screen
+    /// or a retained framebuffer must not keep a finished login's mechanism alive.
+    pub fn activated(package: &Arc<NlaPackage>) -> Self {
+        Self(Default::default(), Some(Arc::downgrade(package)))
+    }
+
+    /// The mechanism confirmed for this screen's owner, if that owner is still alive.
+    pub fn nla_package(&self) -> Option<NlaPackage> {
+        self.1
+            .as_ref()
+            .and_then(|package| package.upgrade())
+            .map(|package| *package)
+    }
+
+    /// A scoped screen never becomes attachable again after its owner exited.
+    /// An unscoped `Screen::default()` (legacy tests only) is not stale.
+    pub fn activation_expired(&self) -> bool {
+        self.1
+            .as_ref()
+            .is_some_and(|package| package.upgrade().is_none())
+    }
+
+    /// Observe the latest decoder size without consuming pending damage.
+    pub fn dimensions(&self) -> Option<(u16, u16)> {
+        let slot = self.0.lock().ok()?;
+        let frame = slot.frame.as_ref()?;
+        Some((frame.width, frame.height))
+    }
+
     pub fn update(&self, w: u16, h: u16, rgba: &[u8]) -> bool {
         if !Frame::valid_size(w, h) || rgba.len() != usize::from(w) * usize::from(h) * 4 {
             return false;
@@ -413,6 +589,69 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nla_choice_is_explicit_and_kerberos_needs_fqdn_upn_and_kdc_port() {
+        let mode = Nla::KerberosOnly { kdc_port: 1088 };
+        let user = "qa@LAB.INVALID";
+        let host = "desk.lab.invalid";
+        assert!(mode.valid_for(host, user));
+        assert!(Nla::SystemKerberosOnly.valid_for(host, user));
+        assert!(!Nla::KerberosOnly { kdc_port: 0 }.valid_for(host, user));
+        assert!(Nla::Ntlm.valid_for("127.0.0.1", "qa"));
+        assert!(Nla::ConfirmNtlm.valid_for("127.0.0.1", "qa"));
+        for bad in [
+            "127.0.0.1",
+            "::1",
+            "desk",
+            "a..b",
+            "a.b:88",
+            "a.b/other",
+            "-a.b",
+            "a-.b",
+        ] {
+            assert!(!mode.valid_for(bad, user), "host {bad}");
+            assert!(!Nla::SystemKerberosOnly.valid_for(bad, user));
+        }
+        for bad in [
+            "",
+            "qa",
+            "@LAB.INVALID",
+            "a@b@lab.invalid",
+            "LAB\\qa",
+            "a b@LAB.INVALID",
+            "qa@LAB",
+        ] {
+            assert!(!mode.valid_for(host, bad), "user {bad}");
+            assert!(!Nla::SystemKerberosOnly.valid_for(host, bad));
+        }
+        let mut options = Options::default();
+        assert_eq!(options.nla, Nla::ConfirmNtlm);
+        options.nla = mode;
+        options.link = LinkProfile::Lan;
+        assert_eq!(options.effective().nla, mode);
+        assert!(!options.is_default());
+        options.nla = Nla::SystemKerberosOnly;
+        assert_eq!(options.effective().nla, Nla::SystemKerberosOnly);
+        assert!(!options.is_default());
+    }
+
+    #[test]
+    fn screen_alias_tracks_the_live_owner_and_expires_with_it() {
+        let owner = Arc::new(NlaPackage::Kerberos);
+        let screen = Screen::activated(&owner);
+        assert_eq!(screen.nla_package(), Some(NlaPackage::Kerberos));
+        assert!(!screen.activation_expired());
+        let copy = screen.clone();
+        drop(owner);
+        assert_eq!(screen.nla_package(), None);
+        assert_eq!(copy.nla_package(), None);
+        assert!(screen.activation_expired());
+        assert!(copy.activation_expired());
+        assert_eq!(Screen::default().nla_package(), None);
+        assert!(!Screen::default().activation_expired());
+    }
+
     #[test]
     fn rdp131_bounded_bursts_match_every_pixel_after_resize_and_full_drain() {
         let screen = Screen::default();

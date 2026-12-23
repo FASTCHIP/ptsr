@@ -5,6 +5,7 @@ exclude = [".cargo-vendor/*"]
 
 # Reproducible dependency pin updates; see tools/prepare-rdp-deps.py.
 [patch.crates-io]
+sspi = { path = ".cargo-vendor/sspi-0.24.0" }
 accesskit_windows = { path = ".cargo-vendor/accesskit_windows-0.32.1" }
 virtual-file-transfer = {path=".cargo-vendor/virtual-file-transfer-0.1.0"}
 winit = {path=".cargo-vendor/winit-0.30.13"}

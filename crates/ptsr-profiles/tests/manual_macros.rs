@@ -1,9 +1,15 @@
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
+mod support;
 use ptsr_model::SecretText;
 use ptsr_profiles::Store;
 use std::fs;
 #[test]
 fn manual_macros_private_named_restore_delete_and_refuse_changed_owner() {
+    #[cfg(target_os = "linux")]
+    if !support::child(true) {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let p = temp.path();
     let path = p.join("macros-v1.json");

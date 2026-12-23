@@ -229,6 +229,9 @@ impl ProfileMeta {
         self.gateway == other.gateway
             && self.id == other.id
             && self.protocol == other.protocol
+            && (self.protocol != Protocol::Rdp
+                || (self.rdp_options.nla == other.rdp_options.nla
+                    && self.rdp_options.strict_name == other.rdp_options.strict_name))
             && self.host == other.host
             && self.port == other.port
             && self.username == other.username
@@ -739,6 +742,15 @@ pub enum Command {
         progress: std::sync::mpsc::SyncSender<usize>,
         feed: rdp::SoundFeed,
     },
+    /// One login attempt with separately granted playback and capture endpoints.
+    ConnectAudioOnce {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        playback: Option<rdp::audio::Permit>,
+        capture: Option<rdp::audio::Permit>,
+    },
     /// Measure incoming stereo PCM for this attempt only, without playback.
     ConnectSoundOnce {
         pane: PaneId,
@@ -754,6 +766,11 @@ pub enum Command {
         cols: u16,
         rows: u16,
         job: std::sync::mpsc::SyncSender<Vec<u8>>,
+        stage: rdp::PrintStageSender,
+    },
+    /// Withdraw the one-shot PRN1 grant of this pane. Affects no other device.
+    StopRdpPrinter {
+        pane: PaneId,
     },
     /// Use the local SSH agent only for this target. Never enable agent forwarding.
     ConnectAgent {
@@ -1446,6 +1463,7 @@ impl fmt::Debug for Command {
             Self::ConnectReaderOnce { .. } => "ConnectReaderOnce",
             Self::ConnectToneOnce { .. } => "ConnectToneOnce",
             Self::ConnectDuplexOnce { .. } => "ConnectDuplexOnce",
+            Self::ConnectAudioOnce { .. } => "ConnectAudioOnce",
             Self::ConnectSoundOnce { .. } => "ConnectSoundOnce",
             Self::ConnectAgent { .. } => "ConnectAgent",
             Self::ConnectInteractive { .. } => "ConnectInteractive",
@@ -1457,6 +1475,7 @@ impl fmt::Debug for Command {
             Self::RdpInput { .. } => "RdpInput",
             Self::StopRdpText { .. } => "StopRdpText",
             Self::StopRdpDrive { .. } => "StopRdpDrive",
+            Self::StopRdpPrinter { .. } => "StopRdpPrinter",
             Self::RdpResize { .. } => "RdpResize",
             Self::Mux { .. } => "Mux",
             Self::Input { .. } => "Input",

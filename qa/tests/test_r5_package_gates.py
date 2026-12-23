@@ -28,6 +28,205 @@ PACK = load('ptsr_packager_preview', QA / 'package-windows-preview.py')
 ALL_GATES = object()
 
 
+class WindowsEvidence(unittest.TestCase):
+    def test_package_report_variants(self):
+        from copy import deepcopy
+
+        ci = load('ptsr_ci_variants', ROOT / 'tools/check-windows-ci.py')
+        reader = load('ptsr_report_variants', ROOT / 'tools/ci-desktop.py')
+        suites = {}
+        report = dict(package_inputs=ci.package_inputs(), python=suites)
+        archive = 'test_linux_source_archive.SourceArchive.'
+        gates = 'test_r5_package_gates.WindowsEvidence.'
+        for case, field, options in (
+            (archive + 'test_misplaced_artwork', 'name', ('ptsr.png', 'session-icons.png')),
+            (archive + 'test_eframe_default_icon', 'variant', ('launcher', 'damaged')),
+            (archive + 'test_linux_report_last_link', 'fault', ('artifact', 'receipt', 'replaced', 'none')),
+            (gates + 'test_report_checkout_changes', 'fault', ('policy', 'driver', 'linux', 'source', 'build', 'none')),
+            (gates + 'test_receipt_publication', 'fault', ('before', 'during', 'receipt', 'winner', 'none')),
+        ):
+            suite = suites.setdefault(case.split('.')[0], dict(passed=[], subtests=[], skips=[]))
+            suite['passed'].append(case)
+            suite['subtests'].extend([case, f'{case} ({field}={value!r})'] for value in options)
+        launcher = archive + 'test_launcher_agrees_with_rpm'
+        linux = suites['test_linux_source_archive']
+        linux['passed'].append(launcher)
+        variants = {'Exec': ('Exec=other\n', 'Exec=ptsr\n'),
+                    'Icon': ('Icon=old\n', 'Icon=ptsr\n'),
+                    'Type': ('Type=Link\n', 'Type=Application\n'),
+                    'Terminal': ('Terminal=true\n', 'Terminal=false\n')}
+        for key, (invalid, line) in variants.items():
+            for value in (invalid, '', line * 2):
+                linux['subtests'].append([launcher, f'{launcher} (key={key!r}, variant={value!r})'])
+        import tomllib
+        patches = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))['patch']['crates-io']
+        library = 'ptsr-src/' + patches['eframe']['path'] + '/src/lib.rs'
+        stream = 'ptsr-src/' + patches['virtual-file-transfer']['path'] + '/src/windows/stream.rs'
+        altered = archive + 'test_incomplete_or_altered'
+        linux['passed'].append(altered)
+        for op, path in [('omit', stream), ('omit', library), ('link', library),
+                         ('duplicate', library), ('change', 'ptsr-src/Cargo.lock'),
+                         ('omit', 'ptsr-src/crates/ptsr-app/src/main.rs')]:
+            linux['subtests'].append([altered, f'{altered} (variant={op!r}, name={path!r})'])
+        version_case = archive + 'test_report_version'
+        package = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))['workspace']['package']['version']
+        build = (ROOT / 'PREVIEW_BUILD').read_text('utf8').strip()
+        linux['passed'].append(version_case)
+        for value in (None, '', f'PTSR {package} ({build}) ', f'PTSR {package}-old ({build})',
+                      f'PTSR {package} ({build}-old)'):
+            linux['subtests'].append([version_case, f'{version_case} (value={value!r})'])
+        linux['passed'].extend([archive + 'test_build_inputs', archive + 'test_truncated_gzip'])
+        # Snapshot the ten package checks before adding the check of their coverage.
+        cases = [(module, case) for module, suite in suites.items() for case in suite['passed']]
+        verifier = gates + 'test_package_report_variants'
+        windows = suites['test_r5_package_gates']
+        windows['passed'].append(verifier)
+        for _, name in cases:
+            for kind in ('missing', 'duplicate', 'skipped', 'both'):
+                windows['subtests'].append([verifier, f'{verifier} (case={name!r}, fault={kind!r})'])
+        reader.verify_windows_package(ROOT, report)
+        incomplete = deepcopy(report)
+        incomplete['python']['test_r5_package_gates']['passed'].remove(verifier)
+        with self.assertRaisesRegex(RuntimeError, 'variant mismatch'):
+            reader.verify_windows_package(ROOT, incomplete)
+        for module, case in cases:
+            for fault in ('missing', 'duplicate', 'skipped', 'both'):
+                with self.subTest(case=case, fault=fault):
+                    bad = deepcopy(report)
+                    pairs = bad['python'][module]['subtests']
+                    i = next((i for i, pair in enumerate(pairs) if pair[0] == case), None)
+                    if fault in ('skipped', 'both'):
+                        row = bad['python'][module]
+                        if fault == 'skipped':
+                            row['passed'].remove(case)
+                        row['skips'].append([case, 'synthetic skip'])
+                    elif i is None:
+                        passed = bad['python'][module]['passed']
+                        if fault == 'missing':
+                            passed.remove(case)
+                        else:
+                            passed.append(case)
+                    elif fault == 'missing':
+                        del pairs[i]
+                    else:
+                        pairs[i] = pairs[i + 1].copy()
+                    with self.assertRaisesRegex(RuntimeError, 'variant mismatch'):
+                        reader.verify_windows_package(ROOT, bad)
+
+    def test_report_checkout_changes(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        ci = load('ptsr_ci_checkout', ROOT / 'tools/check-windows-ci.py')
+        for fault in ('policy', 'driver', 'linux', 'source', 'build', 'none'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as name:
+                root = Path(name).resolve()
+                out = root / 'out'
+                desktop = out / 'target/debug/ptsr.exe'
+                desktop.parent.mkdir(parents=True)
+                desktop.write_bytes(b'desktop fixture')
+                inputs = ci.package_inputs()
+                for path in inputs:
+                    (root / path).parent.mkdir(exist_ok=True, parents=True)
+                    shutil.copyfile(ROOT / path, root / path)
+                source = root / 'crates/ptsr-app/tests/protected_preview.rs'
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b'current')
+                report = dict(package_inputs=inputs, desktop=dict(binary_sha256=ci.digest(desktop)),
+                              sources={'preview': ci.digest(source)})
+                group = {'artifacts': {'tests/protected_preview.rs:protected_preview':
+                                       {'exe': 'preview.exe', 'sha256': 'fixture'}}}
+                paths = {'policy': root / 'tools/windows-tests.json',
+                         'driver': root / 'tools/check-windows-ci.py',
+                         'linux': root / 'tools/check-linux-ci.py', 'source': source,
+                         'build': root / 'PREVIEW_BUILD'}
+                links = []
+                link = ci.os.link
+
+                def install(src, dst):
+                    link(src, dst)
+                    links.append(dst.name)
+                    # Change the build label between the two receipts.
+                    if len(links) == (1 if fault == 'build' else 2) and fault in paths:
+                        paths[fault].write_bytes(b'changed')
+
+                def verify(folder, record):
+                    self.assertEqual(root, folder)
+                    if record['sources']['preview'] != ci.digest(source):
+                        raise RuntimeError('CI report input mismatch')
+
+                identity = dict(verify_report_inputs=verify, preview_receipt=lambda *args: b'p')
+
+                def record():
+                    ci.record_windows_run(out, None, None, group, identity, b'', report)
+
+                with (patch.object(ci, 'ROOT', root),
+                      patch.object(ci, 'checked_diagnostics', return_value=b'd'),
+                      patch.object(ci, 'os', SimpleNamespace(path=ci.os.path, link=install))):
+                    if fault == 'none':
+                        record()
+                        self.assertEqual(json.loads((out / 'headless.json').read_bytes()), report)
+                        self.assertEqual(len(links), 3)
+                    else:
+                        message = ('CI report input mismatch' if fault == 'source'
+                                   else 'Windows package check inputs changed')
+                        with self.assertRaisesRegex(RuntimeError, message):
+                            record()
+                        self.assertEqual(links, ['windows-diagnostics.sha256', 'windows-preview.sha256'])
+                        self.assertEqual(list(out.iterdir()), [out / 'target'])
+                        self.assertEqual(paths[fault].read_bytes(), b'changed')
+
+    def test_receipt_publication(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        ci = load('ptsr_ci_receipts', ROOT / 'tools/check-windows-ci.py')
+        for fault in ('before', 'during', 'winner', 'receipt', 'none'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as name:
+                folder = Path(name).resolve()
+                report = folder / 'headless.json'
+                first = folder / 'windows-diagnostics.sha256'
+                second = folder / 'windows-preview.sha256'
+                log = folder / 'workspace.log'
+                log.write_bytes(b'current')
+                link = ci.os.link
+                calls = []
+
+                def install(src, dst):
+                    if dst == report and fault == 'winner':
+                        dst.write_bytes(b'other writer')
+                    link(src, dst)
+                    calls.append(dst)
+                    if ((dst == second and fault == 'before')
+                            or (dst == report and fault == 'during')):
+                        log.write_bytes(b'changed')
+                    if dst == second and fault == 'receipt':
+                        first.write_bytes(b'other receipt')
+
+                def check():
+                    if log.read_bytes() != b'current':
+                        raise RuntimeError('log changed')
+
+                def publish():
+                    ci.publish_windows_evidence(folder, b'd', b'p', {}, verify_inputs=check)
+
+                with patch.object(ci, 'os', SimpleNamespace(path=ci.os.path, link=install)):
+                    if fault == 'none':
+                        publish()
+                    elif fault == 'winner':
+                        with self.assertRaises(FileExistsError):
+                            publish()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'log changed|evidence changed'):
+                            publish()
+                self.assertEqual(calls, [first, second] + (
+                    [report] if fault in ('during', 'none') else []))
+                expected = {'none': {first: b'd', second: b'p', report: b'{}'},
+                            'winner': {report: b'other writer'},
+                            'receipt': {first: b'other receipt'}}.get(fault, {})
+                self.assertEqual({p: p.read_bytes() for p in folder.iterdir() if p != log}, expected)
+
+
 class NoticeCache(unittest.TestCase):
     def test_open_winner(self):
         with tempfile.TemporaryDirectory() as name:

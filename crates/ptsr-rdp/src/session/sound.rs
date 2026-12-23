@@ -26,6 +26,18 @@ pub struct PcmBlock<'a> {
 /// Owned by one login. Consume synchronously without waiting or retaining a queue.
 /// Return true only after consuming the entire block. A refusal sends no Wave Confirm.
 pub trait PcmSink: Send + Sync {
+    /// False once this direction was stopped, failed, refused or finished.
+    fn allowed(&self) -> bool {
+        true
+    }
+    /// The login ended normally; release the endpoint without claiming a device error.
+    fn finish(&mut self) {}
+    /// The server closed the channel or refused negotiation.
+    fn server_stopped(&mut self) {}
+    /// The latest FORMATS list has no format this client accepts.
+    fn unsupported_format(&mut self) {}
+    /// A new FORMATS list arrives; a previous stream flag no longer describes it.
+    fn renegotiated(&mut self) {}
     fn consume(&mut self, block: PcmBlock<'_>) -> bool;
 }
 
@@ -70,11 +82,34 @@ impl Sound {
             negotiated: false,
         }
     }
+    pub(super) fn finish(&mut self) {
+        self.negotiated = false;
+        self.sink.finish();
+    }
+    fn server_stopped(&mut self) {
+        self.negotiated = false;
+        self.sink.server_stopped();
+    }
     fn receive(&mut self, packet: &[u8]) -> Vec<SvcMessage> {
-        if matches!(packet.first(), Some(&FORMATS | &CLOSE)) {
-            self.negotiated = false;
+        if !self.sink.allowed() {
+            self.finish();
+            return vec![];
+        }
+        match packet.first() {
+            Some(&CLOSE) => {
+                self.server_stopped();
+                return vec![];
+            }
+            Some(&FORMATS) => {
+                self.negotiated = false;
+                self.sink.renegotiated();
+            }
+            _ => {}
         }
         if packet.len() < 4 || usize::from(word(packet, 2)) != packet.len() - 4 {
+            if packet.first() == Some(&FORMATS) {
+                self.sink.unsupported_format();
+            }
             return vec![];
         }
         let b = &packet[4..];
@@ -91,6 +126,11 @@ impl Sound {
                 answer.extend_from_slice(&PCM);
                 self.negotiated = true;
                 vec![answer.into(), vec![QUALITY, 0, 4, 0, 2, 0, 0, 0].into()]
+            }
+            FORMATS => {
+                // The list was well-formed but offered no PCM our endpoint accepts.
+                self.sink.unsupported_format();
+                vec![]
             }
             TRAINING if self.negotiated && b.len() >= 4 => {
                 vec![vec![TRAINING, 0, 4, 0, b[0], b[1], b[2], b[3]].into()]

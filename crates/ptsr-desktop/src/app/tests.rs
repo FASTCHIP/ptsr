@@ -36,6 +36,114 @@ pub(super) fn fixture() -> (PtsrApp, Sender<Event>, Receiver<Command>) {
 }
 
 #[test]
+fn application_idle_lock_precedes_input_and_requires_the_session_password() {
+    use egui::Modifiers as M;
+    let (mut app, events, commands) = fixture();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, 0., vec![]);
+    let chord = || {
+        vec![
+            local_chord(M::CTRL | M::SHIFT, true),
+            local_chord(M::NONE, false),
+        ]
+    };
+    click_text(&mut app, &ctx, 0.3, "Безопасность…");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ReadSecurityOverview { .. })
+    ));
+    click_text(&mut app, &ctx, 0.6, "Блокировка окна…");
+    assert!(app.dialog.is_some());
+    frame(&mut app, &ctx, 0.65, vec![]);
+    click_text(&mut app, &ctx, 0.9, "1 мин");
+    let input = |s: &str| vec![egui::Event::Text(s.to_owned())];
+    let sample = "synthetic-window-1700";
+    for i in 0..2 {
+        let t = 1.2 + f64::from(i) * 0.5;
+        click_text(&mut app, &ctx, t, "Введите пароль");
+        let entered = frame(&mut app, &ctx, t + 0.1, input(sample));
+        assert!(has_text(&entered, "•") && !has_text(&entered, sample));
+    }
+    click_text(&mut app, &ctx, 2., "Включить блокировку");
+    assert!(app.dialog.is_none());
+    // A failed attempt to disable the timer is not an unlock attempt.
+    click_text(&mut app, &ctx, 3., "Безопасность…");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ReadSecurityOverview { .. })
+    ));
+    click_text(&mut app, &ctx, 3.4, "Блокировка окна…");
+    frame(&mut app, &ctx, 3.5, vec![]);
+    click_text(&mut app, &ctx, 4., "Введите пароль");
+    frame(&mut app, &ctx, 4.1, input("synthetic-disable-1725"));
+    click_text(&mut app, &ctx, 4.5, "Отключить блокировку");
+    assert!(has_text(
+        &frame(&mut app, &ctx, 4.6, vec![]),
+        "Неверный пароль"
+    ));
+    frame(&mut app, &ctx, 5., plain_key(Key::Escape));
+    assert!(app.dialog.is_none());
+    let home = frame(
+        &mut app,
+        &ctx,
+        60.,
+        vec![egui::Event::PointerMoved(Pos2::new(73., 91.))],
+    );
+    assert!(has_text(&home, "QA target"));
+    events
+        .send(Event::Snapshot(app.ws.snapshot.clone()))
+        .unwrap();
+    assert!(has_text(&frame(&mut app, &ctx, 119.9, vec![]), "QA target"));
+    let mut stale = input(sample);
+    stale.extend(chord());
+    let locked = frame(&mut app, &ctx, 120., stale);
+    assert!(has_text(&locked, "PTSR заблокирован"));
+    let title = label(&locked, "PTSR заблокирован");
+    let panel = rgb(app.ws.snapshot.settings.theme.palette().panel);
+    assert!(
+        locked.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.fill == panel && r.rect.contains(title)
+                && r.rect.contains(Pos2::new(1099., 719.)) && s.clip_rect.contains(title)
+        )),
+        "lock screen missing theme background"
+    );
+    assert!(!has_text(&locked, "Неверный пароль"), "stale disable error");
+    assert!(!has_text(&locked, "QA target") && !has_text(&locked, "•"));
+    let mut escape = plain_key(Key::Escape);
+    escape.extend(chord());
+    assert!(has_text(
+        &frame(&mut app, &ctx, 121., escape),
+        "PTSR заблокирован"
+    ));
+    for (time, text) in [(122., "synthetic-wrong-1700"), (130., sample)] {
+        click_text(&mut app, &ctx, time, "Введите пароль");
+        let masked = frame(&mut app, &ctx, time + 0.1, input(text));
+        assert!(has_text(&masked, "•") && !has_text(&masked, text));
+        let button = label(&masked, "Разблокировать");
+        frame(
+            &mut app,
+            &ctx,
+            time + 0.15,
+            vec![egui::Event::PointerMoved(button)],
+        );
+        let mut submit = click(button);
+        submit.extend(chord());
+        let release = frame(&mut app, &ctx, time + 0.2, submit);
+        assert!(!has_text(&release, "QA target"));
+        let next = frame(&mut app, &ctx, time + 0.3, vec![]);
+        assert_eq!(has_text(&next, "QA target"), text == sample);
+        assert_eq!(has_text(&next, "Неверный пароль"), text != sample);
+        assert!(commands.try_recv().is_err());
+    }
+    frame(&mut app, &ctx, 131., chord());
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenLocal { .. })));
+    assert!(has_text(
+        &frame(&mut app, &ctx, 192., vec![]),
+        "PTSR заблокирован"
+    ));
+}
+
+#[test]
 fn security_timer_uses_current_settings_even_while_loading() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
@@ -325,6 +433,67 @@ fn security_ssh_paste_switch_applies_to_the_open_terminal() {
 }
 
 #[test]
+fn security_storage_does_not_infer_unlock_from_overview() {
+    for lang in [Language::Ru, Language::En] {
+        let (mut app, _events, commands) = fixture();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, 0., vec![]);
+        click_text(&mut app, &ctx, 0.3, "Безопасность…");
+        app.ws.snapshot.settings.language = lang;
+        let Command::ReadSecurityOverview { request } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        let expected = if cfg!(windows) {
+            lang.text(
+                "Защита: Windows DPAPI. Доступ не проверялся.",
+                "Protection: Windows DPAPI. Access not checked.",
+            )
+        } else if cfg!(target_os = "linux") {
+            lang.text(
+                "Защита: Secret Service. Доступ не проверялся.",
+                "Protection: Secret Service. Access not checked.",
+            )
+        } else {
+            lang.text(
+                "Хранилище недоступно. Пароли не сохраняются.",
+                "Storage unavailable. Passwords are not saved.",
+            )
+        };
+        for (i, reply) in [None, Some(None), Some(Some(0))].into_iter().enumerate() {
+            if let Some(drafts_used) = reply {
+                app.ws.load_security();
+                let Command::ReadSecurityOverview { request: next } = commands.try_recv().unwrap()
+                else {
+                    panic!()
+                };
+                assert_ne!(request, next);
+                app.ws.event(Event::SecurityOverview {
+                    request: next,
+                    overview: Some(ptsr_model::SecurityOverview {
+                        ssh_pins: 0,
+                        rdp_pins: 0,
+                        drives: Default::default(),
+                        to_remote: 0,
+                        to_local: 0,
+                        drafts_used,
+                    }),
+                });
+            }
+            let time = 1. + i as f64;
+            frame(&mut app, &ctx, time, vec![]);
+            let out = frame(&mut app, &ctx, time + 0.1, vec![]);
+            label(&out, expected);
+            #[cfg(target_os = "linux")]
+            assert!(!inspect(&out).0.iter().any(|(text, _)| {
+                text == "Хранилище недоступно. Пароли не сохраняются."
+                    || text == "Storage unavailable. Passwords are not saved."
+            }));
+            assert!(commands.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
 fn security_overview_waits_for_a_fresh_reply() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
@@ -440,6 +609,47 @@ fn security_revoke_requires_the_same_profiles_even_with_equal_counts() {
     let refused = frame(&mut app, &ctx, 1.7, vec![]);
     assert!(has_text(&refused, "Профили изменились"));
     assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn protected_draft_confirmation_fits_a_compact_window() {
+    let size = Vec2::new(433.0, 280.0);
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    let path = "C:/Documents/Локальные копии/Протоколы/Восстановление/2026/Мой текстовый файл.txt";
+    for lang in [Language::Ru, Language::En] {
+        let (mut app, _events, commands) = fixture();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, 0.0, vec![]);
+        app.ws.snapshot.settings.language = lang;
+        app.dialog = Some(Dialog::ConfirmDraft {
+            name: "draft-123456.dpapi".into(),
+            destination: path.into(),
+        });
+        for step in 1..5 {
+            frame_at(&mut app, &ctx, f64::from(step) / 10.0, vec![], size);
+        }
+        let shown = frame_at(&mut app, &ctx, 0.5, vec![], size);
+        for text in [
+            lang.text(
+                "Новый файл будет содержать открытый текст. Защищённая копия останется в профиле.",
+                "The new file will contain plaintext. The protected copy will remain in the profile.",
+            ),
+            path,
+            lang.text("Сохранить открытый текст", "Save plaintext"),
+            lang.text("Отмена", "Cancel"),
+        ] {
+            assert!(shown.shapes.iter().any(|s| {
+                let Shape::Text(t) = &s.shape else {
+                    return false;
+                };
+                let rect = Rect::from_min_size(t.pos, t.galley.size());
+                t.galley.job.text == text
+                    && !t.galley.elided
+                    && s.clip_rect.intersect(screen).contains_rect(rect)
+            }), "clipped or missing: {text}");
+        }
+        assert!(commands.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -8713,4 +8923,2996 @@ fn comparison_batch_bytes(lang: Language) {
         assert!(fill(&mut bounded));
     }
     drain();
+}
+
+#[test]
+fn compact_center_snapshot() {
+    for lang in [Language::En, Language::Ru] {
+        let (mut app, events, commands) = fixture();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        frame(&mut app, &ctx, 0., vec![]);
+        app.ws.snapshot.settings.language = lang;
+        let title = lang.text("Безопасность…", "Security…");
+        let close = lang.text("Закрыть", "Close");
+        click_text(&mut app, &ctx, 0.3, title);
+        let read = || match commands.try_recv().unwrap() {
+            Command::ReadSecurityOverview { request } => request,
+            _ => panic!(),
+        };
+        let first = read();
+        click_text(&mut app, &ctx, 0.6, close);
+        click_text(&mut app, &ctx, 0.9, title);
+        let second = read();
+        assert_ne!(first, second);
+        let mut updated = app.ws.snapshot.clone();
+        updated.settings.draft_idle_minutes = Some(5);
+        updated.settings.time_login_prompts = true;
+        events.send(Event::Snapshot(updated.clone())).unwrap();
+        events
+            .send(Event::SecurityOverview {
+                request: first,
+                overview: None,
+            })
+            .unwrap();
+        let pending = frame(&mut app, &ctx, 1.1, vec![]);
+        assert!(has_text(
+            &pending,
+            lang.text("Чтение сводки…", "Reading overview…")
+        ));
+        let active = lang.text(
+            "Очистка ввода: 5 мин после последней правки",
+            "Clear input: 5 min after the last edit",
+        );
+        assert!(has_text(&pending, active));
+        events
+            .send(Event::SecurityOverview {
+                request: second,
+                overview: None,
+            })
+            .unwrap();
+        let size = Vec2::new(433., 280.);
+        let bounds = Rect::from_min_size(Pos2::ZERO, size);
+        let timer = lang.text("Настроить таймер…", "Configure timer…");
+        for (i, t) in [1.2, 1.3, 1.4].into_iter().enumerate() {
+            let out = frame_at(&mut app, &ctx, t, vec![], size);
+            assert!(copies(&out).is_empty());
+            let mut seen = Vec::new();
+            for name in [timer, close, lang.text("Обновить", "Refresh")] {
+                let mut status = "absent";
+                for item in &out.shapes {
+                    if let Shape::Text(text) = &item.shape
+                        && text.galley.job.text == name
+                    {
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        status = if item.clip_rect.intersect(bounds).contains_rect(rect) {
+                            "visible"
+                        } else {
+                            "clipped"
+                        };
+                    }
+                }
+                seen.push(status);
+            }
+            assert_eq!(seen[1], "visible", "close clipped after shrink");
+            assert_eq!(seen[0], "visible");
+            if i > 0 {
+                assert_eq!(out.platform_output.num_completed_passes, 1);
+            }
+        }
+        let wide = frame(&mut app, &ctx, 1.6, vec![]);
+        let settled = frame(&mut app, &ctx, 1.7, vec![]);
+        for view in [&wide, &settled] {
+            assert!(copies(view).is_empty());
+        }
+        assert!(has_text(&settled, active));
+        assert!(has_text(
+            &settled,
+            lang.text("Сводка недоступна.", "Overview unavailable.")
+        ));
+        click_text(&mut app, &ctx, 2., timer);
+        click_text(&mut app, &ctx, 2.3, lang.text("Отмена", "Cancel"));
+        assert_eq!(app.ws.snapshot, updated);
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn compact_center_access_and_scroll() {
+    use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+    let small = Vec2::new(433., 280.);
+    let button = |out: &FullOutput, name: &str| {
+        let mut found = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name));
+        let (id, node) = found.next().unwrap_or_else(|| panic!("no button: {name}"));
+        assert!(
+            found.next().is_none() && !node.is_disabled() && node.supports_action(Action::Click)
+        );
+        let r = node.bounds().unwrap();
+        (
+            *id,
+            Rect::from_min_max(
+                Pos2::new(r.x0 as f32, r.y0 as f32),
+                Pos2::new(r.x1 as f32, r.y1 as f32),
+            ),
+        )
+    };
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for lang in [Language::En, Language::Ru] {
+        let (mut app, events, commands) = fixture();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        frame(&mut app, &ctx, 0., vec![]);
+        app.ws.snapshot.settings.language = lang;
+        let close = lang.text("Закрыть", "Close");
+        let refresh = lang.text("Обновить", "Refresh");
+        click_text(&mut app, &ctx, 0.3, lang.text("Безопасность…", "Security…"));
+        let read = || match commands.try_recv().unwrap() {
+            Command::ReadSecurityOverview { request } => request,
+            _ => panic!(),
+        };
+        let first = read();
+        let out = frame(&mut app, &ctx, 0.6, vec![]);
+        let (_, wide) = button(&out, close);
+        let pos = wide.center();
+        frame(&mut app, &ctx, 0.7, vec![egui::Event::PointerMoved(pos)]);
+        frame(&mut app, &ctx, 0.8, vec![press(pos, true)]);
+        events
+            .send(Event::SecurityOverview {
+                request: first,
+                overview: None,
+            })
+            .unwrap();
+        let shrunk = frame_at(&mut app, &ctx, 0.9, vec![], small);
+        let screen = Rect::from_min_size(Pos2::ZERO, small);
+        let (_, r) = button(&shrunk, close);
+        assert!(screen.contains_rect(r), "held close offscreen: {r:?}");
+        assert!(!r.contains(pos));
+        let mut time = 1.;
+        let mut step = |app: &mut PtsrApp, events| {
+            time += 0.08;
+            frame_at(app, &ctx, time, events, small)
+        };
+        let released = step(&mut app, vec![press(pos, false)]);
+        assert_eq!(button(&released, close).1, r);
+        assert!(matches!(app.dialog, Some(Dialog::Security(_))) && commands.try_recv().is_err());
+        let visible = |out: &FullOutput| {
+            out.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.job.text==refresh && !t.galley.elided && s.clip_rect.intersect(screen).contains_rect(Rect::from_min_size(t.pos,t.galley.size()))))
+        };
+        assert!(!visible(&released));
+        let mut view = released;
+        for _ in 0..15 {
+            view = step(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(Pos2::new(190., 110.)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0., -4.),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            if visible(&view) {
+                break;
+            }
+        }
+        assert!(visible(&view), "refresh unreachable");
+        for _ in 0..10 {
+            view = step(&mut app, vec![]);
+        }
+        assert!(visible(&view));
+        let (_, area) = button(&view, refresh);
+        assert!(screen.contains_rect(area));
+        let at = area.center();
+        step(&mut app, vec![egui::Event::PointerMoved(at)]);
+        step(&mut app, vec![press(at, true)]);
+        step(&mut app, vec![press(at, false)]);
+        let second = read();
+        assert_ne!(first, second);
+        assert!(commands.try_recv().is_err());
+        events
+            .send(Event::SecurityOverview {
+                request: first,
+                overview: None,
+            })
+            .unwrap();
+        let last = step(&mut app, vec![]);
+        let (target_node, area) = button(&last, close);
+        assert!(screen.contains_rect(area));
+        step(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node,
+                data: None,
+            })],
+        );
+        assert!(app.dialog.is_none(), "AccessKit close");
+        events
+            .send(Event::SecurityOverview {
+                request: second,
+                overview: None,
+            })
+            .unwrap();
+        step(&mut app, vec![]);
+        assert!(app.dialog.is_none() && commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn compact_center_release_frame() {
+    use egui::accesskit::Role;
+    let rect = |out: &FullOutput, name: &str| {
+        let mut nodes = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name));
+        let (id, node) = nodes.next().unwrap();
+        assert!(nodes.next().is_none() && !node.is_disabled());
+        let r = node.bounds().unwrap();
+        (
+            *id,
+            Rect::from_min_max(
+                Pos2::new(r.x0 as f32, r.y0 as f32),
+                Pos2::new(r.x1 as f32, r.y1 as f32),
+            ),
+        )
+    };
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for lang in [Language::En, Language::Ru] {
+        for (width, height, key) in [(800., 720., Key::Enter), (433., 280., Key::Space)] {
+            for mouse in [false, true] {
+                let (mut app, events, commands) = fixture();
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                frame(&mut app, &ctx, 0., vec![]);
+                app.ws.snapshot.settings.language = lang;
+                let close = lang.text("Закрыть", "Close");
+                let small = Vec2::new(width, height);
+                click_text(&mut app, &ctx, 0.3, lang.text("Безопасность…", "Security…"));
+                let Command::ReadSecurityOverview { request } = commands.try_recv().unwrap() else {
+                    panic!()
+                };
+                let (_, wide) = rect(&frame(&mut app, &ctx, 0.6, vec![]), close);
+                let pos = wide.center();
+                frame(
+                    &mut app,
+                    &ctx,
+                    0.7,
+                    vec![egui::Event::PointerMoved(pos), press(pos, true)],
+                );
+                events
+                    .send(Event::SecurityOverview {
+                        request,
+                        overview: None,
+                    })
+                    .unwrap();
+                let screen = Rect::from_min_size(Pos2::ZERO, small);
+                let out = frame_at(&mut app, &ctx, 0.8, vec![press(pos, false)], small);
+                assert!(
+                    matches!(app.dialog, Some(Dialog::Security(_))),
+                    "closed on resize and release {width}"
+                );
+                let (id, button) = rect(&out, close);
+                assert!(screen.contains_rect(button) && !button.contains(pos));
+                let mut time = 0.9;
+                let mut step = |app: &mut PtsrApp, events| {
+                    time += 0.06;
+                    frame_at(app, &ctx, time, events, small)
+                };
+                if mouse {
+                    let pos = button.center();
+                    assert!(!button.contains(Pos2::new(280., 210.)));
+                    step(
+                        &mut app,
+                        vec![egui::Event::PointerMoved(pos), press(pos, true)],
+                    );
+                    step(
+                        &mut app,
+                        vec![
+                            press(pos, false),
+                            egui::Event::PointerMoved(Pos2::new(280., 210.)),
+                        ],
+                    );
+                    assert!(app.dialog.is_none(), "valid release then move");
+                    assert!(commands.try_recv().is_err());
+                    continue;
+                }
+                let mut focused = false;
+                for _ in 0..20 {
+                    step(&mut app, plain_key(Key::Tab));
+                    let mut up = plain_key(Key::Tab);
+                    if let egui::Event::Key { pressed, .. } = &mut up[0] {
+                        *pressed = false;
+                    }
+                    let view = step(&mut app, up);
+                    if view
+                        .platform_output
+                        .accesskit_update
+                        .as_ref()
+                        .unwrap()
+                        .focus
+                        == id
+                    {
+                        assert_eq!(rect(&view, close).0, id);
+                        focused = true;
+                        break;
+                    }
+                }
+                assert!(focused, "keyboard did not reach Close");
+                step(&mut app, plain_key(key));
+                assert!(app.dialog.is_none(), "keyboard close");
+                assert!(commands.try_recv().is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_center_refresh_tracks_visible_release() {
+    use crate::state::SecurityState;
+    use egui::accesskit::Role;
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for lang in [Language::En, Language::Ru] {
+        let (mut app, events, commands) = fixture();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        frame(&mut app, &ctx, 0., vec![]);
+        app.ws.snapshot.settings.language = lang;
+        app.ws.snapshot.settings.draft_idle_minutes = None;
+        let title = lang.text("Безопасность…", "Security…");
+        let refresh = lang.text("Обновить", "Refresh");
+        let rect = |view: &FullOutput| {
+            let mut nodes = view
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(refresh));
+            let (_, n) = nodes.next().unwrap();
+            assert!(nodes.next().is_none() && !n.is_disabled());
+            let r = n.bounds().unwrap();
+            let area = Rect::from_min_max(
+                Pos2::new(r.x0 as f32, r.y0 as f32),
+                Pos2::new(r.x1 as f32, r.y1 as f32),
+            );
+            assert!(view.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.job.text==refresh && !t.galley.elided && s.clip_rect.contains_rect(Rect::from_min_size(t.pos,t.galley.size())))));
+            area
+        };
+        let read = || match commands.try_recv().unwrap() {
+            Command::ReadSecurityOverview { request } => request,
+            _ => panic!(),
+        };
+        click_text(&mut app, &ctx, 0.3, title);
+        let old = read();
+        click_text(&mut app, &ctx, 0.6, lang.text("Закрыть", "Close"));
+        click_text(&mut app, &ctx, 0.9, title);
+        let now = read();
+        assert_ne!(old, now);
+        let reply = |request| {
+            events
+                .send(Event::SecurityOverview {
+                    request,
+                    overview: None,
+                })
+                .unwrap()
+        };
+        reply(now);
+        frame(&mut app, &ctx, 1.1, vec![]);
+        let at = rect(&frame(&mut app, &ctx, 1.2, vec![])).center();
+        frame(
+            &mut app,
+            &ctx,
+            1.3,
+            vec![egui::Event::PointerMoved(at), press(at, true)],
+        );
+        let mut snapshot = app.ws.snapshot.clone();
+        snapshot.settings.draft_idle_minutes = Some(5);
+        events.send(Event::Snapshot(snapshot)).unwrap();
+        let next = rect(&frame(&mut app, &ctx, 1.4, vec![press(at, false)]));
+        assert!(!next.contains(at));
+        assert!(
+            commands.try_recv().is_err() && matches!(app.ws.security, SecurityState::Unavailable),
+            "refresh moved before release"
+        );
+        let pos = rect(&frame(&mut app, &ctx, 1.5, vec![])).center();
+        frame(
+            &mut app,
+            &ctx,
+            1.6,
+            vec![egui::Event::PointerMoved(pos), press(pos, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            1.7,
+            vec![press(pos, false), egui::Event::PointerMoved(at)],
+        );
+        let fresh = read();
+        assert!(fresh != now && fresh != old);
+        reply(old);
+        let waiting = frame(&mut app, &ctx, 1.8, vec![]);
+        assert!(matches!(app.ws.security,SecurityState::Loading(id) if id==fresh));
+        assert!(
+            has_text(&waiting, lang.text("Чтение сводки…", "Reading overview…"))
+                && !has_text(&waiting, refresh)
+        );
+        reply(fresh);
+        let done = frame(&mut app, &ctx, 1.9, vec![]);
+        assert!(
+            matches!(app.ws.security, SecurityState::Unavailable) && commands.try_recv().is_err()
+        );
+        assert!(has_text(
+            &done,
+            lang.text(
+                "Сводка недоступна. Повторите запрос.",
+                "Overview unavailable. Try again."
+            )
+        ));
+    }
+}
+
+#[test]
+fn compact_center_navigation_tracks_release_and_retries_busy() {
+    use egui::accesskit::Role;
+    use ptsr_model::command_queue::{self, Delivery};
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for lang in [Language::En, Language::Ru] {
+        for (slot, label) in [
+            lang.text("Ключи серверов SSH", "SSH host keys"),
+            lang.text("Сертификаты RDP", "RDP certificates"),
+            lang.text("Черновики", "Drafts"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (tx, queue) = command_queue::channel(1);
+            let (events, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.ws.snapshot.settings.language = lang;
+            app.ws.snapshot.settings.draft_idle_minutes = None;
+            let rect = |view: &FullOutput| {
+                let mut nodes = view
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(label));
+                let (_, n) = nodes.next().unwrap();
+                assert!(nodes.next().is_none() && !n.is_disabled());
+                let r = n.bounds().unwrap();
+                assert!(view.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text==label && !t.galley.elided && s.clip_rect.contains_rect(Rect::from_min_size(t.pos,t.galley.size())))));
+                Rect::from_min_max(
+                    Pos2::new(r.x0 as f32, r.y0 as f32),
+                    Pos2::new(r.x1 as f32, r.y1 as f32),
+                )
+            };
+            let marker = |app: &mut PtsrApp| app.ws.send(Command::AddFolder("barrier".into()));
+            let drain = || {
+                assert!(
+                    matches!(queue.recv(),Delivery::Command(Command::AddFolder(s)) if s=="barrier")
+                )
+            };
+            events
+                .send(Event::Snapshot(app.ws.snapshot.clone()))
+                .unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            click_text(&mut app, &ctx, 0.3, lang.text("Безопасность…", "Security…"));
+            assert!(!marker(&mut app));
+            let Delivery::Command(Command::ReadSecurityOverview { request }) = queue.recv() else {
+                panic!()
+            };
+
+            events
+                .send(Event::SecurityOverview {
+                    request,
+                    overview: None,
+                })
+                .unwrap();
+            frame(&mut app, &ctx, 0.5, vec![]);
+            let at = rect(&frame(&mut app, &ctx, 0.6, vec![])).center();
+            frame(
+                &mut app,
+                &ctx,
+                0.7,
+                vec![egui::Event::PointerMoved(at), press(at, true)],
+            );
+            let mut snapshot = app.ws.snapshot.clone();
+            snapshot.settings.draft_idle_minutes = Some(5);
+            events.send(Event::Snapshot(snapshot)).unwrap();
+            let moved = rect(&frame(&mut app, &ctx, 0.8, vec![press(at, false)]));
+            assert!(!moved.contains(at));
+            assert!(marker(&mut app), "moved navigation accepted: {slot}");
+            assert!(matches!(app.dialog, Some(Dialog::Security(_))));
+            let click = |app: &mut PtsrApp, time: f64| {
+                let pos = rect(&frame(app, &ctx, time, vec![])).center();
+                frame(
+                    app,
+                    &ctx,
+                    time + 0.1,
+                    vec![egui::Event::PointerMoved(pos), press(pos, true)],
+                );
+                frame(
+                    app,
+                    &ctx,
+                    time + 0.2,
+                    vec![press(pos, false), egui::Event::PointerMoved(at)],
+                );
+            };
+            events.send(Event::Notice("navigation".into())).unwrap();
+            click(&mut app, 1.0);
+            assert!(matches!(&app.dialog, Some(Dialog::Security(f)) if f.read_busy));
+            assert_eq!(app.ws.notice, "navigation");
+            drain();
+            frame(&mut app, &ctx, 1.4, vec![]);
+            assert!(marker(&mut app));
+            drain();
+            click(&mut app, 1.6);
+            assert_eq!(app.ws.notice, "navigation");
+            assert!(!marker(&mut app));
+            let Delivery::Command(cmd) = queue.recv() else {
+                panic!()
+            };
+            assert!(matches!(
+                (slot, cmd),
+                (0, Command::ListSshPins) | (1, Command::ListRdpPins) | (2, Command::ListDrafts)
+            ));
+            assert!(match &app.dialog {
+                Some(Dialog::Trust(form)) => slot < 2 && form.ssh == (slot == 0),
+                Some(Dialog::Drafts) => slot == 2,
+                _ => false,
+            });
+            frame(&mut app, &ctx, 2., vec![]);
+            assert!(marker(&mut app));
+            drain();
+        }
+    }
+}
+
+#[test]
+fn compact_center_busy_is_visible_outside_scroll_and_clears_on_retry() {
+    use crate::state::{DraftList, SecurityState};
+    use ptsr_model::command_queue::{self, Delivery};
+    let small = Vec2::new(433., 280.);
+    let screen = Rect::from_min_size(Pos2::ZERO, small);
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for lang in [Language::En, Language::Ru] {
+        let close = lang.text("Закрыть", "Close");
+        let busy = lang.text(
+            "Служба занята. Повторите действие.",
+            "Backend busy. Try again.",
+        );
+        for (slot, label) in [
+            lang.text("Ключи серверов SSH", "SSH host keys"),
+            lang.text("Сертификаты RDP", "RDP certificates"),
+            lang.text("Черновики", "Drafts"),
+            lang.text("Обновить", "Refresh"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.ws.snapshot.settings.language = lang;
+            send.send(Event::Snapshot(app.ws.snapshot.clone())).unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            click_text(&mut app, &ctx, 0.3, lang.text("Безопасность…", "Security…"));
+            let Delivery::Command(Command::ReadSecurityOverview { request }) = q.recv() else {
+                panic!()
+            };
+            send.send(Event::SecurityOverview {
+                request,
+                overview: None,
+            })
+            .unwrap();
+            let mut time = 0.6;
+            let mut step = |app: &mut PtsrApp, e| {
+                time += 0.08;
+                frame_at(app, &ctx, time, e, small)
+            };
+            let text = |v: &FullOutput, name: &str| {
+                v.shapes.iter().find_map(|s| {
+                    let Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    (t.galley.job.text == name
+                        && !t.galley.elided
+                        && s.clip_rect.intersect(screen).contains_rect(r))
+                    .then_some(r)
+                })
+            };
+            let footer = |v: &FullOutput| {
+                let row = text(v, close).unwrap();
+                v.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.job.text==busy && !t.galley.elided && {let r=Rect::from_min_size(t.pos,t.galley.size());r.left()>row.right() && (r.center().y-row.center().y).abs()<6. && s.clip_rect.intersect(screen).contains_rect(r)}))
+            };
+            let scroll=|app:&mut PtsrApp,dy,step:&mut dyn FnMut(&mut PtsrApp,Vec<egui::Event>)->FullOutput|{for _ in 0..8{step(app,vec![egui::Event::PointerMoved(Pos2::new(190.,110.)),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Line,delta:Vec2::new(0.,dy),phase:egui::TouchPhase::Move,modifiers:egui::Modifiers::NONE}]);}for _ in 0..8{step(app,vec![]);}step(app,vec![])};
+            let mut v = scroll(&mut app, -4., &mut step);
+            assert!(!footer(&v));
+            send.send(Event::Notice("other operation".into())).unwrap();
+            assert!(app.ws.send(Command::AddFolder("barrier".into())));
+            let click=|app:&mut PtsrApp,v:&FullOutput,step:&mut dyn FnMut(&mut PtsrApp,Vec<egui::Event>)->FullOutput|{let at=text(v,label).unwrap_or_else(||panic!("not visible: {label}")).center();step(app,vec![egui::Event::PointerMoved(at)]);step(app,vec![press(at,true)]);step(app,vec![press(at,false)])};
+            let rejected = click(&mut app, &v, &mut step);
+            assert_eq!(app.ws.notice, "other operation");
+            assert!(matches!(app.dialog, Some(Dialog::Security(_))));
+            assert!(
+                matches!(app.ws.security, SecurityState::Unavailable)
+                    && !matches!(app.ws.drafts, DraftList::Loading)
+            );
+            assert!(footer(&rejected), "missing modal busy: {slot}");
+            assert!(matches!(q.recv(),Delivery::Command(Command::AddFolder(x)) if x=="barrier"));
+
+            let top = scroll(&mut app, 4., &mut step);
+            assert!(footer(&top) && text(&top, label).is_none());
+            v = scroll(&mut app, -4., &mut step);
+            assert!(footer(&v));
+            assert!(app.ws.send(Command::ListRdpPins));
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListRdpPins)));
+            let retried = click(&mut app, &v, &mut step);
+            assert!(!footer(&retried));
+            assert_eq!(app.ws.notice, "other operation");
+            assert!(!app.ws.send(Command::ListRdpPins));
+            let Delivery::Command(cmd) = q.recv() else {
+                panic!()
+            };
+            match (slot, cmd) {
+                (0, Command::ListSshPins) | (1, Command::ListRdpPins) => {
+                    assert!(matches!(&app.dialog,Some(Dialog::Trust(form)) if form.ssh==(slot==0)))
+                }
+                (2, Command::ListDrafts) => assert!(matches!(app.dialog, Some(Dialog::Drafts))),
+                (3, Command::ReadSecurityOverview { request: second }) => assert!(
+                    request != second
+                        && matches!(app.ws.security,SecurityState::Loading(id) if id==second)
+                ),
+                _ => panic!("wrong retry"),
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_center_first_busy_is_scoped_to_one_opening() {
+    use crate::state::SecurityState;
+    use ptsr_model::command_queue::{self, Delivery};
+    for lang in [Language::En, Language::Ru] {
+        let title = lang.text("Безопасность…", "Security…");
+        let busy = lang.text(
+            "Служба занята. Повторите действие.",
+            "Backend busy. Try again.",
+        );
+        let close = lang.text("Закрыть", "Close");
+        let small = Vec2::new(433., 280.);
+        let in_modal = |v: &FullOutput| {
+            let rect = |name: &str| {
+                v.shapes.iter().find_map(|s| {
+                    let Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    (t.galley.job.text == name
+                        && !t.galley.elided
+                        && s.clip_rect
+                            .intersect(Rect::from_min_size(Pos2::ZERO, small))
+                            .contains_rect(r))
+                    .then_some(r)
+                })
+            };
+            let button = rect(close).expect("close visible");
+            rect(busy).is_some_and(|r| {
+                r.left() > button.right() && (r.center().y - button.center().y).abs() < 6.
+            })
+        };
+        for disconnect in [true, false] {
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.ws.snapshot.settings.language = lang;
+            send.send(Event::Snapshot(app.ws.snapshot.clone())).unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            send.send(Event::Notice("other operation".into())).unwrap();
+            assert!(app.ws.send(Command::AddFolder("opening".into())));
+            click_text(&mut app, &ctx, 0.3, title);
+            assert!(matches!(q.recv(),Delivery::Command(Command::AddFolder(s)) if s=="opening"));
+            assert_eq!(app.ws.notice, "other operation");
+            assert!(matches!(app.ws.security, SecurityState::Unavailable));
+
+            let compact = frame_at(&mut app, &ctx, 0.6, vec![], small);
+            assert!(in_modal(&compact), "first opening lacks busy feedback");
+            assert!(app.ws.send(Command::ListRdpPins));
+            if disconnect {
+                drop(send);
+                let lost = frame_at(&mut app, &ctx, 0.7, vec![], small);
+                assert!(app.ws.offline && app.dialog.is_none() && !has_text(&lost, busy));
+                continue;
+            }
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListRdpPins)));
+            frame(&mut app, &ctx, 0.7, vec![]);
+            click_text(&mut app, &ctx, 1., close);
+            assert!(app.dialog.is_none());
+            click_text(&mut app, &ctx, 1.4, title);
+            let SecurityState::Loading(request) = app.ws.security else {
+                panic!("reopen not loading")
+            };
+            assert!(
+                matches!(q.recv(),Delivery::Command(Command::ReadSecurityOverview{request:id}) if id==request)
+            );
+            assert!(!in_modal(&frame_at(&mut app, &ctx, 1.7, vec![], small)));
+            send.send(Event::SecurityOverview {
+                request,
+                overview: None,
+            })
+            .unwrap();
+            assert!(!in_modal(&frame_at(&mut app, &ctx, 1.8, vec![], small)));
+            assert!(matches!(app.ws.security, SecurityState::Unavailable));
+            assert!(app.ws.send(Command::ListRdpPins));
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListRdpPins)));
+        }
+    }
+}
+
+#[test]
+fn compact_center_retry_preserves_other_notices() {
+    use crate::state::SecurityState;
+    use ptsr_model::command_queue::{self, Delivery};
+    for lang in [Language::En, Language::Ru] {
+        let title = lang.text("Безопасность…", "Security…");
+        let close = lang.text("Закрыть", "Close");
+        let busy = lang.text(
+            "Служба занята. Повторите действие.",
+            "Backend busy. Try again.",
+        );
+        for (prior, later) in [
+            ("", None),
+            ("unrelated", None),
+            ("", Some("newer")),
+            ("", Some(busy)),
+        ] {
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.ws.snapshot.settings.language = lang;
+            send.send(Event::Snapshot(app.ws.snapshot.clone())).unwrap();
+            send.send(Event::Notice(prior.into())).unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            assert!(app.ws.send(Command::AddFolder("marker".into())));
+            click_text(&mut app, &ctx, 0.3, title);
+            assert!(matches!(q.recv(),Delivery::Command(Command::AddFolder(s)) if s=="marker"));
+            assert!(matches!(&app.dialog,Some(Dialog::Security(form)) if form.read_busy));
+            click_text(&mut app, &ctx, 0.7, close);
+            if let Some(message) = later {
+                send.send(Event::Notice(message.into())).unwrap();
+            }
+            frame(&mut app, &ctx, 1., vec![]);
+            click_text(&mut app, &ctx, 1.4, title);
+            let SecurityState::Loading(request) = app.ws.security else {
+                panic!("reopen not loading")
+            };
+            assert!(
+                matches!(q.recv(),Delivery::Command(Command::ReadSecurityOverview{request:id}) if id==request)
+            );
+            let expected = later.unwrap_or(prior);
+            assert_eq!(app.ws.notice, expected, "stale center busy after retry");
+            send.send(Event::SecurityOverview {
+                request,
+                overview: None,
+            })
+            .unwrap();
+            frame(&mut app, &ctx, 1.8, vec![]);
+            click_text(&mut app, &ctx, 2., close);
+            assert!(app.dialog.is_none());
+            let shot = frame(&mut app, &ctx, 2.4, vec![]);
+            assert_eq!(app.ws.notice, expected);
+            assert_eq!(has_text(&shot, busy), expected == busy);
+            if !expected.is_empty() {
+                assert!(has_text(&shot, expected));
+            }
+            assert!(app.ws.send(Command::ListRdpPins));
+            assert!(!app.ws.send(Command::ListSshPins));
+            assert_eq!(app.ws.notice, busy);
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListRdpPins)));
+        }
+    }
+}
+
+#[test]
+fn compact_center_busy_follows_language_and_ignores_old_overview() {
+    use crate::state::SecurityState;
+    use ptsr_model::command_queue::{self, Delivery};
+    let busy = |lang: Language| {
+        lang.text(
+            "Служба занята. Повторите действие.",
+            "Backend busy. Try again.",
+        )
+    };
+    for (from, to) in [(Language::En, Language::Ru), (Language::Ru, Language::En)] {
+        for ssh in [true, false] {
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            app.ws.snapshot.settings.language = from;
+            send.send(Event::Snapshot(app.ws.snapshot.clone())).unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            let title = from.text("Безопасность…", "Security…");
+            click_text(&mut app, &ctx, 0.3, title);
+            let Delivery::Command(Command::ReadSecurityOverview { request }) = q.recv() else {
+                panic!()
+            };
+            click_text(&mut app, &ctx, 0.7, from.text("Закрыть", "Close"));
+            send.send(Event::Notice("other operation".into())).unwrap();
+            assert!(app.ws.send(Command::AddFolder("held".into())));
+            click_text(&mut app, &ctx, 1.1, title);
+            let small = Vec2::new(433., 280.);
+            let first = frame_at(&mut app, &ctx, 1.4, vec![], small);
+            assert!(has_text(&first, busy(from)));
+            let mut next = app.ws.snapshot.clone();
+            next.settings.language = to;
+            send.send(Event::Snapshot(next)).unwrap();
+            let switched = frame_at(&mut app, &ctx, 1.5, vec![], small);
+            assert!(!has_text(&switched, busy(from)));
+            let visible=switched.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text==busy(to) && !t.galley.elided && s.clip_rect.intersect(Rect::from_min_size(Pos2::ZERO,small)).contains_rect(Rect::from_min_size(t.pos,t.galley.size()))));
+            assert!(visible, "translated busy clipped");
+            assert!(matches!(q.recv(),Delivery::Command(Command::AddFolder(x)) if x=="held"));
+            let label = if ssh {
+                to.text("Ключи серверов SSH", "SSH host keys")
+            } else {
+                to.text("Сертификаты RDP", "RDP certificates")
+            };
+            frame(&mut app, &ctx, 1.7, vec![]);
+            let at = crate::app::tests::label(&frame(&mut app, &ctx, 1.8, vec![]), label);
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, &ctx, 1.9, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, &ctx, 2., vec![press(true)]);
+            send.send(Event::SecurityOverview {
+                request,
+                overview: Some(ptsr_model::SecurityOverview {
+                    ssh_pins: 7,
+                    rdp_pins: 8,
+                    drives: Default::default(),
+                    to_remote: 0,
+                    to_local: 0,
+                    drafts_used: Some(1),
+                }),
+            })
+            .unwrap();
+            let release = frame(&mut app, &ctx, 2.1, vec![press(false)]);
+            assert!(
+                matches!(app.ws.security, SecurityState::Unavailable),
+                "stale overview accepted"
+            );
+            assert!(matches!(&app.dialog,Some(Dialog::Trust(form)) if form.ssh==ssh));
+            assert!(
+                !has_text(&release, busy(to)),
+                "busy retained on list transition"
+            );
+            assert!(matches!(
+                (ssh, q.recv()),
+                (true, Delivery::Command(Command::ListSshPins))
+                    | (false, Delivery::Command(Command::ListRdpPins))
+            ));
+            let list = frame(&mut app, &ctx, 2.2, vec![]);
+            assert!(!has_text(&list, busy(from)) && !has_text(&list, busy(to)));
+            assert_eq!(app.ws.notice, "other operation");
+            assert!(app.ws.send(Command::ListRdpPins));
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListRdpPins)));
+        }
+    }
+}
+
+#[test]
+fn compact_center_change_language_during_list_press() {
+    use ptsr_model::command_queue::{self, Delivery};
+    let titles = |lang: Language| {
+        [
+            lang.text("Ключи серверов SSH", "SSH host keys"),
+            lang.text("Сертификаты RDP", "RDP certificates"),
+            lang.text("Черновики", "Drafts"),
+        ]
+    };
+    let rects = |view: &FullOutput, lang| {
+        titles(lang).map(|name| {
+            view.shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    (t.galley.job.text == name && !t.galley.elided && s.clip_rect.contains_rect(r))
+                        .then_some(r)
+                })
+                .unwrap()
+        })
+    };
+    for (from, to) in [(Language::En, Language::Ru), (Language::Ru, Language::En)] {
+        for i in [0, 1] {
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let switch = |app: &PtsrApp, lang| {
+                let mut snap = app.ws.snapshot.clone();
+                snap.settings.language = lang;
+                send.send(Event::Snapshot(snap)).unwrap();
+            };
+            switch(&app, from);
+            frame(&mut app, &ctx, 0., vec![]);
+            assert!(app.ws.send(Command::ListRdpPins));
+            click_text(&mut app, &ctx, 0.3, from.text("Безопасность…", "Security…"));
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListRdpPins)));
+            let positions = |app: &mut PtsrApp, t: f64, lang| {
+                switch(app, lang);
+                frame(app, &ctx, t, vec![]);
+                rects(&frame(app, &ctx, t + 0.1, vec![]), lang)
+            };
+            let after = positions(&mut app, 0.6, to);
+            let before = positions(&mut app, 1., from);
+            let (src, dst) = if from == Language::En {
+                (i + 1, i)
+            } else {
+                (i, i + 1)
+            };
+            let overlap = before[src].intersect(after[dst]);
+            assert!(overlap.is_positive(), "no overlap {before:?} -> {after:?}");
+            let at = overlap.center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(&mut app, &ctx, 1.3, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, &ctx, 1.4, vec![press(true)]);
+            switch(&app, to);
+            let release = frame(&mut app, &ctx, 1.5, vec![press(false)]);
+            assert!(
+                matches!(app.dialog, Some(Dialog::Security(_))),
+                "list moved before release"
+            );
+            assert!(rects(&release, to)[dst].contains(at));
+            assert!(has_text(
+                &release,
+                to.text(
+                    "Служба занята. Повторите действие.",
+                    "Backend busy. Try again."
+                )
+            ));
+            assert!(app.ws.send(Command::ListRdpPins));
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListRdpPins)));
+            click_text(&mut app, &ctx, 2., titles(to)[dst]);
+            assert!(!app.ws.send(Command::ListRdpPins));
+            assert!(matches!(
+                (dst, q.recv()),
+                (0, Delivery::Command(Command::ListSshPins))
+                    | (1, Delivery::Command(Command::ListRdpPins))
+                    | (2, Delivery::Command(Command::ListDrafts))
+            ));
+        }
+    }
+}
+
+#[test]
+fn compact_center_current_overview_during_close_press() {
+    for (from, to) in [(Language::En, Language::Ru), (Language::Ru, Language::En)] {
+        let mut destination = None;
+        for ssh in [false, true] {
+            let (mut app, events, commands) = fixture();
+            let ctx = egui::Context::default();
+            frame(&mut app, &ctx, 0., vec![]);
+            let mut book = app.ws.snapshot.clone();
+            let mut p = book.profiles[0].clone();
+            p.id = "rdp-current".into();
+            p.protocol = Protocol::Rdp;
+            p.rdp_options.clipboard.to_remote = true;
+            p.rdp_options.clipboard.to_local = true;
+            book.settings.language = from;
+            book.profiles.push(p);
+            events.send(Event::Snapshot(book.clone())).unwrap();
+            frame(&mut app, &ctx, 0.1, vec![]);
+            click_text(&mut app, &ctx, 0.4, from.text("Безопасность…", "Security…"));
+            let Command::ReadSecurityOverview { request } = commands.try_recv().unwrap() else {
+                panic!("overview")
+            };
+            let pending = frame(&mut app, &ctx, 0.6, vec![]);
+            assert!(has_text(
+                &pending,
+                from.text("Чтение сводки…", "Reading overview…")
+            ));
+            let at = label(&pending, from.text("Закрыть", "Close"));
+            let edge = |pressed, pos| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(&mut app, &ctx, 0.7, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, &ctx, 0.8, vec![edge(true, at)]);
+            book.settings.language = to;
+            events.send(Event::Snapshot(book)).unwrap();
+            events
+                .send(Event::SecurityOverview {
+                    request,
+                    overview: Some(ptsr_model::SecurityOverview {
+                        ssh_pins: 7,
+                        rdp_pins: 3,
+                        drives: Default::default(),
+                        to_remote: 1,
+                        to_local: 1,
+                        drafts_used: Some(2),
+                    }),
+                })
+                .unwrap();
+            let drop_at = destination.unwrap_or(at - egui::vec2(0., 100.));
+            let released = frame(
+                &mut app,
+                &ctx,
+                0.9,
+                vec![egui::Event::PointerMoved(drop_at), edge(false, drop_at)],
+            );
+            assert!(
+                matches!(app.dialog, Some(Dialog::Security(_))),
+                "overview moved navigation"
+            );
+            let disable = to.text("Отключить обмен текстом…", "Disable text sharing…");
+            let confirm = to.text("Подтвердить отключение", "Confirm disabling");
+            let point = label(&released, disable);
+            if ssh {
+                assert_eq!(point, drop_at);
+            } else {
+                destination = Some(point);
+            }
+            for view in [released, frame(&mut app, &ctx, 1., vec![])] {
+                assert!(
+                    has_text(&view, to.text("Ключи SSH: 7", "SSH keys: 7")),
+                    "current counts"
+                );
+                assert!(!has_text(&view, confirm));
+                assert!(commands.try_recv().is_err());
+            }
+            click_text(&mut app, &ctx, 1.4, disable);
+            let ask = frame(&mut app, &ctx, 1.6, vec![]);
+            label(&ask, confirm);
+            assert!(commands.try_recv().is_err());
+            click_text(&mut app, &ctx, 2., to.text("Отмена", "Cancel"));
+            let cancelled = frame(&mut app, &ctx, 2.2, vec![]);
+            assert!(!has_text(&cancelled, confirm), "explicit cancel");
+            label(&cancelled, disable);
+            assert!(
+                app.ws
+                    .snapshot
+                    .profiles
+                    .last()
+                    .unwrap()
+                    .rdp_options
+                    .clipboard
+                    .to_remote
+            );
+            assert!(
+                app.ws
+                    .snapshot
+                    .profiles
+                    .last()
+                    .unwrap()
+                    .rdp_options
+                    .clipboard
+                    .to_local
+            );
+            assert!(commands.try_recv().is_err());
+            click_text(
+                &mut app,
+                &ctx,
+                2.6,
+                if ssh {
+                    to.text("Ключи серверов SSH", "SSH host keys")
+                } else {
+                    to.text("Сертификаты RDP", "RDP certificates")
+                },
+            );
+            assert!(matches!(
+                (ssh, commands.try_recv()),
+                (true, Ok(Command::ListSshPins)) | (false, Ok(Command::ListRdpPins))
+            ));
+            assert!(commands.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn compact_center_drive_cancel_across_language_change() {
+    for (from, to) in [(Language::En, Language::Ru), (Language::Ru, Language::En)] {
+        let mut destination = None;
+        for measure in [true, false] {
+            let (mut app, events, commands) = fixture();
+            let ctx = egui::Context::default();
+            frame(&mut app, &ctx, 0., vec![]);
+            let mut book = app.ws.snapshot.clone();
+            book.settings.language = from;
+            events.send(Event::Snapshot(book.clone())).unwrap();
+            frame(&mut app, &ctx, 0.1, vec![]);
+            click_text(&mut app, &ctx, 0.4, from.text("Безопасность…", "Security…"));
+            let Command::ReadSecurityOverview { request } = commands.try_recv().unwrap() else {
+                panic!("overview")
+            };
+            let drives = ptsr_model::DriveOverview {
+                writable: 1,
+                read_only: 2,
+                files: 3,
+                ..Default::default()
+            };
+            events
+                .send(Event::SecurityOverview {
+                    request,
+                    overview: Some(ptsr_model::SecurityOverview {
+                        ssh_pins: 7,
+                        rdp_pins: 3,
+                        drives: drives.clone(),
+                        to_remote: 0,
+                        to_local: 0,
+                        drafts_used: Some(2),
+                    }),
+                })
+                .unwrap();
+            frame(&mut app, &ctx, 0.6, vec![]);
+            let revoke = |lang: Language| {
+                lang.text(
+                    "Отозвать доступ к файлам и папкам…",
+                    "Revoke file and folder access…",
+                )
+            };
+            let confirm = |lang: Language| lang.text("Подтвердить отзыв", "Confirm revocation");
+            click_text(&mut app, &ctx, 1., revoke(from));
+            let pending = frame(&mut app, &ctx, 1.2, vec![]);
+            let at = label(&pending, from.text("Отмена", "Cancel"));
+            let before = label(&pending, confirm(from));
+            let edge = |pressed, pos| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(&mut app, &ctx, 1.3, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, &ctx, 1.4, vec![edge(true, at)]);
+            book.settings.language = to;
+            events.send(Event::Snapshot(book)).unwrap();
+            let end = destination.unwrap_or(before);
+            let released = frame(
+                &mut app,
+                &ctx,
+                1.5,
+                vec![egui::Event::PointerMoved(end), edge(false, end)],
+            );
+            let target = label(&released, confirm(to));
+            assert_ne!(before, target);
+            assert!(commands.try_recv().is_err(), "revocation without consent");
+            if measure {
+                destination = Some(target);
+                continue;
+            }
+            assert_eq!(end, target);
+            let after = frame(&mut app, &ctx, 1.6, vec![]);
+            label(&after, confirm(to));
+            assert!(commands.try_recv().is_err());
+            click_text(&mut app, &ctx, 2., to.text("Отмена", "Cancel"));
+            let cancelled = frame(&mut app, &ctx, 2.2, vec![]);
+            assert!(
+                !has_text(&cancelled, confirm(to)),
+                "cancel did not disarm drives"
+            );
+            label(&cancelled, revoke(to));
+            click_text(&mut app, &ctx, 2.6, revoke(to));
+            label(&frame(&mut app, &ctx, 2.8, vec![]), confirm(to));
+            assert!(commands.try_recv().is_err());
+            click_text(&mut app, &ctx, 3.2, confirm(to));
+            let Command::RevokeRdpDrives {
+                request: new,
+                expected,
+            } = commands.try_recv().unwrap()
+            else {
+                panic!("wrong command")
+            };
+            assert_ne!(request, new);
+            assert_eq!(
+                (expected.writable, expected.read_only, expected.files),
+                (1, 2, 3)
+            );
+            assert!(std::sync::Arc::ptr_eq(&drives.revision, &expected.revision));
+            frame(&mut app, &ctx, 3.3, vec![]);
+            assert!(commands.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn compact_center_drive_reopen_ignores_old_save() {
+    for lang in [Language::En, Language::Ru] {
+        for early in [false, true] {
+            for saved in [true, false] {
+                let (mut app, events, commands) = fixture();
+                let ctx = egui::Context::default();
+                frame(&mut app, &ctx, 0., vec![]);
+                let mut book = app.ws.snapshot.clone();
+                book.settings.language = lang;
+                events.send(Event::Snapshot(book)).unwrap();
+                frame(&mut app, &ctx, 0.1, vec![]);
+                let open = |app: &mut PtsrApp, t| {
+                    click_text(app, &ctx, t, lang.text("Безопасность…", "Security…"));
+                    let Command::ReadSecurityOverview { request } = commands.try_recv().unwrap()
+                    else {
+                        panic!("overview")
+                    };
+                    assert!(commands.try_recv().is_err());
+                    request
+                };
+                let show = |app: &mut PtsrApp, request, drives: &ptsr_model::DriveOverview, t| {
+                    events
+                        .send(Event::SecurityOverview {
+                            request,
+                            overview: Some(ptsr_model::SecurityOverview {
+                                ssh_pins: 7,
+                                rdp_pins: 3,
+                                drives: drives.clone(),
+                                to_remote: 0,
+                                to_local: 0,
+                                drafts_used: Some(2),
+                            }),
+                        })
+                        .unwrap();
+                    frame(app, &ctx, t, vec![]);
+                };
+                let saving = lang.text("Сохранение…", "Saving…");
+                let revoke = |app: &mut PtsrApp, drives: &ptsr_model::DriveOverview, t: f64| {
+                    let out = frame(app, &ctx, t, vec![]);
+                    for (caption, count) in [
+                        (
+                            lang.text("Папки с записью:", "Writable folders:"),
+                            drives.writable,
+                        ),
+                        (
+                            lang.text("Папки только для чтения:", "Read-only folders:"),
+                            drives.read_only,
+                        ),
+                        (lang.text("Отдельные файлы:", "Single files:"), drives.files),
+                    ] {
+                        label(&out, &format!("{caption} {count}"));
+                    }
+                    click_text(
+                        app,
+                        &ctx,
+                        t + 0.4,
+                        lang.text(
+                            "Отозвать доступ к файлам и папкам…",
+                            "Revoke file and folder access…",
+                        ),
+                    );
+                    assert!(commands.try_recv().is_err());
+                    click_text(
+                        app,
+                        &ctx,
+                        t + 0.8,
+                        lang.text("Подтвердить отзыв", "Confirm revocation"),
+                    );
+                    let Command::RevokeRdpDrives { request, expected } =
+                        commands.try_recv().unwrap()
+                    else {
+                        panic!("revoke")
+                    };
+                    assert_eq!(
+                        (expected.writable, expected.read_only, expected.files),
+                        (drives.writable, drives.read_only, drives.files)
+                    );
+                    assert!(
+                        std::sync::Arc::ptr_eq(&expected.revision, &drives.revision),
+                        "wrong drive revision"
+                    );
+                    label(&frame(app, &ctx, t + 1., vec![]), saving);
+                    assert!(commands.try_recv().is_err());
+                    request
+                };
+                let a = ptsr_model::DriveOverview {
+                    writable: 1,
+                    read_only: 2,
+                    files: 3,
+                    ..Default::default()
+                };
+                let b = ptsr_model::DriveOverview {
+                    writable: 3,
+                    read_only: 1,
+                    files: 2,
+                    ..Default::default()
+                };
+                assert!(!std::sync::Arc::ptr_eq(&a.revision, &b.revision));
+                let first = open(&mut app, 0.4);
+                show(&mut app, first, &a, 0.6);
+                let old = revoke(&mut app, &a, 0.8);
+                click_text(&mut app, &ctx, 2.2, lang.text("Закрыть", "Close"));
+                assert!(app.dialog.is_none() && commands.try_recv().is_err());
+                let second = open(&mut app, 2.7);
+                assert_ne!(first, second);
+                if !early {
+                    show(&mut app, second, &b, 2.9);
+                }
+                events
+                    .send(Event::RdpDrivesRevoked {
+                        request: old,
+                        saved,
+                    })
+                    .unwrap();
+                let late = frame(&mut app, &ctx, 3., vec![]);
+                if early {
+                    label(&late, lang.text("Чтение сводки…", "Reading overview…"));
+                    show(&mut app, second, &b, 3.2);
+                } else {
+                    label(
+                        &late,
+                        lang.text("Папки с записью: 3", "Writable folders: 3"),
+                    );
+                }
+                assert!(commands.try_recv().is_err());
+                let fresh = revoke(&mut app, &b, 3.4);
+                assert_ne!(fresh, old);
+                events
+                    .send(Event::RdpDrivesRevoked {
+                        request: old,
+                        saved,
+                    })
+                    .unwrap();
+                assert!(
+                    has_text(&frame(&mut app, &ctx, 4.6, vec![]), saving),
+                    "late save consumed retry"
+                );
+                events
+                    .send(Event::RdpDrivesRevoked {
+                        request: fresh,
+                        saved: !saved,
+                    })
+                    .unwrap();
+                let final_frame = frame(&mut app, &ctx, 4.8, vec![]);
+                label(
+                    &final_frame,
+                    if saved {
+                        lang.text(
+                            "Не удалось сохранить. Обновите сводку и проверьте профили.",
+                            "Could not save. Refresh the overview and check the profiles.",
+                        )
+                    } else {
+                        lang.text(
+                            "Сохранённые разрешения на файлы и папки RDP отозваны.",
+                            "Saved RDP file and folder permissions revoked.",
+                        )
+                    },
+                );
+                assert!(commands.try_recv().is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_center_drive_busy_requires_new_consent() {
+    use crate::state::SecurityState;
+    use ptsr_model::command_queue::{self, Delivery};
+    for lang in [Language::En, Language::Ru] {
+        let (tx, q) = command_queue::channel(1);
+        let (send, rx) = channel();
+        let mut app = PtsrApp::new(tx, rx);
+        let ctx = egui::Context::default();
+        app.ws.snapshot.settings.language = lang;
+        send.send(Event::Snapshot(app.ws.snapshot.clone())).unwrap();
+        frame(&mut app, &ctx, 0., vec![]);
+        let barrier = |app: &mut PtsrApp| {
+            assert!(app.ws.send(Command::ListRdpPins), "implicit retry");
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListRdpPins)));
+        };
+        let read = |app: &mut PtsrApp, t, title| {
+            click_text(app, &ctx, t, title);
+            let Delivery::Command(Command::ReadSecurityOverview { request }) = q.recv() else {
+                panic!("read")
+            };
+            request
+        };
+        let overview = |request, drives| {
+            send.send(Event::SecurityOverview {
+                request,
+                overview: Some(ptsr_model::SecurityOverview {
+                    ssh_pins: 7,
+                    rdp_pins: 3,
+                    drives,
+                    to_local: 0,
+                    to_remote: 0,
+                    drafts_used: Some(2),
+                }),
+            })
+            .unwrap()
+        };
+        let revoke = lang.text(
+            "Отозвать доступ к файлам и папкам…",
+            "Revoke file and folder access…",
+        );
+        let confirm = lang.text("Подтвердить отзыв", "Confirm revocation");
+        let refresh = lang.text("Обновить", "Refresh");
+        let a = ptsr_model::DriveOverview {
+            writable: 1,
+            read_only: 2,
+            files: 3,
+            ..Default::default()
+        };
+        let b = ptsr_model::DriveOverview {
+            writable: 3,
+            read_only: 1,
+            files: 2,
+            ..Default::default()
+        };
+        assert!(!std::sync::Arc::ptr_eq(&a.revision, &b.revision));
+        let mut req = read(&mut app, 0.3, lang.text("Безопасность…", "Security…"));
+        for start in [0.6, 2.6] {
+            overview(req, a.clone());
+            frame(&mut app, &ctx, start, vec![]);
+            click_text(&mut app, &ctx, start + 0.3, revoke);
+            assert!(app.ws.send(Command::ListSshPins));
+            click_text(&mut app, &ctx, start + 0.7, confirm);
+            assert!(
+                matches!(app.ws.security, SecurityState::Refused),
+                "busy must abandon consent"
+            );
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+            for i in 0..3 {
+                let out = frame(&mut app, &ctx, start + 1. + f64::from(i) * 0.1, vec![]);
+                label(
+                    &out,
+                    lang.text(
+                        "Не удалось сохранить. Обновите сводку и проверьте профили.",
+                        "Could not save. Refresh the overview and check the profiles.",
+                    ),
+                );
+                assert!(!has_text(&out, confirm));
+                barrier(&mut app);
+            }
+            let old = req;
+            req = read(&mut app, start + 1.6, refresh);
+            assert_ne!(old, req);
+            overview(old, a.clone());
+            label(
+                &frame(&mut app, &ctx, start + 1.8, vec![]),
+                lang.text("Чтение сводки…", "Reading overview…"),
+            );
+            barrier(&mut app);
+        }
+        overview(req, b.clone());
+        let latest = frame(&mut app, &ctx, 4.6, vec![]);
+        for text in [
+            lang.text("Папки с записью: 3", "Writable folders: 3"),
+            lang.text("Папки только для чтения: 1", "Read-only folders: 1"),
+            lang.text("Отдельные файлы: 2", "Single files: 2"),
+        ] {
+            label(&latest, text);
+        }
+        assert!(!has_text(&latest, confirm));
+        barrier(&mut app);
+        click_text(&mut app, &ctx, 5., revoke);
+        barrier(&mut app);
+        click_text(&mut app, &ctx, 5.4, confirm);
+        let Delivery::Command(Command::RevokeRdpDrives { request, expected }) = q.recv() else {
+            panic!("retry")
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&expected.revision, &b.revision),
+            "retry revision"
+        );
+        assert_eq!(
+            (expected.writable, expected.read_only, expected.files),
+            (3, 1, 2)
+        );
+        assert!(matches!(app.ws.security,SecurityState::Saving(r) if r==request));
+        send.send(Event::RdpDrivesRevoked {
+            request,
+            saved: true,
+        })
+        .unwrap();
+        label(
+            &frame(&mut app, &ctx, 5.7, vec![]),
+            lang.text(
+                "Сохранённые разрешения на файлы и папки RDP отозваны.",
+                "Saved RDP file and folder permissions revoked.",
+            ),
+        );
+        barrier(&mut app);
+    }
+}
+
+#[test]
+fn compact_center_drive_disconnect_abandons_confirmation() {
+    use crate::state::SecurityState;
+    use ptsr_model::command_queue::{self, Delivery};
+    for lang in [Language::En, Language::Ru] {
+        for admitted in [false, true] {
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            app.ws.snapshot.settings.language = lang;
+            send.send(Event::Snapshot(app.ws.snapshot.clone())).unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            let read = |app: &mut PtsrApp, t, title| {
+                click_text(app, &ctx, t, title);
+                let Delivery::Command(Command::ReadSecurityOverview { request }) = q.recv() else {
+                    panic!("read")
+                };
+                request
+            };
+            let overview = |request, drives| {
+                send.send(Event::SecurityOverview {
+                    request,
+                    overview: Some(ptsr_model::SecurityOverview {
+                        ssh_pins: 7,
+                        rdp_pins: 3,
+                        drives,
+                        to_local: 0,
+                        to_remote: 0,
+                        drafts_used: Some(2),
+                    }),
+                })
+                .unwrap()
+            };
+            let revoke = lang.text(
+                "Отозвать доступ к файлам и папкам…",
+                "Revoke file and folder access…",
+            );
+            let confirm = lang.text("Подтвердить отзыв", "Confirm revocation");
+            let refresh = lang.text("Обновить", "Refresh");
+            let a = ptsr_model::DriveOverview {
+                writable: 1,
+                read_only: 2,
+                files: 3,
+                ..Default::default()
+            };
+            let req = read(&mut app, 0.3, lang.text("Безопасность…", "Security…"));
+            overview(req, a.clone());
+            frame(&mut app, &ctx, 0.6, vec![]);
+            click_text(&mut app, &ctx, 0.9, revoke);
+            assert!(app.ws.send(Command::ListSshPins));
+            click_text(&mut app, &ctx, 1.3, confirm);
+            assert!(matches!(app.ws.security, SecurityState::Refused));
+            assert!(!app.ws.offline);
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+            let next = read(&mut app, 1.7, refresh);
+            assert_ne!(next, req);
+            overview(next, a.clone());
+            frame(&mut app, &ctx, 2., vec![]);
+            click_text(&mut app, &ctx, 2.3, revoke);
+            if admitted {
+                click_text(&mut app, &ctx, 2.7, confirm);
+                let Delivery::Command(Command::RevokeRdpDrives { request, expected }) = q.recv()
+                else {
+                    panic!("revoke")
+                };
+                assert!(std::sync::Arc::ptr_eq(&expected.revision, &a.revision));
+                assert!(matches!(app.ws.security,SecurityState::Saving(r) if r==request));
+                drop(send);
+            } else {
+                drop(q);
+                click_text(&mut app, &ctx, 2.7, confirm);
+                send.send(Event::RdpDrivesRevoked {
+                    request: req,
+                    saved: true,
+                })
+                .unwrap();
+                overview(next, a.clone());
+            }
+            for i in 0..3 {
+                let out = frame(&mut app, &ctx, 3. + f64::from(i) * 0.1, vec![]);
+                assert!(app.ws.offline && app.dialog.is_none());
+                assert!(
+                    matches!(app.ws.security, SecurityState::Unavailable),
+                    "stale operation after disconnect: admitted={admitted}"
+                );
+                label(
+                    &out,
+                    lang.text("Служба отключена.", "Backend disconnected."),
+                );
+                for text in [
+                    revoke,
+                    confirm,
+                    refresh,
+                    lang.text(
+                        "Сохранённые разрешения на файлы и папки RDP отозваны.",
+                        "Saved RDP file and folder permissions revoked.",
+                    ),
+                    lang.text(
+                        "Не удалось сохранить. Обновите сводку и проверьте профили.",
+                        "Could not save. Refresh the overview and check the profiles.",
+                    ),
+                ] {
+                    assert!(!has_text(&out, text), "stale action {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_center_text_loss_during_read_or_reconfirmation() {
+    use crate::state::SecurityState;
+    use ptsr_model::command_queue::{self, Delivery};
+    #[derive(Copy, Clone, Debug)]
+    enum Loss {
+        Read,
+        Refresh,
+        Consent,
+        Submit,
+        Pending,
+        Reply,
+    }
+    for lang in [Language::En, Language::Ru] {
+        for loss in [
+            Loss::Read,
+            Loss::Refresh,
+            Loss::Consent,
+            Loss::Submit,
+            Loss::Pending,
+            Loss::Reply,
+        ] {
+            let (mut seed, _events, _commands) = fixture();
+            seed.ws.poll();
+            let mut book = seed.ws.snapshot.clone();
+            book.settings.language = lang;
+            let mut target = book.profiles[0].clone();
+            target.protocol = Protocol::Rdp;
+            target.id = "synthetic-rdp".into();
+            target.rdp_options.clipboard.to_remote = true;
+            target.rdp_options.clipboard.to_local = false;
+            book.profiles.push(target.clone());
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            send.send(Event::Snapshot(book.clone())).unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            let revoke = lang.text("Отключить обмен текстом…", "Disable text sharing…");
+            let confirm = lang.text("Подтвердить отключение", "Confirm disabling");
+            let refresh = lang.text("Обновить", "Refresh");
+            let reading = lang.text("Чтение сводки…", "Reading overview…");
+            let read = |app: &mut PtsrApp, t, title| {
+                click_text(app, &ctx, t, title);
+                let Delivery::Command(Command::ReadSecurityOverview { request }) = q.recv() else {
+                    panic!("read")
+                };
+                assert!(matches!(app.ws.security,SecurityState::Loading(r) if r==request));
+                request
+            };
+            let overview = |request| Event::SecurityOverview {
+                request,
+                overview: Some(ptsr_model::SecurityOverview {
+                    ssh_pins: 7,
+                    rdp_pins: 3,
+                    drives: Default::default(),
+                    to_local: 0,
+                    to_remote: 1,
+                    drafts_used: None,
+                }),
+            };
+            let first = read(&mut app, 0.3, lang.text("Безопасность…", "Security…"));
+            if matches!(loss, Loss::Read) {
+                label(&frame(&mut app, &ctx, 0.5, vec![]), reading);
+                drop(send);
+            } else {
+                send.send(overview(first)).unwrap();
+                frame(&mut app, &ctx, 0.6, vec![]);
+                click_text(&mut app, &ctx, 0.9, revoke);
+                assert!(app.ws.send(Command::ListSshPins));
+                click_text(&mut app, &ctx, 1.3, confirm);
+                assert!(matches!(app.ws.security, SecurityState::Refused) && !app.ws.offline);
+                assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+                let second = read(&mut app, 1.7, refresh);
+                assert_ne!(second, first);
+                send.send(overview(first)).unwrap();
+                label(&frame(&mut app, &ctx, 1.8, vec![]), reading);
+                if matches!(loss, Loss::Refresh) {
+                    drop(send);
+                } else {
+                    send.send(overview(second)).unwrap();
+                    frame(&mut app, &ctx, 2., vec![]);
+                    click_text(&mut app, &ctx, 2.3, revoke);
+                    label(&frame(&mut app, &ctx, 2.4, vec![]), confirm);
+                    assert!(app.ws.send(Command::ListSshPins));
+                    assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+                    match loss {
+                        Loss::Consent => drop(send),
+                        Loss::Submit => {
+                            drop(q);
+                            click_text(&mut app, &ctx, 2.7, confirm);
+                            send.send(Event::RdpTextRevoked {
+                                request: first,
+                                saved: true,
+                            })
+                            .unwrap();
+                            send.send(overview(second)).unwrap();
+                        }
+                        Loss::Pending | Loss::Reply => {
+                            click_text(&mut app, &ctx, 2.7, confirm);
+                            let Delivery::Command(Command::RevokeRdpText { request, expected }) =
+                                q.recv()
+                            else {
+                                panic!("text")
+                            };
+                            assert!(expected == [target.clone()]);
+                            assert!(
+                                matches!(app.ws.security,SecurityState::Saving(r) if r==request)
+                            );
+                            if matches!(loss, Loss::Reply) {
+                                send.send(Event::RdpTextRevoked {
+                                    request,
+                                    saved: true,
+                                })
+                                .unwrap();
+                            }
+                            drop(send);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            for i in 0..3 {
+                let out = frame(&mut app, &ctx, 3. + f64::from(i) * 0.1, vec![]);
+                assert!(app.ws.offline && app.dialog.is_none());
+                assert!(
+                    matches!(app.ws.security, SecurityState::Unavailable),
+                    "stale center {loss:?}"
+                );
+                assert!(app.ws.snapshot.profiles == book.profiles);
+                label(
+                    &out,
+                    lang.text("Служба отключена.", "Backend disconnected."),
+                );
+                for text in [
+                    reading,
+                    revoke,
+                    confirm,
+                    refresh,
+                    lang.text("Сохранение…", "Saving…"),
+                    lang.text(
+                        "Обмен текстом отключён в профилях RDP.",
+                        "Text sharing disabled in saved RDP profiles.",
+                    ),
+                    lang.text(
+                        "Сводка недоступна. Повторите запрос.",
+                        "Overview unavailable. Try again.",
+                    ),
+                ] {
+                    assert!(!has_text(&out, text), "obsolete {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_center_text_reconfirm_tracks_identity_not_totals() {
+    use crate::state::SecurityState;
+    use ptsr_model::command_queue::{self, Delivery};
+    for lang in [Language::En, Language::Ru] {
+        for revert in [false, true] {
+            let (mut seed, _events, _commands) = fixture();
+            seed.ws.poll();
+            let mut book = seed.ws.snapshot.clone();
+            book.settings.language = lang;
+            let mut target = book.profiles[0].clone();
+            target.protocol = Protocol::Rdp;
+            target.id = "synthetic-rdp-A".into();
+            target.rdp_options.clipboard.to_remote = true;
+            target.rdp_options.clipboard.to_local = false;
+            book.profiles.push(target.clone());
+            let mut replacement = book.clone();
+            replacement.profiles.last_mut().unwrap().id = "synthetic-rdp-B".into();
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            send.send(Event::Snapshot(book.clone())).unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            let revoke = lang.text("Отключить обмен текстом…", "Disable text sharing…");
+            let confirm = lang.text("Подтвердить отключение", "Confirm disabling");
+            let refresh = lang.text("Обновить", "Refresh");
+            let changed = lang.text(
+                "Профили изменились. Обновите сводку.",
+                "Profiles changed. Refresh the overview.",
+            );
+            let empty = |app: &mut PtsrApp| {
+                assert!(app.ws.send(Command::ListSshPins));
+                assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+            };
+            let load = |app: &mut PtsrApp, t, title| {
+                click_text(app, &ctx, t, title);
+                let Delivery::Command(Command::ReadSecurityOverview { request }) = q.recv() else {
+                    panic!("read")
+                };
+                send.send(Event::SecurityOverview {
+                    request,
+                    overview: Some(ptsr_model::SecurityOverview {
+                        ssh_pins: 7,
+                        rdp_pins: 3,
+                        drives: Default::default(),
+                        to_local: 0,
+                        to_remote: 1,
+                        drafts_used: None,
+                    }),
+                })
+                .unwrap();
+                let out = frame(app, &ctx, t + 0.15, vec![]);
+                label(&out, revoke);
+                assert!(!has_text(&out, confirm));
+                empty(app);
+                request
+            };
+            let first = load(&mut app, 0.3, lang.text("Безопасность…", "Security…"));
+            click_text(&mut app, &ctx, 0.8, revoke);
+            assert!(app.ws.send(Command::ListSshPins));
+            click_text(&mut app, &ctx, 1.2, confirm);
+            assert!(matches!(app.ws.security, SecurityState::Refused));
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+            let second = load(&mut app, 1.6, refresh);
+            assert_ne!(first, second);
+            click_text(&mut app, &ctx, 2., revoke);
+            let ask = frame(&mut app, &ctx, 2.2, vec![]);
+            let pos = label(&ask, confirm);
+            let edge = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            frame(&mut app, &ctx, 2.3, vec![egui::Event::PointerMoved(pos)]);
+            frame(&mut app, &ctx, 2.4, vec![edge(true)]);
+            empty(&mut app);
+            send.send(Event::Snapshot(replacement.clone())).unwrap();
+            if revert {
+                send.send(Event::Snapshot(book.clone())).unwrap();
+            }
+            let current = if revert { book } else { replacement };
+            let released = frame(&mut app, &ctx, 2.5, vec![edge(false)]);
+            for out in [released, frame(&mut app, &ctx, 2.6, vec![])] {
+                assert!(has_text(&out, changed), "missing stale warning");
+                label(&out, lang.text("Профилей RDP: 1", "RDP profiles: 1"));
+                label(&out, lang.text("На сервер: 1", "To server: 1"));
+                label(&out, lang.text("С сервера: 0", "From server: 0"));
+                let mut nodes = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| {
+                        n.role() == egui::accesskit::Role::Button && n.label() == Some(confirm)
+                    });
+                assert!(nodes.next().unwrap().1.is_disabled() && nodes.next().is_none());
+                empty(&mut app);
+            }
+            assert!(
+                matches!(&app.ws.security,SecurityState::Ready{stale:true,targets,..} if targets.as_slice()==[target])
+            );
+            assert!(app.ws.snapshot.profiles == current.profiles);
+            app.ws.revoke_rdp_text();
+            empty(&mut app);
+            let third = load(&mut app, 3., refresh);
+            assert_ne!(second, third);
+            click_text(&mut app, &ctx, 3.4, revoke);
+            empty(&mut app);
+            let fresh = frame(&mut app, &ctx, 3.6, vec![]);
+            label(&fresh, confirm);
+            assert!(!has_text(&fresh, changed));
+            click_text(&mut app, &ctx, 4., confirm);
+            let Delivery::Command(Command::RevokeRdpText { request, expected }) = q.recv() else {
+                panic!("renewed")
+            };
+            assert!(expected == [current.profiles.last().unwrap().clone()]);
+            assert!(matches!(app.ws.security,SecurityState::Saving(r) if r==request));
+            empty(&mut app);
+        }
+    }
+}
+
+#[test]
+fn compact_center_text_reconfirm_tracks_direction_pairs() {
+    center_reconfirm(0..3);
+}
+#[test]
+fn compact_center_text_pending_snapshot() {
+    center_reconfirm(3..4);
+}
+#[test]
+fn compact_center_text_pending_reopened() {
+    center_reconfirm(4..6);
+}
+#[test]
+fn compact_center_text_reopen_busy() {
+    center_reconfirm(6..8);
+}
+#[test]
+fn compact_center_text_busy_loading() {
+    center_reconfirm(8..12);
+}
+#[test]
+fn compact_center_text_busy_reopen() {
+    center_reconfirm(12..20);
+}
+#[test]
+fn compact_center_text_late_confirm() {
+    center_reconfirm(20..24);
+}
+#[test]
+fn compact_center_text_late_identity() {
+    center_reconfirm(24..28);
+}
+#[test]
+fn compact_center_text_keyboard_reconsent() {
+    center_reconfirm(28..32);
+}
+#[test]
+fn compact_center_text_reverse_scroll() {
+    center_reconfirm(32..36);
+}
+#[test]
+fn compact_center_text_refocus_busy() {
+    center_reconfirm(36..40);
+}
+#[test]
+fn compact_center_text_unique_alert() {
+    center_reconfirm(40..44);
+}
+fn center_alert_bounds(
+    v: &FullOutput,
+    id: egui::accesskit::NodeId,
+    changed: &str,
+    drafts: &str,
+) -> (bool, f64) {
+    let tree = v.platform_output.accesskit_update.as_ref().unwrap();
+    let labels: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| {
+            n.role() == egui::accesskit::Role::Label
+                && (n.label() == Some(changed) || n.value() == Some(changed))
+        })
+        .collect();
+    assert_eq!(labels.len(), 1, "accessible warnings");
+    assert!(!labels[0].1.is_hidden());
+    let a = labels[0].1.bounds().unwrap();
+    let b = tree
+        .nodes
+        .iter()
+        .find(|(i, _)| *i == id)
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let d = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(drafts))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    assert!(
+        a.x1 <= b.x0 || a.x0 >= b.x1 || a.y1 <= b.y0 || a.y0 >= b.y1,
+        "overlap"
+    );
+    (a.y1 <= d.y0, b.y0 - d.y0)
+}
+fn center_reconfirm(modes: std::ops::Range<u8>) {
+    use crate::state::SecurityState;
+    use ptsr_model::command_queue::{self, Delivery};
+    for lang in [Language::En, Language::Ru] {
+        for mode in modes.clone() {
+            let revert = mode == 1;
+            let (mut seed, _events, _commands) = fixture();
+            seed.ws.poll();
+            let mut book = seed.ws.snapshot.clone();
+            book.settings.language = lang;
+            let mut target = book.profiles[0].clone();
+            target.protocol = Protocol::Rdp;
+            target.id = "synthetic-rdp-A".into();
+            target.rdp_options.clipboard.to_remote = true;
+            target.rdp_options.clipboard.to_local = false;
+            let mut other = target.clone();
+            other.id = "other-rdp".into();
+            other.rdp_options.clipboard.to_remote = false;
+            other.rdp_options.clipboard.to_local = true;
+            book.profiles.extend([target.clone(), other.clone()]);
+            let mut replacement = book.clone();
+            if mode == 2 {
+                replacement.profiles[0].name.push_str("-unrelated");
+            } else {
+                for p in replacement.profiles.iter_mut().rev().take(2) {
+                    let c = &mut p.rdp_options.clipboard;
+                    std::mem::swap(&mut c.to_remote, &mut c.to_local);
+                }
+            }
+            let (tx, q) = command_queue::channel(1);
+            let (send, rx) = channel();
+            let mut app = PtsrApp::new(tx, rx);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            send.send(Event::Snapshot(book.clone())).unwrap();
+            frame(&mut app, &ctx, 0., vec![]);
+            let revoke = lang.text("Отключить обмен текстом…", "Disable text sharing…");
+            let confirm = lang.text("Подтвердить отключение", "Confirm disabling");
+            let refresh = lang.text("Обновить", "Refresh");
+            let changed = lang.text(
+                "Профили изменились. Обновите сводку.",
+                "Profiles changed. Refresh the overview.",
+            );
+            let empty = |app: &mut PtsrApp| {
+                assert!(app.ws.send(Command::ListSshPins));
+                assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+            };
+            let load = |app: &mut PtsrApp, t, title| {
+                click_text(app, &ctx, t, title);
+                let Delivery::Command(Command::ReadSecurityOverview { request }) = q.recv() else {
+                    panic!("read")
+                };
+                send.send(Event::SecurityOverview {
+                    request,
+                    overview: Some(ptsr_model::SecurityOverview {
+                        ssh_pins: 7,
+                        rdp_pins: 3,
+                        drives: Default::default(),
+                        to_local: 1,
+                        to_remote: 1,
+                        drafts_used: None,
+                    }),
+                })
+                .unwrap();
+                let out = frame(app, &ctx, t + 0.15, vec![]);
+                label(&out, revoke);
+                assert!(!has_text(&out, confirm));
+                empty(app);
+                request
+            };
+            let first = load(&mut app, 0.3, lang.text("Безопасность…", "Security…"));
+            click_text(&mut app, &ctx, 0.8, revoke);
+            assert!(app.ws.send(Command::ListSshPins));
+            click_text(&mut app, &ctx, 1.2, confirm);
+            assert!(matches!(app.ws.security, SecurityState::Refused));
+            assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+            let second = load(&mut app, 1.6, refresh);
+            assert_ne!(first, second);
+            click_text(&mut app, &ctx, 2., revoke);
+            let ask = frame(&mut app, &ctx, 2.2, vec![]);
+            let pos = label(&ask, confirm);
+            let edge = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            frame(&mut app, &ctx, 2.3, vec![egui::Event::PointerMoved(pos)]);
+            frame(&mut app, &ctx, 2.4, vec![edge(true)]);
+            empty(&mut app);
+            if mode >= 3 {
+                frame(&mut app, &ctx, 2.5, vec![edge(false)]);
+                let Delivery::Command(Command::RevokeRdpText { request, expected }) = q.recv()
+                else {
+                    panic!("reconfirm")
+                };
+                assert!(expected == [target.clone(), other.clone()]);
+                let saving = lang.text("Сохранение…", "Saving…");
+                let done = lang.text(
+                    "Обмен текстом отключён в профилях RDP.",
+                    "Text sharing disabled in saved RDP profiles.",
+                );
+                let refused = lang.text(
+                    "Не удалось сохранить. Обновите сводку и проверьте профили.",
+                    "Could not save. Refresh the overview and check the profiles.",
+                );
+                send.send(Event::Snapshot(replacement.clone())).unwrap();
+                let pending = frame(&mut app, &ctx, 2.6, vec![]);
+                label(&pending, saving);
+                assert!(!has_text(&pending, confirm) && !has_text(&pending, done));
+                assert!(app.ws.snapshot.profiles == replacement.profiles);
+                assert!(matches!(app.ws.security,SecurityState::Saving(r) if r==request));
+                empty(&mut app);
+                if mode == 3 {
+                    send.send(Event::RdpTextRevoked {
+                        request,
+                        saved: false,
+                    })
+                    .unwrap();
+                    let reply = frame(&mut app, &ctx, 2.8, vec![]);
+                    label(&reply, refused);
+                    assert!(!has_text(&reply, done));
+                    assert!(matches!(app.ws.security, SecurityState::Refused));
+                    assert!(app.ws.snapshot.profiles == replacement.profiles);
+                    empty(&mut app);
+                    continue;
+                }
+                click_text(&mut app, &ctx, 3., lang.text("Закрыть", "Close"));
+                assert!(app.dialog.is_none());
+                empty(&mut app);
+                if mode >= 6 {
+                    assert!(app.ws.send(Command::ListSshPins));
+                    click_text(&mut app, &ctx, 3.5, lang.text("Безопасность…", "Security…"));
+                    let unavailable = lang.text(
+                        "Сводка недоступна. Повторите запрос.",
+                        "Overview unavailable. Try again.",
+                    );
+                    let check_busy = |app: &PtsrApp, out: &egui::FullOutput| {
+                        assert!(
+                            matches!(app.ws.security, SecurityState::Unavailable),
+                            "busy state replaced"
+                        );
+                        label(out, unavailable);
+                        label(out, refresh);
+                        for text in [saving, done, refused, revoke, confirm] {
+                            assert!(!has_text(out, text));
+                        }
+                    };
+                    let blocked = frame(&mut app, &ctx, 3.7, vec![]);
+                    check_busy(&app, &blocked);
+                    assert!(matches!(q.recv(), Delivery::Command(Command::ListSshPins)));
+                    if mode >= 8 {
+                        click_text(&mut app, &ctx, 4., refresh);
+                        let Delivery::Command(Command::ReadSecurityOverview { request: fresh }) =
+                            q.recv()
+                        else {
+                            panic!("missing refresh")
+                        };
+                        assert!(![first, second, request].contains(&fresh));
+                        let reading = lang.text("Чтение сводки…", "Reading overview…");
+                        let old_ssh = lang.text("Ключи SSH: 7", "SSH keys: 7");
+                        let old_rdp = lang.text("Сертификаты RDP: 3", "RDP certificates: 3");
+                        let ssh = lang.text("Ключи SSH: 13", "SSH keys: 13");
+                        let rdp = lang.text("Сертификаты RDP: 5", "RDP certificates: 5");
+                        let reply = |request, ssh_pins, rdp_pins| Event::SecurityOverview {
+                            request,
+                            overview: Some(ptsr_model::SecurityOverview {
+                                ssh_pins,
+                                rdp_pins,
+                                drives: Default::default(),
+                                to_local: 1,
+                                to_remote: 1,
+                                drafts_used: None,
+                            }),
+                        };
+                        if mode >= 12 {
+                            let reading_now = frame(&mut app, &ctx, 4.2, vec![]);
+                            label(&reading_now, reading);
+                            click_text(&mut app, &ctx, 4.5, lang.text("Закрыть", "Close"));
+                            assert!(app.dialog.is_none());
+                            empty(&mut app);
+                            click_text(&mut app, &ctx, 5., lang.text("Безопасность…", "Security…"));
+                            let Delivery::Command(Command::ReadSecurityOverview {
+                                request: current,
+                            }) = q.recv()
+                            else {
+                                panic!("missing second read")
+                            };
+                            assert!(![first, second, request, fresh].contains(&current));
+                            let fail = |request| Event::SecurityOverview {
+                                request,
+                                overview: None,
+                            };
+                            if mode >= 20 {
+                                send.send(fail(current)).unwrap();
+                                let blocked = frame(&mut app, &ctx, 5.2, vec![]);
+                                check_busy(&app, &blocked);
+                                empty(&mut app);
+                                click_text(&mut app, &ctx, 5.5, refresh);
+                                let Delivery::Command(Command::ReadSecurityOverview {
+                                    request: last,
+                                }) = q.recv()
+                                else {
+                                    panic!("last refresh")
+                                };
+                                assert!(![first, second, request, fresh, current].contains(&last));
+                                send.send(reply(last, 13, 5)).unwrap();
+                                let ok = frame(&mut app, &ctx, 5.7, vec![]);
+                                for t in [ssh, rdp, revoke] {
+                                    label(&ok, t);
+                                }
+                                empty(&mut app);
+                                click_text(&mut app, &ctx, 6., revoke);
+                                let ask = frame(&mut app, &ctx, 6.2, vec![]);
+                                let point = label(&ask, confirm);
+                                let press = |pressed| egui::Event::PointerButton {
+                                    pos: point,
+                                    pressed,
+                                    button: egui::PointerButton::Primary,
+                                    modifiers: Default::default(),
+                                };
+                                frame(&mut app, &ctx, 6.3, vec![egui::Event::PointerMoved(point)]);
+                                frame(&mut app, &ctx, 6.4, vec![press(true)]);
+                                empty(&mut app);
+                                let saved = mode & 1 != 0;
+                                let mut old = [
+                                    if mode & 2 == 0 {
+                                        reply(fresh, 7, 3)
+                                    } else {
+                                        fail(fresh)
+                                    },
+                                    Event::RdpTextRevoked {
+                                        request,
+                                        saved: !saved,
+                                    },
+                                ];
+                                if saved {
+                                    old.reverse();
+                                }
+                                if mode >= 24 {
+                                    let index = replacement.profiles.len() - 1 - usize::from(saved);
+                                    replacement.profiles[index].id = "fresh-id-only".into();
+                                    let [early, late] = old;
+                                    send.send(early).unwrap();
+                                    send.send(Event::Snapshot(replacement.clone())).unwrap();
+                                    send.send(late).unwrap();
+                                } else {
+                                    for e in old {
+                                        send.send(e).unwrap();
+                                    }
+                                }
+                                let release = frame(&mut app, &ctx, 6.5, vec![press(false)]);
+                                for t in [done, refused, old_ssh, old_rdp, unavailable] {
+                                    assert!(!has_text(&release, t));
+                                }
+                                if mode >= 24 {
+                                    let blocked = |out: &egui::FullOutput| {
+                                        assert!(has_text(out, changed), "missing stale warning");
+                                        let buttons: Vec<_> = out
+                                            .platform_output
+                                            .accesskit_update
+                                            .as_ref()
+                                            .unwrap()
+                                            .nodes
+                                            .iter()
+                                            .filter(|(_, n)| {
+                                                n.role() == egui::accesskit::Role::Button
+                                                    && n.label() == Some(confirm)
+                                            })
+                                            .collect();
+                                        assert_eq!(buttons.len(), 1);
+                                        assert!(buttons[0].1.is_disabled());
+                                    };
+                                    blocked(&release);
+                                    assert!(app.ws.snapshot.profiles == replacement.profiles);
+                                    empty(&mut app);
+                                    click_text(&mut app, &ctx, 6.8, confirm);
+                                    let stale = frame(&mut app, &ctx, 7., vec![]);
+                                    blocked(&stale);
+                                    empty(&mut app);
+                                    if mode >= 28 {
+                                        let size = Vec2::new(
+                                            match mode {
+                                                41 => 468.,
+                                                42 => 520.,
+                                                43 => 640.,
+                                                _ => 433.,
+                                            },
+                                            280.,
+                                        );
+                                        let mut time = 7.1;
+                                        let mut step = |app: &mut PtsrApp, e| {
+                                            time += 0.08;
+                                            frame_at(app, &ctx, time, e, size)
+                                        };
+                                        let key = |key| {
+                                            let mut e = plain_key(key);
+                                            e.push(egui::Event::Key {
+                                                key,
+                                                physical_key: Some(key),
+                                                pressed: false,
+                                                repeat: false,
+                                                modifiers: Default::default(),
+                                            });
+                                            e
+                                        };
+                                        let full = |v: &FullOutput, n: &str| {
+                                            v.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.job.text==n && !t.galley.elided && s.clip_rect.intersect(Rect::from_min_size(Pos2::ZERO,size)).contains_rect(Rect::from_min_size(t.pos,t.galley.size()))))
+                                        };
+                                        let close = lang.text("Закрыть", "Close");
+                                        let reverse = mode >= 32;
+                                        let mut select =
+                                            |app: &mut PtsrApp, name: &str, stale: bool| {
+                                                let mut anchored = false;
+                                                let mut saw = false;
+                                                let mut trace = vec![];
+                                                for _ in 0..18 {
+                                                    let mut keys = key(Key::Tab);
+                                                    if anchored {
+                                                        for e in &mut keys {
+                                                            if let egui::Event::Key {
+                                                                modifiers,
+                                                                ..
+                                                            } = e
+                                                            {
+                                                                modifiers.shift = true;
+                                                            }
+                                                        }
+                                                    }
+                                                    step(app, keys);
+                                                    let mut view = step(app, vec![]);
+                                                    for _ in 0..6 {
+                                                        view = step(app, vec![]);
+                                                    }
+                                                    empty(app);
+                                                    let tree = view
+                                                        .platform_output
+                                                        .accesskit_update
+                                                        .as_ref()
+                                                        .unwrap();
+                                                    saw |= full(&view, changed);
+                                                    let focus = tree
+                                                        .nodes
+                                                        .iter()
+                                                        .find(|(id, _)| *id == tree.focus)
+                                                        .and_then(|(_, n)| n.label());
+                                                    trace.push((
+                                                        focus.unwrap_or("-").to_owned(),
+                                                        visible_label(&view, name, size).is_some(),
+                                                        saw,
+                                                    ));
+                                                    if reverse && stale && !anchored {
+                                                        if focus == Some(close) {
+                                                            assert!(full(&view, close));
+                                                            anchored = true;
+                                                            saw = false;
+                                                        }
+                                                        continue;
+                                                    }
+                                                    if focus == Some(name) {
+                                                        assert!(
+                                                            full(&view, name),
+                                                            "elided or clipped {trace:?}"
+                                                        );
+                                                        assert!(
+                                                            visible_label(&view, name, size)
+                                                                .is_some(),
+                                                            "hidden target {trace:?}"
+                                                        );
+                                                        assert!(
+                                                            !stale || saw,
+                                                            "hidden warning {trace:?}"
+                                                        );
+                                                        if anchored {
+                                                            let id = tree.focus;
+                                                            let wheel = |delta| {
+                                                                vec![egui::Event::PointerMoved(egui::pos2(200.,120.)),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Line,delta:Vec2::new(0.,delta),phase:egui::TouchPhase::Move,modifiers:Default::default()}]
+                                                            };
+                                                            if mode >= 36 {
+                                                                let focused = |v: &FullOutput| {
+                                                                    v.platform_output
+                                                                        .accesskit_update
+                                                                        .as_ref()
+                                                                        .unwrap()
+                                                                        .focus
+                                                                };
+                                                                let single = |v: &FullOutput| {
+                                                                    let n=v.shapes.iter().filter(|s|matches!(&s.shape,Shape::Text(t) if t.galley.job.text==changed && s.clip_rect.intersect(Rect::from_min_size(Pos2::ZERO,size)).intersects(Rect::from_min_size(t.pos,t.galley.size())))).count();
+                                                                    assert!(
+                                                                        n <= 1,
+                                                                        "duplicate warning"
+                                                                    );
+                                                                };
+                                                                let mut positions = [false; 2];
+                                                                let mut distance = None;
+                                                                for _ in 0..15 {
+                                                                    let moved =
+                                                                        step(app, wheel(0.35));
+                                                                    single(&moved);
+                                                                    for _ in 0..4 {
+                                                                        let v = step(app, vec![]);
+                                                                        single(&v);
+                                                                        if mode >= 40 {
+                                                                            let (above, gap) =
+                                                                                center_alert_bounds(
+                                                                                    &v,
+                                                                                    id,
+                                                                                    changed,
+                                                                                    lang.text(
+                                                                                        "Черновики",
+                                                                                        "Drafts",
+                                                                                    ),
+                                                                                );
+                                                                            positions
+                                                                                [usize::from(
+                                                                                    above,
+                                                                                )] = true;
+                                                                            let initial = *distance
+                                                                                .get_or_insert(gap);
+                                                                            assert!(
+                                                                                (initial - gap)
+                                                                                    .abs()
+                                                                                    <= 1.,
+                                                                                "Refresh moved relative to Drafts {initial} {gap}"
+                                                                            );
+                                                                        }
+                                                                        assert_eq!(focused(&v), id);
+                                                                    }
+                                                                }
+                                                                if mode >= 40 {
+                                                                    assert_eq!(
+                                                                        positions,
+                                                                        [true, true],
+                                                                        "no boundary crossing"
+                                                                    );
+                                                                }
+                                                                step(app, wheel(18.));
+                                                                for _ in 0..15 {
+                                                                    step(app, vec![]);
+                                                                }
+                                                                let away = step(app, vec![]);
+                                                                assert!(!full(&away, name));
+                                                                assert_eq!(focused(&away), id);
+                                                                step(app, key(Key::Tab));
+                                                                let footer = step(app, vec![]);
+                                                                assert_ne!(focused(&footer), id);
+                                                                assert!(
+                                                                    footer
+                                                                        .platform_output
+                                                                        .accesskit_update
+                                                                        .as_ref()
+                                                                        .unwrap()
+                                                                        .nodes
+                                                                        .iter()
+                                                                        .any(|(i, n)| *i
+                                                                            == focused(&footer)
+                                                                            && n.label()
+                                                                                == Some(close))
+                                                                );
+                                                                let mut reverse_key = key(Key::Tab);
+                                                                for e in &mut reverse_key {
+                                                                    if let egui::Event::Key {
+                                                                        modifiers,
+                                                                        ..
+                                                                    } = e
+                                                                    {
+                                                                        modifiers.shift = true;
+                                                                    }
+                                                                }
+                                                                step(app, reverse_key);
+                                                                for _ in 0..12 {
+                                                                    step(app, vec![]);
+                                                                }
+                                                                let v = step(app, vec![]);
+                                                                assert_eq!(focused(&v), id);
+                                                                single(&v);
+                                                                assert!(
+                                                                    full(&v, name)
+                                                                        && full(&v, changed),
+                                                                    "lost refocus warning"
+                                                                );
+                                                                let anchor =
+                                                                    visible_label(&v, name, size)
+                                                                        .unwrap();
+                                                                let mut press = click(anchor);
+                                                                let release = press.pop().unwrap();
+                                                                if mode >= 40 {
+                                                                    let down = step(app, press);
+                                                                    assert_eq!(focused(&down), id);
+                                                                    assert_eq!(
+                                                                        visible_label(
+                                                                            &down, name, size
+                                                                        ),
+                                                                        Some(anchor)
+                                                                    );
+                                                                    empty(app);
+                                                                }
+
+                                                                assert!(
+                                                                    app.ws
+                                                                        .send(Command::ListSshPins)
+                                                                );
+                                                                let busy =
+                                                                    step(app, key(Key::Enter));
+                                                                assert!(matches!(
+                                                                    q.recv(),
+                                                                    Delivery::Command(
+                                                                        Command::ListSshPins
+                                                                    )
+                                                                ));
+                                                                let notice=lang.text("Служба занята. Повторите действие.","Backend busy. Try again.");
+                                                                assert_eq!(
+                                                                    visible_label(
+                                                                        &busy, name, size
+                                                                    )
+                                                                    .unwrap(),
+                                                                    anchor,
+                                                                    "refresh shifted before busy"
+                                                                );
+                                                                assert!(matches!(
+                                                                    app.ws.security,
+                                                                    SecurityState::Unavailable
+                                                                ));
+                                                                for v in [
+                                                                    busy,
+                                                                    step(app, vec![]),
+                                                                    step(app, vec![]),
+                                                                ] {
+                                                                    empty(app);
+                                                                    single(&v);
+                                                                    assert_eq!(
+                                                                        focused(&v),
+                                                                        id,
+                                                                        "lost busy focus"
+                                                                    );
+                                                                    assert!(
+                                                                        full(&v, notice),
+                                                                        "missing busy"
+                                                                    );
+                                                                    assert!(
+                                                                        full(&v, name),
+                                                                        "hidden refresh after busy"
+                                                                    );
+                                                                }
+                                                                if mode >= 40 {
+                                                                    let up =
+                                                                        step(app, vec![release]);
+                                                                    assert!(matches!(app.ws.security,SecurityState::Unavailable),"held release retried refresh");
+                                                                    empty(app);
+                                                                    assert!(full(&up, notice));
+                                                                    assert_eq!(focused(&up), id);
+                                                                    if mode >= 42 {
+                                                                        let target = visible_label(
+                                                                            &up, name, size,
+                                                                        )
+                                                                        .unwrap();
+                                                                        step(app,vec![egui::Event::PointerMoved(target)]);
+                                                                        step(app, click(target));
+                                                                        assert!(!matches!(app.ws.security,SecurityState::Unavailable),"fresh click blocked");
+                                                                        return;
+                                                                    }
+                                                                }
+                                                                step(app, key(Key::Enter));
+                                                                return;
+                                                            }
+                                                            for (delta, want) in
+                                                                [(18., false), (-18., true)]
+                                                            {
+                                                                step(app, wheel(delta));
+                                                                for i in 0..18 {
+                                                                    let v = step(app, vec![]);
+                                                                    empty(app);
+                                                                    assert_eq!(
+                                                                        v.platform_output
+                                                                            .accesskit_update
+                                                                            .as_ref()
+                                                                            .unwrap()
+                                                                            .focus,
+                                                                        id
+                                                                    );
+                                                                    assert!(full(&v, close));
+                                                                    if i >= 12 {
+                                                                        assert_eq!(
+                                                                            full(&v, name),
+                                                                            want,
+                                                                            "manual scroll {trace:?}"
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        step(app, key(Key::Enter));
+                                                        return;
+                                                    }
+                                                }
+                                                panic!("unreachable {name} {trace:?}");
+                                            };
+                                        select(&mut app, refresh, true);
+                                        assert!(
+                                            matches!(app.ws.security, SecurityState::Loading(_)),
+                                            "no keyboard refresh"
+                                        );
+                                        let Delivery::Command(Command::ReadSecurityOverview {
+                                            request: again,
+                                        }) = q.recv()
+                                        else {
+                                            panic!("wrong keyboard command")
+                                        };
+                                        assert!(
+                                            ![first, second, request, fresh, current, last]
+                                                .contains(&again)
+                                        );
+                                        empty(&mut app);
+                                        send.send(reply(again, 13, 5)).unwrap();
+                                        select(&mut app, revoke, false);
+                                        empty(&mut app);
+                                        select(&mut app, confirm, false);
+                                        assert!(
+                                            matches!(app.ws.security, SecurityState::Saving(_)),
+                                            "no keyboard consent"
+                                        );
+                                        let Delivery::Command(Command::RevokeRdpText {
+                                            request: new,
+                                            expected,
+                                        }) = q.recv()
+                                        else {
+                                            panic!("wrong keyboard consent")
+                                        };
+                                        assert!(
+                                            ![first, second, request, fresh, current, last, again]
+                                                .contains(&new)
+                                        );
+                                        assert!(
+                                            expected
+                                                == replacement.profiles
+                                                    [replacement.profiles.len() - 2..],
+                                            "wrong keyboard targets"
+                                        );
+                                        empty(&mut app);
+                                        continue;
+                                    }
+                                    let refreshed = load(&mut app, 7.2, refresh);
+                                    assert!(
+                                        ![first, second, request, fresh, current, last]
+                                            .contains(&refreshed)
+                                    );
+                                    click_text(&mut app, &ctx, 7.6, revoke);
+                                    let renewed = frame(&mut app, &ctx, 7.8, vec![]);
+                                    label(&renewed, confirm);
+                                    assert!(!has_text(&renewed, changed));
+                                    empty(&mut app);
+                                    click_text(&mut app, &ctx, 8., confirm);
+                                    assert!(matches!(app.ws.security, SecurityState::Saving(_)));
+                                    let Delivery::Command(Command::RevokeRdpText {
+                                        request: new,
+                                        expected,
+                                    }) = q.recv()
+                                    else {
+                                        panic!("new consent")
+                                    };
+                                    assert!(
+                                        ![first, second, request, fresh, current, last, refreshed]
+                                            .contains(&new)
+                                    );
+                                    assert!(
+                                        expected
+                                            == replacement.profiles
+                                                [replacement.profiles.len() - 2..]
+                                    );
+                                    assert!(
+                                        matches!(app.ws.security,SecurityState::Saving(r) if r==new)
+                                    );
+                                    empty(&mut app);
+                                    send.send(Event::RdpTextRevoked {
+                                        request: new,
+                                        saved: false,
+                                    })
+                                    .unwrap();
+                                    label(&frame(&mut app, &ctx, 8.3, vec![]), refused);
+                                    assert!(app.ws.snapshot.profiles == replacement.profiles);
+                                    empty(&mut app);
+                                    continue;
+                                }
+                                assert!(
+                                    matches!(app.ws.security, SecurityState::Saving(_)),
+                                    "lost confirmation"
+                                );
+                                let Delivery::Command(Command::RevokeRdpText {
+                                    request: new,
+                                    expected,
+                                }) = q.recv()
+                                else {
+                                    panic!("missing revoke")
+                                };
+                                assert!(
+                                    ![first, second, request, fresh, current, last].contains(&new)
+                                );
+                                assert!(
+                                    expected
+                                        == replacement.profiles[replacement.profiles.len() - 2..],
+                                    "wrong revoke targets"
+                                );
+                                assert!(expected != [target.clone(), other.clone()]);
+                                assert!(
+                                    matches!(app.ws.security,SecurityState::Saving(r) if r==new)
+                                );
+                                label(&frame(&mut app, &ctx, 6.6, vec![]), saving);
+                                empty(&mut app);
+                                if saved {
+                                    for p in &mut replacement.profiles {
+                                        p.rdp_options.clipboard.to_remote = false;
+                                        p.rdp_options.clipboard.to_local = false;
+                                    }
+                                    send.send(Event::Snapshot(replacement.clone())).unwrap();
+                                }
+                                send.send(Event::RdpTextRevoked {
+                                    request: new,
+                                    saved,
+                                })
+                                .unwrap();
+                                let end = frame(&mut app, &ctx, 6.7, vec![]);
+                                label(&end, if saved { done } else { refused });
+                                assert!(!has_text(&end, if saved { refused } else { done }));
+                                assert!(app.ws.snapshot.profiles == replacement.profiles);
+                                empty(&mut app);
+                                continue;
+                            }
+                            let rejected = mode & 2 != 0;
+                            let mut replies = [
+                                if mode & 1 == 0 {
+                                    reply(fresh, 7, 3)
+                                } else {
+                                    fail(fresh)
+                                },
+                                if rejected {
+                                    fail(current)
+                                } else {
+                                    reply(current, 13, 5)
+                                },
+                            ];
+                            let latest_first = mode >= 16;
+                            if latest_first {
+                                replies.reverse();
+                            }
+                            for (i, event) in replies.into_iter().enumerate() {
+                                send.send(event).unwrap();
+                                let out = frame(&mut app, &ctx, 5.2 + i as f64 * 0.1, vec![]);
+                                for text in [old_ssh, old_rdp, saving, done, refused, confirm] {
+                                    assert!(!has_text(&out, text), "obsolete summary");
+                                }
+                                if i == 0 && !latest_first {
+                                    assert!(
+                                        matches!(app.ws.security,SecurityState::Loading(r) if r==current),
+                                        "lost reopened request"
+                                    );
+                                    label(&out, reading);
+                                    for text in [ssh, rdp, revoke, unavailable] {
+                                        assert!(!has_text(&out, text));
+                                    }
+                                } else if rejected {
+                                    check_busy(&app, &out);
+                                    for text in [reading, ssh, rdp] {
+                                        assert!(!has_text(&out, text));
+                                    }
+                                } else {
+                                    for text in [ssh, rdp, revoke] {
+                                        label(&out, text);
+                                    }
+                                    assert!(
+                                        !has_text(&out, reading) && !has_text(&out, unavailable)
+                                    );
+                                }
+                                assert!(app.ws.snapshot.profiles == replacement.profiles);
+                                empty(&mut app);
+                            }
+                            continue;
+                        }
+                        let mut late = [
+                            Event::RdpTextRevoked {
+                                request,
+                                saved: mode % 2 == 0,
+                            },
+                            reply(second, 7, 3),
+                        ];
+                        if mode >= 10 {
+                            late.reverse();
+                        }
+                        for (i, event) in late.into_iter().enumerate() {
+                            send.send(event).unwrap();
+                            let out = frame(&mut app, &ctx, 4.2 + i as f64 * 0.1, vec![]);
+                            assert!(
+                                matches!(app.ws.security,SecurityState::Loading(r) if r==fresh),
+                                "lost active refresh"
+                            );
+                            label(&out, reading);
+                            for text in [
+                                old_ssh,
+                                old_rdp,
+                                ssh,
+                                rdp,
+                                saving,
+                                done,
+                                refused,
+                                revoke,
+                                confirm,
+                                unavailable,
+                            ] {
+                                assert!(!has_text(&out, text));
+                            }
+                            empty(&mut app);
+                        }
+                        send.send(reply(fresh, 13, 5)).unwrap();
+                        let out = frame(&mut app, &ctx, 4.5, vec![]);
+                        for text in [ssh, rdp, revoke] {
+                            label(&out, text);
+                        }
+                        for text in [
+                            old_ssh,
+                            old_rdp,
+                            reading,
+                            done,
+                            refused,
+                            saving,
+                            unavailable,
+                            confirm,
+                        ] {
+                            assert!(!has_text(&out, text));
+                        }
+                        assert!(app.ws.snapshot.profiles == replacement.profiles);
+                        empty(&mut app);
+                        continue;
+                    }
+                    send.send(Event::RdpTextRevoked {
+                        request,
+                        saved: mode == 6,
+                    })
+                    .unwrap();
+                    let late = frame(&mut app, &ctx, 3.8, vec![]);
+                    check_busy(&app, &late);
+                    empty(&mut app);
+                    let still = frame(&mut app, &ctx, 3.9, vec![]);
+                    check_busy(&app, &still);
+                    empty(&mut app);
+                    let fresh = load(&mut app, 4.1, refresh);
+                    assert!(![first, second, request].contains(&fresh));
+                    let out = frame(&mut app, &ctx, 4.4, vec![]);
+                    for text in [done, refused, unavailable, saving] {
+                        assert!(!has_text(&out, text));
+                    }
+                    label(&out, revoke);
+                    assert!(app.ws.snapshot.profiles == replacement.profiles);
+                    empty(&mut app);
+                    continue;
+                }
+                let next = load(&mut app, 3.5, lang.text("Безопасность…", "Security…"));
+                assert_ne!(next, request);
+                click_text(&mut app, &ctx, 4., revoke);
+                click_text(&mut app, &ctx, 4.4, confirm);
+                let Delivery::Command(Command::RevokeRdpText {
+                    request: new,
+                    expected,
+                }) = q.recv()
+                else {
+                    panic!("second send")
+                };
+                assert_ne!(new, request);
+                assert!(expected == replacement.profiles[replacement.profiles.len() - 2..]);
+                send.send(Event::RdpTextRevoked {
+                    request,
+                    saved: mode == 4,
+                })
+                .unwrap();
+                let late = frame(&mut app, &ctx, 4.6, vec![]);
+                assert!(
+                    matches!(app.ws.security,SecurityState::Saving(r) if r==new),
+                    "stale reply took over"
+                );
+                label(&late, saving);
+                assert!(!has_text(&late, done) && !has_text(&late, refused));
+                empty(&mut app);
+                if mode == 5 {
+                    for p in &mut replacement.profiles {
+                        p.rdp_options.clipboard.to_remote = false;
+                        p.rdp_options.clipboard.to_local = false;
+                    }
+                    send.send(Event::Snapshot(replacement.clone())).unwrap();
+                }
+                send.send(Event::RdpTextRevoked {
+                    request: new,
+                    saved: mode == 5,
+                })
+                .unwrap();
+                let reply = frame(&mut app, &ctx, 4.8, vec![]);
+                label(&reply, if mode == 5 { done } else { refused });
+                assert!(!has_text(&reply, if mode == 5 { refused } else { done }));
+                assert!(app.ws.snapshot.profiles == replacement.profiles);
+                empty(&mut app);
+                continue;
+            }
+            send.send(Event::Snapshot(replacement.clone())).unwrap();
+            if revert {
+                send.send(Event::Snapshot(book.clone())).unwrap();
+            }
+            let current = if revert { book } else { replacement };
+            let released = frame(&mut app, &ctx, 2.5, vec![edge(false)]);
+            if mode == 2 {
+                assert!(!has_text(&released, changed));
+                assert!(app.ws.snapshot.profiles == current.profiles);
+                let Delivery::Command(Command::RevokeRdpText { request, expected }) = q.recv()
+                else {
+                    panic!("unrelated snapshot blocked consent")
+                };
+                assert!(expected == [target, other]);
+                assert!(matches!(app.ws.security,SecurityState::Saving(r) if r==request));
+                empty(&mut app);
+                continue;
+            }
+            for out in [released, frame(&mut app, &ctx, 2.6, vec![])] {
+                assert!(has_text(&out, changed), "missing stale warning");
+                label(&out, lang.text("Профилей RDP: 2", "RDP profiles: 2"));
+                label(&out, lang.text("На сервер: 1", "To server: 1"));
+                label(&out, lang.text("С сервера: 1", "From server: 1"));
+                let mut nodes = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| {
+                        n.role() == egui::accesskit::Role::Button && n.label() == Some(confirm)
+                    });
+                assert!(nodes.next().unwrap().1.is_disabled() && nodes.next().is_none());
+                empty(&mut app);
+            }
+            assert!(
+                matches!(&app.ws.security,SecurityState::Ready{stale:true,targets,..} if targets.as_slice()==[target,other])
+            );
+            assert!(app.ws.snapshot.profiles == current.profiles);
+            app.ws.revoke_rdp_text();
+            empty(&mut app);
+            let third = load(&mut app, 3., refresh);
+            assert_ne!(second, third);
+            click_text(&mut app, &ctx, 3.4, revoke);
+            empty(&mut app);
+            let fresh = frame(&mut app, &ctx, 3.6, vec![]);
+            label(&fresh, confirm);
+            assert!(!has_text(&fresh, changed));
+            click_text(&mut app, &ctx, 4., confirm);
+            let Delivery::Command(Command::RevokeRdpText { request, expected }) = q.recv() else {
+                panic!("renewed")
+            };
+            assert!(expected == current.profiles[current.profiles.len() - 2..]);
+            assert!(matches!(app.ws.security,SecurityState::Saving(r) if r==request));
+            empty(&mut app);
+        }
+    }
 }

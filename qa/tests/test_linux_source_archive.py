@@ -1,5 +1,6 @@
 """Exercise the private Source0 CLI on a prepared checkout, without rpmbuild."""
 import io
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -29,6 +30,80 @@ class SourceArchive(unittest.TestCase):
         self.archive = self.tmp / 'ptsr-src.tar.gz'
         self.cli(self.archive)
         self.manifest = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf8'))
+
+    def test_linux_report_last_link(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        ci = runpy.run_path(str(ROOT / 'tools/check-linux-ci.py'))
+        publish = ci['publish_report']
+        link = ci['os'].link
+        for fault in ('artifact', 'receipt', 'replaced', 'none'):
+            with self.subTest(fault=fault):
+                out = self.tmp.resolve() / fault
+                target = out / 'target'
+                target.mkdir(parents=True)
+                files = {name: target / name for name in ('ptsr', *ci['INTEGRATION'])}
+                for name, path in files.items():
+                    path.write_bytes(name.encode())
+                artifacts = {k: dict(path=k, sha256=ci['sha'](p)) for k, p in files.items()}
+                report = dict(linux_tools=ci['linux_tools'](ROOT), artifacts=artifacts)
+                identity = dict(verify_preview_report=lambda *a, **kw: None,
+                                verify_report_inputs=lambda *a: None,
+                                verify_preview_files=lambda *a, **kw: None,
+                                preview_receipt=lambda *a: b'preview',
+                                linux_diagnostics_receipt=lambda *a: b'diagnostics')
+                receipt = out / 'linux-diagnostics.sha256'
+                marker = out / 'linux.json'
+
+                def install(src, dst):
+                    link(src, dst)
+                    if dst == marker:
+                        if fault == 'artifact':
+                            files['ptsr'].write_bytes(b'changed')
+                        elif fault == 'receipt':
+                            receipt.write_bytes(b'changed')
+                        elif fault == 'replaced':
+                            receipt.unlink()
+                            receipt.write_bytes(b'diagnostics')
+
+                def record():
+                    publish(ROOT, out, identity, files, b'p', report, diagnostics_raw=b'd')
+
+                api = SimpleNamespace(path=ci['os'].path, link=install)
+                with patch.dict(publish.__globals__, os=api):
+                    if fault == 'none':
+                        record()
+                        self.assertTrue(marker.is_file())
+                        self.assertEqual(receipt.read_bytes(), b'diagnostics')
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            record()
+                        kept = {target}
+                        if fault != 'artifact':
+                            kept.add(receipt)
+                            expected = b'changed' if fault == 'receipt' else b'diagnostics'
+                            self.assertEqual(receipt.read_bytes(), expected)
+                        self.assertEqual(set(out.iterdir()), kept)
+
+    def test_report_version(self):
+        identity = runpy.run_path(str(ROOT / 'tools/ci-desktop.py'))
+        verify = identity['verify_report_inputs']
+        package = self.manifest['workspace']['package']['version']
+        label = (ROOT / 'PREVIEW_BUILD').read_text('utf8').strip()
+        version = f'PTSR {package} ({label})'
+        desktop = dict(source_sha256=identity['source_id'](ROOT), version=version)
+        report = dict(sources=identity['report_sources'](ROOT), desktop=desktop)
+        verify(ROOT, report)
+        for value in (None, '', version + ' ', f'PTSR {package} ({label}-old)',
+                      f'PTSR {package}-old ({label})'):
+            with self.subTest(value=value):
+                desktop['version'] = value
+                with self.assertRaisesRegex(RuntimeError, 'desktop report version mismatch'):
+                    verify(ROOT, report)
+        del desktop['version']
+        with self.assertRaisesRegex(RuntimeError, 'desktop report version mismatch'):
+            verify(ROOT, report)
 
     def test_build_inputs(self):
         with tarfile.open(self.archive, 'r:gz') as tar:
@@ -65,9 +140,8 @@ class SourceArchive(unittest.TestCase):
         self.cli(second)
         self.assertEqual(second.read_bytes(), self.archive.read_bytes())
 
-    def test_misplaced_artwork(self):
-        # A rebuilt archive agrees with a damaged checkout. Change the checkout,
-        # not just the archive, and require failure before creating the output.
+    def copy_checkout(self):
+        # Change only a throwaway checkout, never the prepared workspace.
         copy = self.tmp / 'checkout'
         tool = copy / 'tools' / TOOL.name
         tool.parent.mkdir(parents=True)
@@ -80,6 +154,28 @@ class SourceArchive(unittest.TestCase):
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes((ROOT / path).read_bytes())
         self.cli('--check', self.archive, tool=tool)
+        return copy, tool
+
+    def test_launcher_agrees_with_rpm(self):
+        copy, tool = self.copy_checkout()
+        launcher = copy / 'packaging/linux/ptsr.desktop'
+        original = launcher.read_text(encoding='utf8')
+        for key, value, wrong in [('Exec', 'ptsr', 'other'), ('Icon', 'ptsr', 'old'),
+                                  ('Type', 'Application', 'Link'), ('Terminal', 'false', 'true')]:
+            good = f'{key}={value}\n'
+            self.assertEqual(original.count(good), 1)
+            for variant in (f'{key}={wrong}\n', '', good + good):
+                with self.subTest(key=key, variant=variant):
+                    launcher.write_text(original.replace(good, variant), encoding='utf8')
+                    output = self.tmp / 'bad-launcher.tar.gz'
+                    self.cli(output, error='invalid desktop launcher', tool=tool)
+                    self.assertFalse(output.exists())
+                    self.cli('--check', self.archive, error='invalid desktop launcher', tool=tool)
+        launcher.write_bytes((ROOT / 'packaging/linux/ptsr.desktop').read_bytes())
+        self.cli('--check', self.archive, tool=tool)
+
+    def test_misplaced_artwork(self):
+        copy, tool = self.copy_checkout()
         icons = Path('crates/ptsr-desktop/assets')
         for name, other in [('ptsr.png', 'session-icons.png'), ('session-icons.png', 'ptsr.png')]:
             with self.subTest(name=name):
@@ -95,6 +191,29 @@ class SourceArchive(unittest.TestCase):
                 finally:
                     dest.write_bytes((ROOT / path).read_bytes())
         self.cli('--check', self.archive, tool=tool)
+
+    def test_eframe_default_icon(self):
+        copy, tool = self.copy_checkout()
+        patch = self.manifest['patch']['crates-io']['eframe']['path']
+        path = Path(patch) / 'data/icon.png'
+        asset = copy / path
+        original = asset.read_bytes()
+        with tarfile.open(self.archive, 'r:gz') as archive:
+            self.assertEqual(archive.extractfile('ptsr-src/' + path.as_posix()).read(), original)
+        # A valid PNG is not necessarily the file referenced by the pinned eframe.
+        other = (copy / 'crates/ptsr-desktop/assets/ptsr.png').read_bytes()
+        self.assertNotEqual(original, other)
+        for variant, data in [('launcher', other), ('damaged', original[:-1] + bytes([original[-1] ^ 1]))]:
+            with self.subTest(variant=variant):
+                asset.write_bytes(data)
+                output = self.tmp / (variant + '.tar.gz')
+                message = 'unexpected artwork: ' + path.as_posix()
+                self.cli(output, error=message, tool=tool)
+                self.assertFalse(output.exists())
+                self.cli('--check', self.archive, error=message, tool=tool)
+        asset.write_bytes(original)
+        self.cli('--check', self.archive, tool=tool)
+
 
     def test_truncated_gzip(self):
         self.archive.write_bytes(self.archive.read_bytes()[:-8])

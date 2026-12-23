@@ -1,0 +1,563 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b25cdf0f0d8779f9c90bcfa8768103098eef3a07..06e503bf34873e23ac128dba72b9656802a010ff 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -322,6 +322,8 @@ features = [
+     "Win32_System",
+     "Win32_NetworkManagement_Dns",
+     "Win32_Security_Cryptography",
++    "Win32_Security_Authentication_Identity",
++    "Win32_Security_Credentials",
+ ]
+ 
+ [target."cfg(windows)".dependencies.windows-registry]
+diff --git b/PTSR-PATCH.md b/PTSR-PATCH.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..032ec504b1d0a8c048cb5bb73f1e0ecac1a33c3c
+--- /dev/null
++++ b/PTSR-PATCH.md
+@@ -0,0 +1 @@
++sspi 0.24.0 (MIT OR Apache-2.0). PTSR adds a read-only query in src/credssp/mod.rs for the inner package after final client message construction. This does not establish server acceptance or RDP activation.
+diff --git a/src/credssp/mod.rs b/src/credssp/mod.rs
+index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a43fd19060 100644
+--- a/src/credssp/mod.rs
++++ b/src/credssp/mod.rs
+@@ -1,6 +1,8 @@
+ #[cfg(feature = "tsssp")]
+ pub mod sspi_cred_ssp;
+ mod ts_request;
++#[cfg(windows)]
++mod system_kerberos;
+ 
+ use std::io;
+ 
+@@ -226,6 +228,9 @@ enum EndpointType {
+ /// However, mstsc and other RDP clients send plain NTLM messages (without SPNEGO wrappers) inside CredSSP when Kerberos is not possible.
+ #[derive(Debug, Clone)]
+ pub enum ClientMode {
++    /// Windows SSPI Negotiate with a fixed, Kerberos-only package list.
++    #[cfg(windows)]
++    SystemKerberos,
+     Negotiate(NegotiateConfig),
+     Pku2u(Box<Pku2uConfig>),
+     Ntlm(NtlmConfig),
+@@ -239,7 +244,7 @@ pub enum ClientMode {
+ #[derive(Debug)]
+ pub struct CredSspClient {
+     state: CredSspState,
+-    context: Option<CredSspContext>,
++    context: Option<CredSspContext<ClientBackend>>,
+     credentials: Credentials,
+     public_key: Vec<u8>,
+     cred_ssp_mode: CredSspMode,
+@@ -247,11 +252,37 @@ pub struct CredSspClient {
+     credentials_handle: Option<CredentialsBuffers>,
+     ts_request_version: u32,
+     client_mode: Option<ClientMode>,
++    #[cfg(windows)]
++    prepared_system: Option<system_kerberos::Session>,
+     service_principal_name: String,
+     remote_guard_ntlm: Option<rcg::NtlmRedirectionPolicy>,
+ }
+ 
+ impl CredSspClient {
++    /// Selected inner package only after constructing the final client message.
++    /// Not evidence of delivery, server acceptance or RDP activation.
++    pub fn completed_client_package(&self) -> Option<crate::SecurityPackageType> {
++        use crate::{NegotiatedProtocol, SecurityPackageType};
++        if !matches!(self.state, CredSspState::Final) {
++            return None;
++        }
++        let context = match &self.context.as_ref()?.sspi_context {
++            ClientBackend::Library(context) => context,
++            #[cfg(windows)]
++            ClientBackend::Windows(context) => return context.completed_package(),
++        };
++        match context {
++            SspiContext::Negotiate(nego) => match nego.negotiated_protocol() {
++                NegotiatedProtocol::Kerberos(_) => Some(SecurityPackageType::Kerberos),
++                NegotiatedProtocol::Ntlm(_) => Some(SecurityPackageType::Ntlm),
++                _ => None,
++            },
++            SspiContext::Kerberos(_) => Some(SecurityPackageType::Kerberos),
++            SspiContext::Ntlm(_) => Some(SecurityPackageType::Ntlm),
++            _ => None,
++        }
++    }
++
+     pub fn new(
+         public_key: Vec<u8>,
+         credentials: Credentials,
+@@ -274,6 +305,8 @@ impl CredSspClient {
+             credentials_handle: None,
+             ts_request_version: TS_REQUEST_VERSION,
+             client_mode: Some(client_mode),
++            #[cfg(windows)]
++            prepared_system: None,
+             service_principal_name,
+             remote_guard_ntlm: None,
+         })
+@@ -302,11 +335,33 @@ impl CredSspClient {
+             credentials_handle: None,
+             ts_request_version,
+             client_mode: Some(client_mode),
++            #[cfg(windows)]
++            prepared_system: None,
+             service_principal_name,
+             remote_guard_ntlm: None,
+         })
+     }
+ 
++    /// Prepare only the native provider. The caller can abandon the client
++    /// after acquisition without starting negotiation. Keep `context` empty:
++    /// the local initial request is not a peer version observation.
++    #[cfg(windows)]
++    pub fn prepare_system_provider(&mut self) -> crate::Result<()> {
++        match self.client_mode.as_ref() {
++            Some(ClientMode::SystemKerberos) if self.prepared_system.is_none() => {
++                let buffers = CredentialsBuffers::try_from(self.credentials.clone())?;
++                self.prepared_system = Some(system_kerberos::Session::acquire(&buffers)?);
++                self.credentials_handle = Some(buffers);
++                Ok(())
++            }
++            None | Some(ClientMode::SystemKerberos) => Err(Error::new(
++                ErrorKind::OutOfSequence,
++                "System provider preparation already completed",
++            )),
++            Some(_) => Ok(()),
++        }
++    }
++
+     #[instrument(fields(state = ?self.state), skip_all)]
+     pub fn process(
+         &mut self,
+@@ -326,36 +381,39 @@ impl CredSspClient {
+         if let Some(ref mut context) = self.context {
+             context.check_peer_version(ts_request.version)?;
+         } else {
+-            self.context = match self
++            let backend = match self
+                 .client_mode
+                 .take()
+-                .expect("CredSsp client mode should never be empty")
++                .ok_or_else(|| Error::new(ErrorKind::OutOfSequence, "Client mode already consumed"))?
+             {
++                #[cfg(windows)]
++                ClientMode::SystemKerberos => ClientBackend::Windows(self.prepared_system.take().ok_or_else(|| {
++                    Error::new(ErrorKind::OutOfSequence, "System provider was not prepared")
++                })?),
+                 ClientMode::Negotiate(negotiate_config) => {
+                     let mut negotiate = Negotiate::new_client(negotiate_config)?;
+                     if self.cred_ssp_mode == CredSspMode::RemoteGuard {
+                         negotiate.enable_remote_guard()?;
+                     }
+ 
+-                    Some(CredSspContext::new(SspiContext::Negotiate(negotiate)))
++                    ClientBackend::Library(SspiContext::Negotiate(negotiate))
+                 }
+-                ClientMode::Pku2u(pku2u) => Some(CredSspContext::new(SspiContext::Pku2u(
++                ClientMode::Pku2u(pku2u) => ClientBackend::Library(SspiContext::Pku2u(
+                     Pku2u::new_client_from_config(*pku2u)?,
+-                ))),
+-                ClientMode::Ntlm(ntlm) => Some(CredSspContext::new(SspiContext::Ntlm(Ntlm::with_config(ntlm)))),
++                )),
++                ClientMode::Ntlm(ntlm) => ClientBackend::Library(SspiContext::Ntlm(Ntlm::with_config(ntlm))),
+             };
+ 
+-            let sspi_context = &mut self
+-                .context
+-                .as_mut()
+-                .expect("Should not panic because the CredSSP context is set before")
+-                .sspi_context;
+-            let builder = AcquireCredentialsHandle::<'_, _, _, WithoutCredentialUse>::new();
+-            let AcquireCredentialsHandleResult { credentials_handle, .. } = builder
+-                .with_auth_data(&self.credentials)
+-                .with_credential_use(CredentialUse::Outbound)
+-                .execute(sspi_context)?;
+-            self.credentials_handle = credentials_handle;
++            let mut context = CredSspContext::new(backend);
++            if let Some(sspi_context) = context.sspi_context.library() {
++                let builder = AcquireCredentialsHandle::<'_, _, _, WithoutCredentialUse>::new();
++                let AcquireCredentialsHandleResult { credentials_handle, .. } = builder
++                    .with_auth_data(&self.credentials)
++                    .with_credential_use(CredentialUse::Outbound)
++                    .execute(sspi_context)?;
++                self.credentials_handle = credentials_handle;
++            }
++            self.context = Some(context);
+         }
+ 
+         ts_request.version = self.ts_request_version;
+@@ -381,23 +439,29 @@ impl CredSspClient {
+                     .context
+                     .as_mut()
+                     .expect("Should not panic because the CredSSP context is set before");
+-                let mut builder = cred_ssp_context
+-                    .sspi_context
+-                    .initialize_security_context()
+-                    .with_credentials_handle(&mut credentials_handle)
+-                    .with_context_requirements(context_requirements)
+-                    .with_target_data_representation(DataRepresentation::Native)
+-                    .with_target_name(&self.service_principal_name)
+-                    .with_input(&mut input_token)
+-                    .with_output(&mut output_token);
+-                let result = cred_ssp_context
+-                    .sspi_context
+-                    .initialize_security_context_impl(yield_point, &mut builder)
+-                    .await?;
++                let status = match &mut cred_ssp_context.sspi_context {
++                    #[cfg(windows)]
++                    ClientBackend::Windows(session) => session.step(
++                        &self.service_principal_name,
++                        &mut input_token[0].buffer,
++                        &mut output_token[0].buffer,
++                    )?,
++                    ClientBackend::Library(context) => {
++                        let mut builder = context
++                            .initialize_security_context()
++                            .with_credentials_handle(&mut credentials_handle)
++                            .with_context_requirements(context_requirements)
++                            .with_target_data_representation(DataRepresentation::Native)
++                            .with_target_name(&self.service_principal_name)
++                            .with_input(&mut input_token)
++                            .with_output(&mut output_token);
++                        context.initialize_security_context_impl(yield_point, &mut builder).await?.status
++                    }
++                };
+                 self.credentials_handle = credentials_handle;
+                 ts_request.nego_tokens = Some(output_token.remove(0).buffer);
+ 
+-                if result.status == SecurityStatus::Ok {
++                if status == SecurityStatus::Ok {
+                     debug!("CredSSp finished NLA stage.");
+ 
+                     let peer_version =
+@@ -540,7 +604,7 @@ impl CredSspClient {
+             ));
+         }
+ 
+-        match self.context.as_mut().map(|context| &mut context.sspi_context) {
++        match self.context.as_mut().and_then(|context| context.sspi_context.library()) {
+             Some(SspiContext::Negotiate(negotiate)) => negotiate.take_remote_guard_session(),
+             _ => Err(Error::new(
+                 ErrorKind::InternalError,
+@@ -1366,13 +1430,49 @@ impl SspiEx for SspiContext {
+ }
+ 
+ #[derive(Debug)]
+-struct CredSspContext {
++enum ClientBackend {
++    Library(SspiContext),
++    #[cfg(windows)]
++    Windows(system_kerberos::Session),
++}
++
++// Keep the server's concrete context unchanged. Only the client has a native path.
++trait Backend {
++    fn library(&mut self) -> Option<&mut SspiContext>;
++    #[cfg(windows)]
++    fn native(&mut self) -> Option<&mut system_kerberos::Session> { None }
++}
++
++impl Backend for SspiContext {
++    fn library(&mut self) -> Option<&mut SspiContext> { Some(self) }
++}
++
++impl Backend for ClientBackend {
++    fn library(&mut self) -> Option<&mut SspiContext> {
++        match self {
++            Self::Library(context) => Some(context),
++            #[cfg(windows)]
++            Self::Windows(_) => None,
++        }
++    }
++
++    #[cfg(windows)]
++    fn native(&mut self) -> Option<&mut system_kerberos::Session> {
++        match self {
++            Self::Windows(session) => Some(session),
++            Self::Library(_) => None,
++        }
++    }
++}
++
++#[derive(Debug)]
++struct CredSspContext<C = SspiContext> {
+     peer_version: Option<u32>,
+-    sspi_context: SspiContext,
++    sspi_context: C,
+ }
+ 
+-impl CredSspContext {
+-    fn new(sspi_context: SspiContext) -> Self {
++impl<C: Backend> CredSspContext<C> {
++    fn new(sspi_context: C) -> Self {
+         Self {
+             peer_version: None,
+             sspi_context,
+@@ -1453,7 +1553,7 @@ impl CredSspContext {
+     fn encrypt_public_key_echo(&mut self, public_key: &[u8], endpoint: EndpointType) -> crate::Result<Vec<u8>> {
+         let mut public_key = public_key.to_vec();
+ 
+-        if let SspiContext::Ntlm(_) = self.sspi_context
++        if let Some(SspiContext::Ntlm(_)) = self.sspi_context.library()
+             && endpoint == EndpointType::Server
+         {
+             integer_increment_le(&mut public_key);
+@@ -1541,7 +1641,7 @@ impl CredSspContext {
+         ntlm: Option<&rcg::NtlmRedirectionPolicy>,
+     ) -> crate::Result<Vec<u8>> {
+         if mode == CredSspMode::RemoteGuard {
+-            let SspiContext::Negotiate(negotiate) = &mut self.sspi_context else {
++            let Some(SspiContext::Negotiate(negotiate)) = self.sspi_context.library() else {
+                 return Err(Error::new(
+                     ErrorKind::UnsupportedFunction,
+                     "remote credential guard requires the Negotiate security package",
+@@ -1567,6 +1667,10 @@ impl CredSspContext {
+     }
+ 
+     fn encrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
++        #[cfg(windows)]
++        if let Some(session) = self.sspi_context.native() {
++            return session.protect(input);
++        }
+         let mut token = [0; 1024];
+         let mut data = input.to_vec();
+ 
+@@ -1576,6 +1680,7 @@ impl CredSspContext {
+         ];
+ 
+         self.sspi_context
++            .library().ok_or_else(|| Error::new(ErrorKind::InternalError, "missing context"))?
+             .encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
+ 
+         let mut output = SecurityBufferRef::find_buffer(&buffers, BufferType::Token)?
+@@ -1587,6 +1692,10 @@ impl CredSspContext {
+     }
+ 
+     fn decrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
++        #[cfg(windows)]
++        if let Some(session) = self.sspi_context.native() {
++            return session.unprotect(input);
++        }
+         let mut input = input.to_vec();
+         let (signature, data) = input.split_at_mut(SIGNATURE_SIZE);
+         let mut buffers = vec![
+@@ -1594,7 +1703,8 @@ impl CredSspContext {
+             SecurityBufferRef::token_buf(signature),
+         ];
+ 
+-        self.sspi_context.decrypt_message(&mut buffers)?;
++        self.sspi_context.library().ok_or_else(|| Error::new(ErrorKind::InternalError, "missing context"))?
++            .decrypt_message(&mut buffers)?;
+ 
+         let output = SecurityBufferRef::buf_data(&buffers, BufferType::Data)?.to_vec();
+ 
+diff --git b/src/credssp/system_kerberos.rs b/src/credssp/system_kerberos.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8105d37fb9e001690bcbe9dc651b8488df5361e
+--- /dev/null
++++ b/src/credssp/system_kerberos.rs
+@@ -0,0 +1,202 @@
++//! Client-only SSPI bridge. Windows owns negotiation, KDC traffic and message
++//! protection. CredSSP still owns framing, peer version and binding checks.
++use std::{fmt, ptr};
++
++use secrecy::ExposeSecret;
++use windows::Win32::Foundation::{SEC_E_OK, SEC_I_CONTINUE_NEEDED};
++use windows::Win32::Security::Authentication::Identity::*;
++use windows::Win32::Security::Credentials::SecHandle;
++use windows::core::PCWSTR;
++use zeroize::Zeroizing;
++
++use crate::{CredentialsBuffers, Error, ErrorKind, Result, SecurityPackageType, SecurityStatus};
++
++const MAX_BUFFER: usize = 65536;
++
++fn failure() -> Error {
++    Error::new(ErrorKind::InvalidToken, "Windows SSPI operation failed")
++}
++
++fn unconfirmed() -> Error {
++    Error::new(ErrorKind::DowngradeDetected, "Windows did not confirm Kerberos")
++}
++
++fn count(n: usize) -> Result<u32> {
++    u32::try_from(n).map_err(|_| failure())
++}
++
++fn buffer(kind: u32, bytes: &mut [u8]) -> Result<SecBuffer> {
++    Ok(SecBuffer { BufferType: kind, cbBuffer: count(bytes.len())?, pvBuffer: bytes.as_mut_ptr().cast() })
++}
++
++fn descriptor(buffers: &mut [SecBuffer]) -> Result<SecBufferDesc> {
++    Ok(SecBufferDesc { ulVersion: SECBUFFER_VERSION, cBuffers: count(buffers.len())?, pBuffers: buffers.as_mut_ptr() })
++}
++
++// Only use offsets into our own allocation; never dereference a returned data pointer.
++fn part<'a>(storage: &'a [u8], b: &SecBuffer) -> Result<&'a [u8]> {
++    if b.cbBuffer == 0 { return Ok(&[]); }
++    let offset = b.pvBuffer.addr().checked_sub(storage.as_ptr().addr()).ok_or_else(failure)?;
++    storage.get(offset..).and_then(|s| s.get(..b.cbBuffer as usize)).ok_or_else(failure)
++}
++
++pub(super) struct Session {
++    credential: SecHandle,
++    context: Option<SecHandle>,
++    complete: bool,
++    sent: u32,
++    received: u32,
++}
++
++impl fmt::Debug for Session {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str("Windows SSPI context")
++    }
++}
++
++impl Drop for Session {
++    fn drop(&mut self) {
++        if let Some(context) = self.context.take() {
++            // SAFETY: this is the unique owner of the handle returned by ISC.
++            let _ = unsafe { DeleteSecurityContext(&context) };
++        }
++        // SAFETY: acquisition succeeded and no associated context remains in use.
++        let _ = unsafe { FreeCredentialsHandle(&self.credential) };
++    }
++}
++
++impl Session {
++    pub(super) fn acquire(buffers: &CredentialsBuffers) -> Result<Self> {
++        let CredentialsBuffers::AuthIdentity(identity) = buffers else { return Err(failure()) };
++        let password = &identity.password.expose_secret().0;
++        if identity.user.is_empty() || !identity.domain.is_empty() || password.is_empty() {
++            return Err(failure());
++        }
++        // SEC_WINNT_AUTH_IDENTITY_EXW.PackageList is an inclusion list. Only
++        // Kerberos is eligible, even on the first optimistic Negotiate step.
++        // Never acquire ambient credentials or retry without this restriction.
++        let mut packages: Vec<u16> = "Kerberos\0".encode_utf16().collect();
++        let auth = SEC_WINNT_AUTH_IDENTITY_EXW {
++            Version: SEC_WINNT_AUTH_IDENTITY_VERSION,
++            Length: count(size_of::<SEC_WINNT_AUTH_IDENTITY_EXW>())?,
++            Flags: 2, // SEC_WINNT_AUTH_IDENTITY_UNICODE
++            User: identity.user.as_ptr().cast_mut(),
++            UserLength: count(identity.user.len())?,
++            Password: password.as_ptr().cast_mut(),
++            PasswordLength: count(password.len())?,
++            PackageList: packages.as_mut_ptr(),
++            PackageListLength: count(packages.len() - 1)?,
++            ..Default::default()
++        };
++        let mut credential = SecHandle::default();
++        // SAFETY: input-only counted UTF-16 fields live through the synchronous
++        // call. The output handle is initialized on success and owned by Session.
++        unsafe {
++            AcquireCredentialsHandleW(PCWSTR::null(), NEGOSSP_NAME_W, SECPKG_CRED_OUTBOUND, None,
++                Some(ptr::from_ref(&auth).cast()), None, None, &mut credential, None)
++        }.map_err(|_| Error::new(ErrorKind::NoAuthenticatingAuthority, "Windows Kerberos unavailable"))?;
++        Ok(Self { credential, context: None, complete: false, sent: 0, received: 0 })
++    }
++
++    pub(super) fn step(&mut self, target: &str, input: &mut [u8], output: &mut Vec<u8>) -> Result<SecurityStatus> {
++        let first = self.context.is_none();
++        if self.complete || first != input.is_empty() || target.is_empty() || target.contains('\0') {
++            return Err(failure());
++        }
++        let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
++        let mut incoming = [buffer(SECBUFFER_TOKEN, input)?];
++        let incoming_desc = descriptor(&mut incoming)?;
++        let mut storage = vec![0; MAX_BUFFER];
++        let mut outgoing = [buffer(SECBUFFER_TOKEN, &mut storage)?];
++        let mut outgoing_desc = descriptor(&mut outgoing)?;
++        let flags = ISC_REQ_MUTUAL_AUTH | ISC_REQ_INTEGRITY | ISC_REQ_CONFIDENTIALITY
++            | ISC_REQ_USE_SESSION_KEY | ISC_REQ_CONNECTION | ISC_REQ_REPLAY_DETECT | ISC_REQ_SEQUENCE_DETECT;
++        let mut attrs = 0;
++        let mut next = SecHandle::default();
++        // SAFETY: both descriptors and their backing arrays live through ISC.
++        // No SSPI output allocation is requested. Only this session uses the handles.
++        let status = unsafe {
++            InitializeSecurityContextW(Some(&self.credential), self.context.as_ref().map(ptr::from_ref),
++                Some(target.as_ptr()), flags, 0, SECURITY_NATIVE_DREP,
++                (!first).then_some(ptr::from_ref(&incoming_desc)), 0, Some(&mut next),
++                Some(&mut outgoing_desc), &mut attrs, None)
++        };
++        if status.is_err() { return Err(failure()); }
++        self.context = Some(next);
++        let result = if status == SEC_I_CONTINUE_NEEDED && outgoing[0].cbBuffer != 0 {
++            SecurityStatus::ContinueNeeded
++        } else if status == SEC_E_OK && !first {
++            let required = ISC_RET_MUTUAL_AUTH | ISC_RET_CONFIDENTIALITY | ISC_RET_INTEGRITY;
++            if attrs & required != required || !self.is_kerberos() { return Err(unconfirmed()); }
++            self.complete = true;
++            SecurityStatus::Ok
++        } else {
++            return Err(unconfirmed());
++        };
++        output.clear();
++        output.extend_from_slice(part(&storage, &outgoing[0])?);
++        Ok(result)
++    }
++
++    fn is_kerberos(&self) -> bool {
++        let Some(context) = &self.context else { return false };
++        let mut info = SecPkgContext_NegotiationInfoW::default();
++        // SAFETY: the attribute selects precisely this output structure.
++        if unsafe { QueryContextAttributesW(context, SECPKG_ATTR_NEGOTIATION_INFO, ptr::from_mut(&mut info).cast()) }.is_err()
++            || info.PackageInfo.is_null() { return false; }
++        // SAFETY: the successful query owns PackageInfo and its terminated name until FreeContextBuffer.
++        let name = PCWSTR(unsafe { (*info.PackageInfo).Name });
++        let valid = info.NegotiationState == SECPKG_NEGOTIATION_COMPLETE && !name.is_null()
++            // SAFETY: non-null provider-owned string, still within its lifetime.
++            && unsafe { name.as_wide() }.iter().copied().eq("Kerberos".encode_utf16());
++        // SAFETY: release exactly the allocation returned by this query once.
++        let _ = unsafe { FreeContextBuffer(info.PackageInfo.cast()) };
++        valid
++    }
++
++    pub(super) fn completed_package(&self) -> Option<SecurityPackageType> {
++        (self.complete && self.is_kerberos()).then_some(SecurityPackageType::Kerberos)
++    }
++
++    fn established(&self) -> Result<&SecHandle> {
++        self.context.as_ref().filter(|_| self.complete).ok_or_else(unconfirmed)
++    }
++
++    pub(super) fn protect(&mut self, input: &[u8]) -> Result<Vec<u8>> {
++        let context = self.established()?;
++        let mut sizes = SecPkgContext_Sizes::default();
++        // SAFETY: SIZES writes a SecPkgContext_Sizes for the established handle.
++        unsafe { QueryContextAttributesW(context, SECPKG_ATTR_SIZES, ptr::from_mut(&mut sizes).cast()) }
++            .map_err(|_| failure())?;
++        let trailer = sizes.cbSecurityTrailer as usize;
++        let block = sizes.cbBlockSize as usize;
++        if !(1..=MAX_BUFFER).contains(&trailer) || block > MAX_BUFFER { return Err(failure()); }
++        let mut token = vec![0; trailer];
++        let mut data = Zeroizing::new(input.to_vec());
++        let mut padding = vec![0; block];
++        let mut buffers = [buffer(SECBUFFER_TOKEN, &mut token)?, buffer(SECBUFFER_DATA, &mut data)?,
++            buffer(SECBUFFER_PADDING, &mut padding)?];
++        let desc = descriptor(&mut buffers)?;
++        // SAFETY: buffers are disjoint, writable and sized by the same context.
++        if unsafe { EncryptMessage(context, 0, &desc, self.sent) } != SEC_E_OK { return Err(failure()); }
++        self.sent = self.sent.checked_add(1).ok_or_else(failure)?;
++        let mut result = part(&token, &buffers[0])?.to_vec();
++        result.extend_from_slice(part(&data, &buffers[1])?);
++        result.extend_from_slice(part(&padding, &buffers[2])?);
++        Ok(result)
++    }
++
++    pub(super) fn unprotect(&mut self, input: &[u8]) -> Result<Vec<u8>> {
++        let context = self.established()?;
++        let mut stream = Zeroizing::new(input.to_vec());
++        let mut buffers = [buffer(SECBUFFER_STREAM, &mut stream)?,
++            SecBuffer { BufferType: SECBUFFER_DATA, ..Default::default() }];
++        let desc = descriptor(&mut buffers)?;
++        let mut quality = u32::MAX;
++        // SAFETY: SSPI returns a DATA view into the writable STREAM buffer.
++        let status = unsafe { DecryptMessage(context, &desc, self.received, Some(&mut quality)) };
++        if status != SEC_E_OK || quality != 0 || buffers[1].BufferType != SECBUFFER_DATA { return Err(failure()); }
++        self.received = self.received.checked_add(1).ok_or_else(failure)?;
++        Ok(part(&stream, &buffers[1])?.to_vec())
++    }
++}

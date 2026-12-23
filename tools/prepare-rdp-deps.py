@@ -21,7 +21,37 @@ LOCK={
       'iso7816':('0.1.4', 'cd3c7e91da489667bb054f9cd2f1c60cc2ac4478a899f403d11dbc62189215b0', ()),
       'ironrdp-connector':('0.12.0', '0c7dc2114dd834136536b8381219fd192ceeda66039b9c7f391a468e3d046271', ()),
       'eframe':('0.35.0','8dc8234e2f681b2afd2b2e8c332fa614de2fddbdcb28d0acf5c420449682ea90',()),
+      'sspi':('0.24.0','4e20b6d9616102a3b3359890dd1ecc76960e0e659549e74d8a14ee3b0a26c59d',()),
 }
+
+# Only the library sources, manifest and notices are part of these overrides.
+# Pin the patch bytes and the complete output (relative path -> file digest).
+ADAPTERS = {
+    'sspi': ('sspi-system-kerberos.patch',
+             '33e5f146e6071d3882f95b49a8046fc24455454422c51de00ef2f65edfa57832',
+             '4b22972729fb195180cb0dd83e5d1770f1d06b93af834291c8aa3a8eb80917f8'),
+}
+
+
+def patched_library(name, files):
+    filename, patch_sha, tree_sha = ADAPTERS[name]
+    delta = (ROOT / 'tools' / 'patches' / filename).read_bytes()
+    check(hashlib.sha256(delta).hexdigest() == patch_sha, 'patch checksum mismatch: ' + filename)
+    with tempfile.TemporaryDirectory() as workdir:
+        work = Path(workdir)
+        for path, data in files.items():
+            if path.startswith('src/') or path in ('Cargo.toml', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE'):
+                output = work / path
+                output.parent.mkdir(exist_ok=True, parents=True)
+                output.write_bytes(data)
+        subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--no-index', '-'],
+                       cwd=work, input=delta, check=True)
+        patched = {p.relative_to(work).as_posix(): p.read_bytes()
+                   for p in work.rglob('*') if p.is_file()}
+    digests = {key: hashlib.sha256(data).hexdigest() for key, data in patched.items()}
+    actual = hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+    check(actual == tree_sha, 'unexpected patched source tree: ' + name)
+    return patched
 
 def check(ok,msg):
     if not ok:raise RuntimeError(msg)
@@ -44,6 +74,8 @@ def material(cargo,base,online,name):
             if member.isdir():continue
             p=PurePosixPath(member.name);check(member.isfile() and p.parts[0]==prefix and len(p.parts)>1 and '..' not in p.parts and '\\' not in member.name and ':' not in member.name and not p.is_absolute(),'unsafe archive member')
             key=PurePosixPath(*p.parts[1:]).as_posix();check(key not in files,'duplicate archive member');files[key]=arc.extractfile(member).read()
+    if name in ADAPTERS:
+        return prefix, patched_library(name, files)
     if name == 'accesskit_windows':
         # In-process Windows UIA provider: report the real owner for every node.
         source = 'src/node.rs'

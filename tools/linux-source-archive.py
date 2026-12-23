@@ -17,6 +17,9 @@ PREFIX = 'ptsr-src/'  # packaging/linux/ptsr.spec: %setup -n ptsr-src
 # Independently reviewed artwork. Update the corresponding digest when replacing
 # the 256x256 launcher or the 6x4 session atlas, not when rebuilding an archive.
 ARTWORK = {
+    # eframe includes this fallback at compile time, independently of the RPM launcher.
+    '.cargo-vendor/eframe-0.35.0/data/icon.png':
+        '9e076c34e32a0b0ef35c62ebf6be8b5594a4601e7bcd478b681e9eff1f327973',
     'crates/ptsr-desktop/assets/ptsr.png':
         '8b197acab5c94dcc1899a16495cf5fa95abdbb658d20ec5146a09da367bef1a7',
     'crates/ptsr-desktop/assets/session-icons.png':
@@ -91,9 +94,39 @@ def files():
         for extra in ('build.rs', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'PTSR-PATCH.md'):
             if (crate / extra).exists():
                 selected.add(crate / extra)
-        if name == 'eframe':
-            selected.add(crate / 'data/icon.png')
+        if name == 'eframe' and f'{path}/data/icon.png' not in ARTWORK:
+            raise ValueError('review the eframe fallback icon before packaging')
     return sorted((checked(path) for path in selected), key=lambda p: p.relative_to(ROOT).as_posix())
+
+
+def check_launcher(data):
+    # The RPM installs /usr/bin/ptsr and hicolor/.../apps/ptsr.png. An
+    # internally consistent archive can still point at an obsolete launcher.
+    required = {'Type': 'Application', 'Exec': 'ptsr', 'Icon': 'ptsr', 'Terminal': 'false'}
+    remaining = set(required)
+    section = None
+    seen = False
+    for raw in data.decode('utf8').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('['):
+            section = line
+            if section == '[Desktop Entry]':
+                if seen:
+                    raise ValueError('invalid desktop launcher: repeated Desktop Entry')
+                seen = True
+            continue
+        if section != '[Desktop Entry]':
+            continue
+        key, sep, value = line.partition('=')
+        key = key.strip()
+        if key in required:
+            if not sep or key not in remaining or required[key] != value.strip():
+                raise ValueError(f'invalid desktop launcher: {key}')
+            remaining.remove(key)
+    if remaining:
+        raise ValueError('invalid desktop launcher: missing ' + ', '.join(sorted(remaining)))
 
 
 def contents():
@@ -103,6 +136,8 @@ def contents():
             raise ValueError(f'missing or empty input: {path}')
         name = path.relative_to(ROOT).as_posix()
         data = path.read_bytes()
+        if name == 'packaging/linux/ptsr.desktop':
+            check_launcher(data)
         if name in ARTWORK and hashlib.sha256(data).hexdigest() != ARTWORK[name]:
             raise ValueError(f'unexpected artwork: {name}')
         result[PREFIX + name] = data

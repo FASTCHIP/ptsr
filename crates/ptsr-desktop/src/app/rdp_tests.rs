@@ -5,6 +5,9 @@ use super::{
 use egui::{Color32, FullOutput, Modifiers, PointerButton, Pos2, Rect, accesskit};
 use ptsr_model::rdp::{Button as RdpButton, Input, Screen};
 
+#[path = "rdp_delivery_tests.rs"]
+mod d2_delivery;
+
 fn fixture_rdp() -> (PtsrApp, egui::Context, Sender<Event>, Receiver<Command>) {
     let (mut app, event, cmd) = fixture();
     let ctx = egui::Context::default();
@@ -1549,6 +1552,137 @@ fn the_caption_never_turns_an_unmeasured_value_into_zero() {
 }
 
 #[test]
+fn rdp_first_paint_does_not_forward_previous_click() {
+    // Input is sampled before the app drains events. A reconnect can replace
+    // the surface between that sample and this very same frame's paint.
+    for (separate_pixels, switch) in [(false, false), (true, false), (false, true)] {
+        let (mut app, ctx, tx, cmd) = fixture_rdp();
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        cmd.try_recv().unwrap();
+        let state = |stage| {
+            tx.send(Event::State {
+                pane,
+                stage,
+                message: String::new(),
+            })
+            .unwrap();
+        };
+        let paint = |screen: &Screen, red| {
+            assert!(screen.update(80, 60, &[red, 8, 7, 255].repeat(80 * 60)));
+        };
+        let old = Screen::default();
+        paint(&old, 8);
+        state(Stage::Connected);
+        tx.send(Event::RdpScreen { pane, screen: old }).unwrap();
+        let old_frame = frame(&mut app, &ctx, 0.1, vec![]);
+        let pos = image_rect(&old_frame).center();
+        frame(&mut app, &ctx, 0.2, vec![egui::Event::PointerMoved(pos)]);
+        assert_no_input(&cmd, pane);
+        let click = || {
+            vec![
+                egui::Event::PointerMoved(pos),
+                mouse(pos, PointerButton::Primary, true),
+                mouse(pos, PointerButton::Primary, false),
+            ]
+        };
+        let other = if switch {
+            app.pick_profile("rdp", true);
+            let other = app.ws.active.unwrap();
+            assert_ne!(other, pane);
+            cmd.try_recv().unwrap();
+            tx.send(Event::State {
+                pane: other,
+                stage: Stage::Connected,
+                message: String::new(),
+            })
+            .unwrap();
+            let screen = Screen::default();
+            paint(&screen, 15);
+            tx.send(Event::RdpScreen {
+                pane: other,
+                screen,
+            })
+            .unwrap();
+            frame(&mut app, &ctx, 0.23, vec![]);
+            assert_no_input(&cmd, other);
+            app.ws.focus(pane);
+            Some(other)
+        } else {
+            None
+        };
+        let stale = click();
+        state(Stage::Connecting);
+        state(Stage::Connected);
+        let next = Screen::default();
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: next.clone(),
+        })
+        .unwrap();
+        if separate_pixels {
+            frame(&mut app, &ctx, 0.3, vec![]);
+            assert_no_input(&cmd, pane);
+        }
+        paint(&next, 20);
+        if let Some(other) = other {
+            // Pass one uploads the new image, but only the other tab reaches
+            // the display. The first tab still has not shown the new image.
+            let mut passes = 0;
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 720.))),
+                    time: Some(0.35),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.show(ui);
+                    passes += 1;
+                    if passes == 1 {
+                        app.ws.focus(other);
+                        ui.ctx()
+                            .request_discard("switch while laying out the first image");
+                    }
+                },
+            );
+            assert!(passes >= 2);
+            assert_eq!(app.ws.active, Some(other));
+            let hidden = out
+                .textures_delta
+                .set
+                .iter()
+                .find(|(_, d)| {
+                    let egui::ImageData::Color(img) = &d.image;
+                    img.size == [80, 60] && img.pixels[0] == Color32::from_rgb(20, 8, 7)
+                })
+                .expect("discarded upload")
+                .0;
+            assert!(
+                !out.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == hidden)
+                )
+            );
+            app.ws.focus(pane);
+        }
+        let shown = frame(&mut app, &ctx, 0.4, stale);
+        assert!(image_rect(&shown).contains(pos));
+        assert_no_input(&cmd, pane);
+
+        // Ordinary updates to the same image must not eat the next click.
+        paint(&next, 42);
+        frame(&mut app, &ctx, 0.5, click());
+        let buttons: Vec<_> = drain_input(&cmd, pane)
+            .into_iter()
+            .filter_map(|input| match input {
+                Input::Button { down, .. } => Some(down),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons, [true, false]);
+    }
+}
+
+#[test]
 fn rdp_retry_drops_old_picture_and_reading_before_new_screen() {
     use ptsr_model::rdp::metrics::Reading;
     let (mut app, ctx, tx, cmd) = fixture_rdp();
@@ -1696,6 +1830,50 @@ fn stop_rdp_text_waits_for_the_worker_and_targets_one_pane() {
     app.ws.focus(ids[0]);
     let other = frame(&mut app, &ctx, 1.0, vec![]);
     assert!(has_text(&other, "Буфер сейчас: оба направления") && has_text(&other, stop));
+}
+
+#[test]
+fn d2_stop_waits_for_confirmation_only_on_selected_tab() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    let mut panes = Vec::new();
+    for _ in 0..2 {
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        panes.push(pane);
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        })
+        .unwrap();
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap();
+        tx.send(Event::RdpDriveAccess {
+            pane,
+            access: Some(ptsr_model::rdp::DriveAccess::SingleFile),
+        })
+        .unwrap();
+    }
+    let out = frame(&mut app, &ctx, 0.1, vec![]);
+    click_at(&mut app, &ctx, 0.4, label(&out, "Отключить P:"));
+    assert!(
+        cmd.try_iter()
+            .any(|c| matches!(c, Command::StopRdpDrive { pane } if pane == panes[1]))
+    );
+    let pending = "Отключение P: не подтверждено";
+    assert!(has_text(&frame(&mut app, &ctx, 0.6, vec![]), pending));
+    app.ws.focus(panes[0]);
+    assert!(!has_text(&frame(&mut app, &ctx, 0.8, vec![]), pending));
+    app.ws.focus(panes[1]);
+    tx.send(Event::RdpDriveAccess {
+        pane: panes[1],
+        access: None,
+    })
+    .unwrap();
+    assert!(!has_text(&frame(&mut app, &ctx, 1.0, vec![]), pending));
 }
 
 #[test]
@@ -2768,8 +2946,12 @@ fn the_revoke_button_sends_one_command_for_the_folder_and_a_refusal_keeps_it() {
     time += 0.1;
     let shot = frame(&mut app, &ctx, time, vec![]);
     assert!(
-        has_text(&shot, "Чтение согласия"),
+        has_text(&shot, "Сохранение согласия"),
         "the page waits for the store instead of clearing itself"
+    );
+    assert!(
+        !has_text(&shot, "Чтение согласия"),
+        "a revoke is a write, not a read"
     );
     tx.send(Event::RdpShare {
         request: app.ws.share.pending_id().unwrap(),
@@ -3120,4 +3302,669 @@ fn print_end_before_first_frame() {
 #[test]
 fn print_end_after_collection() {
     ended_print(Stage::Failed, true, false);
+}
+
+/// D2 user path for text sharing: both directions start off, every direction
+/// is chosen explicitly, cancelling sends nothing and saving carries the
+/// selected policy for the edited profile only, in both languages and for
+/// different profiles.
+#[test]
+fn text_direction_choice_is_off_by_default_explicit_and_cancelled_cleanly() {
+    use crate::forms::ProfileForm;
+    let (mut app, ctx, _tx, cmd) = fixture_rdp();
+    let mut second = app.ws.snapshot.profiles.last().unwrap().clone();
+    second.id = "rdp2".into();
+    second.name = "Second fixture".into();
+    second.host = "second.invalid".into();
+    second.rdp_options.clipboard = Default::default();
+    app.ws.snapshot.profiles.push(second);
+    let mut now = 0.1;
+    for (lang, id) in [(Language::Ru, "rdp"), (Language::En, "rdp2")] {
+        app.ws.snapshot.settings.language = lang;
+        let mut profile = app
+            .ws
+            .snapshot
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .clone();
+        profile.rdp_options.clipboard = Default::default();
+        let experience = lang.text("Взаимодействие", "Experience");
+        let from_local = lang.text(
+            "Из системного буфера в сеанс",
+            "System clipboard to session",
+        );
+        let from_remote = lang.text("Из сеанса в системный буфер", "Session to system clipboard");
+        let off = lang.text("Канал выключен", "Channel off");
+        let to_only = lang.text("Только в сеанс", "To session only");
+        let both = lang.text("Оба направления", "Both directions");
+        let save_label = lang.text("Сохранить", "Save");
+        let cancel = lang.text("Отмена", "Cancel");
+        for save in [false, true] {
+            app.dialog = Some(Dialog::Profile(ProfileForm::new(
+                Some(profile.clone()),
+                String::new(),
+            )));
+            frame(&mut app, &ctx, now, vec![]);
+            now += 0.3;
+            super::tests::click_text(&mut app, &ctx, now, experience);
+            let shot = frame(&mut app, &ctx, now + 0.05, vec![]);
+            assert!(has_text(&shot, off), "defaults to off for {id}");
+            assert!(has_text(&shot, from_local));
+            assert!(has_text(&shot, from_remote));
+            now += 0.3;
+            super::tests::click_text(&mut app, &ctx, now, from_local);
+            let shot = frame(&mut app, &ctx, now + 0.05, vec![]);
+            assert!(has_text(&shot, to_only));
+            assert!(!has_text(&shot, off));
+            now += 0.3;
+            super::tests::click_text(&mut app, &ctx, now, from_remote);
+            let shot = frame(&mut app, &ctx, now + 0.05, vec![]);
+            assert!(has_text(&shot, both));
+            now += 0.3;
+            if save {
+                cmd.try_iter().for_each(drop);
+                super::tests::click_text(&mut app, &ctx, now, save_label);
+                let saved: Vec<_> = cmd
+                    .try_iter()
+                    .filter_map(|command| match command {
+                        Command::SaveProfile { draft, .. } => Some(draft),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(saved.len(), 1, "one Save, one command");
+                assert_eq!(saved[0].id.as_deref(), Some(id));
+                assert!(saved[0].rdp_options.clipboard.to_remote);
+                assert!(saved[0].rdp_options.clipboard.to_local);
+            } else {
+                cmd.try_iter().for_each(drop);
+                super::tests::click_text(&mut app, &ctx, now, cancel);
+                frame(&mut app, &ctx, now + 0.05, vec![]);
+                assert!(app.dialog.is_none());
+                assert!(
+                    cmd.try_iter()
+                        .all(|command| !matches!(command, Command::SaveProfile { .. })),
+                    "Cancel never saves the checked directions"
+                );
+            }
+            now += 0.3;
+        }
+    }
+}
+
+/// D2 user path for files and disks: single-file and read-only grants are
+/// explicit confirmations, produce exactly one command for the edited profile,
+/// show a write progress label, and ignore another profile's answer, in both
+/// languages and for different profiles.
+#[test]
+fn single_file_and_read_only_folder_grants_confirm_exactly_this_profile() {
+    use crate::forms::ProfileForm;
+    for (lang, id, other) in [(Language::Ru, "rdp", "rdp2"), (Language::En, "rdp2", "rdp")] {
+        let (mut app, ctx, tx, cmd) = fixture_rdp();
+        app.ws.snapshot.settings.language = lang;
+        let mut second = app.ws.snapshot.profiles.last().unwrap().clone();
+        second.id = "rdp2".into();
+        second.name = "Second fixture".into();
+        second.host = "second.invalid".into();
+        app.ws.snapshot.profiles.push(second);
+        let profile = app
+            .ws
+            .snapshot
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .clone();
+        app.dialog = Some(Dialog::Profile(ProfileForm::new(
+            Some(profile),
+            String::new(),
+        )));
+        let tab = lang.text("Локальная папка", "Local folder");
+        let no_disk = lang.text("Диск не передаётся", "No disk is shared");
+        let one_file = lang.text("Один файл (только чтение)", "One file (read only)");
+        let allow_read = lang.text("Разрешить чтение", "Allow reading");
+        let path_label = lang.text("Абсолютный локальный путь", "Absolute local path");
+        let saving = lang.text("Сохранение согласия", "Saving the grant");
+        let reading = lang.text("Чтение согласия", "Reading the grant");
+        let one_shared = lang.text(
+            "Разрешён один файл, только чтение",
+            "One file shared, read only",
+        );
+        let read_only_folder = lang.text("Папка (только чтение)", "Folder (read only)");
+        let allow_read_only = lang.text("Разрешить только чтение", "Allow read-only access");
+        let folder_shared = lang.text("Разрешена папка, только чтение", "Folder shared, read only");
+        let mut t = 0.1;
+        frame(&mut app, &ctx, t, vec![]);
+        t += 0.2;
+        super::tests::click_text(&mut app, &ctx, t, tab);
+        cmd.try_iter().for_each(drop); // initial status read
+        let read = app.ws.share.pending_id().expect("initial read");
+        tx.send(Event::RdpShare {
+            request: read,
+            profile: other.into(),
+            root: Some(std::path::PathBuf::from("foreign-fixture")),
+            error: None,
+        })
+        .unwrap();
+        t += 0.1;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        assert!(
+            !has_text(&shot, "foreign-fixture") && has_text(&shot, reading),
+            "another profile's read answer is ignored ({lang:?})"
+        );
+        tx.send(Event::RdpShare {
+            request: read,
+            profile: id.into(),
+            root: None,
+            error: None,
+        })
+        .unwrap();
+        t += 0.2;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        assert!(has_text(&shot, no_disk), "no grant for {id}");
+        // Single file, read only.
+        t += 0.2;
+        super::tests::click_text(&mut app, &ctx, t, one_file);
+        let shot = frame(&mut app, &ctx, t + 0.05, vec![]);
+        assert!(has_text(&shot, allow_read));
+        let file = std::env::temp_dir().join(format!("ptsr-d2-{id}-file.txt"));
+        let file_text = file.to_string_lossy().into_owned();
+        t += 0.3;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        let pos = label(&shot, path_label) + egui::Vec2::new(155., 0.);
+        click_at(&mut app, &ctx, t + 0.1, pos);
+        frame(
+            &mut app,
+            &ctx,
+            t + 0.2,
+            vec![egui::Event::Text(file_text.clone())],
+        );
+        t += 0.4;
+        super::tests::click_text(&mut app, &ctx, t, allow_read);
+        let sent: Vec<_> = cmd.try_iter().collect();
+        assert_eq!(sent.len(), 1, "one confirmation, one write: {sent:?}");
+        let waiting = app.ws.share.pending_id().expect("file write in flight");
+        match &sent[0] {
+            Command::SetRdpFile {
+                request,
+                profile,
+                path,
+            } => {
+                assert_eq!(*request, waiting);
+                assert_eq!(profile, id);
+                assert_eq!(path, &file);
+            }
+            other => panic!("expected SetRdpFile, got {other:?}"),
+        }
+        t += 0.1;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        assert!(has_text(&shot, saving));
+        assert!(!has_text(&shot, reading));
+        // Another profile's answer is ignored while this profile is waiting.
+        tx.send(Event::RdpFileShare {
+            request: waiting,
+            profile: other.into(),
+            path: file.clone(),
+            error: None,
+        })
+        .unwrap();
+        t += 0.1;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        assert!(
+            has_text(&shot, saving),
+            "a foreign profile's answer is not presented as this grant"
+        );
+        tx.send(Event::RdpFileShare {
+            request: waiting,
+            profile: id.into(),
+            path: file.clone(),
+            error: None,
+        })
+        .unwrap();
+        t += 0.1;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        assert!(has_text(&shot, one_shared));
+        assert!(has_text(&shot, &file_text));
+        // Read-only folder.
+        t += 0.3;
+        super::tests::click_text(&mut app, &ctx, t, read_only_folder);
+        let shot = frame(&mut app, &ctx, t + 0.05, vec![]);
+        assert!(has_text(&shot, allow_read_only));
+        let folder = std::env::temp_dir().join(format!("ptsr-d2-{id}-folder"));
+        let folder_text = folder.to_string_lossy().into_owned();
+        t += 0.3;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        let pos = label(&shot, path_label) + egui::Vec2::new(155., 0.);
+        click_at(&mut app, &ctx, t + 0.1, pos);
+        frame(
+            &mut app,
+            &ctx,
+            t + 0.2,
+            vec![egui::Event::Text(folder_text.clone())],
+        );
+        t += 0.4;
+        super::tests::click_text(&mut app, &ctx, t, allow_read_only);
+        let sent: Vec<_> = cmd.try_iter().collect();
+        assert_eq!(
+            sent.len(),
+            1,
+            "one confirmation, one folder write: {sent:?}"
+        );
+        let waiting = app.ws.share.pending_id().expect("folder write in flight");
+        match &sent[0] {
+            Command::SetRdpReadOnlyFolder {
+                request,
+                profile,
+                root,
+            } => {
+                assert_eq!(*request, waiting);
+                assert_eq!(profile, id);
+                assert_eq!(root, &folder);
+            }
+            other => panic!("expected SetRdpReadOnlyFolder, got {other:?}"),
+        }
+        tx.send(Event::RdpReadOnlyFolder {
+            request: waiting,
+            profile: id.into(),
+            root: folder.clone(),
+            error: None,
+        })
+        .unwrap();
+        t += 0.2;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        assert!(has_text(&shot, folder_shared));
+        assert!(has_text(&shot, &folder_text));
+    }
+}
+
+/// Correct addressee for text sharing: a saved profile with sharing on cannot
+/// be moved to another destination without turning both directions off first;
+/// after that the same edit saves normally, in both languages.
+#[test]
+fn moving_text_sharing_to_another_destination_requires_fresh_consent() {
+    use crate::forms::ProfileForm;
+    use ptsr_model::rdp::clipboard::Policy;
+    for lang in [Language::Ru, Language::En] {
+        let (mut app, ctx, _tx, cmd) = fixture_rdp();
+        app.ws.snapshot.settings.language = lang;
+        let mut profile = app.ws.snapshot.profiles.last().unwrap().clone();
+        profile.rdp_options.clipboard = Policy {
+            to_remote: true,
+            to_local: true,
+        };
+        let original_host = profile.host.clone();
+        app.dialog = Some(Dialog::Profile(ProfileForm::new(
+            Some(profile),
+            String::new(),
+        )));
+        let experience = lang.text("Взаимодействие", "Experience");
+        let general = lang.text("Общие", "General");
+        let both = lang.text("Оба направления", "Both directions");
+        let off = lang.text("Канал выключен", "Channel off");
+        let from_local = lang.text(
+            "Из системного буфера в сеанс",
+            "System clipboard to session",
+        );
+        let from_remote = lang.text("Из сеанса в системный буфер", "Session to system clipboard");
+        let save_label = lang.text("Сохранить", "Save");
+        let refused = lang.text("назначения", "destination");
+        let mut t = 0.1;
+        frame(&mut app, &ctx, t, vec![]);
+        t += 0.2;
+        super::tests::click_text(&mut app, &ctx, t, experience);
+        let shot = frame(&mut app, &ctx, t + 0.05, vec![]);
+        assert!(has_text(&shot, both));
+        t += 0.3;
+        super::tests::click_text(&mut app, &ctx, t, general);
+        t += 0.3;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        let pos = label(&shot, &original_host);
+        click_at(&mut app, &ctx, t + 0.1, pos);
+        let end = |pressed| egui::Event::Key {
+            key: Key::End,
+            physical_key: Some(Key::End),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, &ctx, t + 0.15, vec![end(true)]);
+        frame(
+            &mut app,
+            &ctx,
+            t + 0.2,
+            vec![end(false), egui::Event::Text(".other".into())],
+        );
+        t += 0.4;
+        let shot = frame(&mut app, &ctx, t, vec![]);
+        assert!(
+            has_text(&shot, refused),
+            "moving active sharing to a new destination is refused ({lang:?})"
+        );
+        cmd.try_iter().for_each(drop);
+        super::tests::click_text(&mut app, &ctx, t + 0.2, save_label);
+        assert!(
+            cmd.try_iter()
+                .all(|command| !matches!(command, Command::SaveProfile { .. })),
+            "the blocked form must not save"
+        );
+        // Turn both directions off and save the same destination change.
+        t += 0.6;
+        super::tests::click_text(&mut app, &ctx, t, experience);
+        super::tests::click_text(&mut app, &ctx, t + 0.3, from_local);
+        super::tests::click_text(&mut app, &ctx, t + 0.6, from_remote);
+        let shot = frame(&mut app, &ctx, t + 0.7, vec![]);
+        assert!(has_text(&shot, off));
+        super::tests::click_text(&mut app, &ctx, t + 0.9, save_label);
+        let saved: Vec<_> = cmd
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::SaveProfile { draft, .. } => Some(draft),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved.len(), 1, "sharing off lets the edit save");
+        assert_eq!(saved[0].host, format!("{original_host}.other"));
+        assert!(!saved[0].rdp_options.clipboard.to_remote);
+        assert!(!saved[0].rdp_options.clipboard.to_local);
+    }
+}
+
+/// Live revocation is scoped to the pane that owns the access, never its
+/// neighbour or the profile: stopping one pane's text sharing or drive leaves
+/// the other pane's state and controls intact, and every caption is localized.
+#[test]
+fn live_stop_is_pane_scoped_and_localized_in_both_languages() {
+    use ptsr_model::rdp::DriveAccess::{SingleFile, WritableFolder};
+    use ptsr_model::rdp::clipboard::Policy;
+    for lang in [Language::Ru, Language::En] {
+        let (mut app, ctx, tx, cmd) = fixture_rdp();
+        app.ws.snapshot.settings.language = lang;
+        let mut panes = Vec::new();
+        for (i, access) in [WritableFolder, SingleFile].into_iter().enumerate() {
+            app.pick_profile("rdp", true);
+            let pane = app.ws.active.unwrap();
+            panes.push(pane);
+            tx.send(Event::State {
+                pane,
+                stage: Stage::Connected,
+                message: String::new(),
+            })
+            .unwrap();
+            tx.send(Event::RdpScreen {
+                pane,
+                screen: Screen::default(),
+            })
+            .unwrap();
+            tx.send(Event::RdpDriveAccess {
+                pane,
+                access: Some(access),
+            })
+            .unwrap();
+            tx.send(Event::RdpTextAccess {
+                pane,
+                policy: if i == 0 {
+                    Policy {
+                        to_remote: true,
+                        to_local: true,
+                    }
+                } else {
+                    Policy {
+                        to_remote: false,
+                        to_local: true,
+                    }
+                },
+                ready: true,
+            })
+            .unwrap();
+        }
+        let drive_rw = format!(
+            "{} P: {}",
+            lang.text("Сейчас", "Now"),
+            lang.text("папка, чтение и запись", "folder, read and write")
+        );
+        let drive_file = format!(
+            "{} P: {}",
+            lang.text("Сейчас", "Now"),
+            lang.text("один файл, только чтение", "one file, read only")
+        );
+        let text_both = lang.text(
+            "Буфер сейчас: оба направления",
+            "Clipboard now: both directions",
+        );
+        let text_recv = lang.text(
+            "Буфер сейчас: только из сеанса",
+            "Clipboard now: from session only",
+        );
+        let text_off = lang.text("Буфер сейчас: выключен", "Clipboard now: off");
+        let stop_text = lang.text("Остановить обмен текстом", "Stop text sharing");
+        let stop_drive = lang.text("Отключить P:", "Disconnect P:");
+        app.ws.focus(panes[0]);
+        let first = frame(&mut app, &ctx, 0.2, vec![]);
+        assert!(has_text(&first, text_both) && has_text(&first, &drive_rw));
+        cmd.try_iter().for_each(drop);
+        super::tests::click_text(&mut app, &ctx, 0.6, stop_text);
+        let sent: Vec<_> = cmd
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::StopRdpText { pane } => Some(pane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [panes[0]], "only the focused pane is stopped");
+        tx.send(Event::RdpTextAccess {
+            pane: panes[0],
+            policy: Policy::default(),
+            ready: false,
+        })
+        .unwrap();
+        let after = frame(&mut app, &ctx, 0.8, vec![]);
+        assert!(has_text(&after, text_off) && !has_text(&after, stop_text));
+        app.ws.focus(panes[1]);
+        let other = frame(&mut app, &ctx, 1.0, vec![]);
+        assert!(has_text(&other, text_recv) && has_text(&other, &drive_file));
+        assert!(has_text(&other, stop_drive) && has_text(&other, stop_text));
+        cmd.try_iter().for_each(drop);
+        super::tests::click_text(&mut app, &ctx, 1.4, stop_drive);
+        let sent: Vec<_> = cmd
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::StopRdpDrive { pane } => Some(pane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [panes[1]], "only the focused pane's drive is stopped");
+        tx.send(Event::RdpDriveAccess {
+            pane: panes[1],
+            access: None,
+        })
+        .unwrap();
+        let b_after = frame(&mut app, &ctx, 1.6, vec![]);
+        assert!(!has_text(&b_after, &drive_file) && !has_text(&b_after, stop_drive));
+        app.ws.focus(panes[0]);
+        let a_again = frame(&mut app, &ctx, 1.8, vec![]);
+        assert!(
+            has_text(&a_again, &drive_rw),
+            "stopping the neighbour's drive leaves this pane's drive in place"
+        );
+    }
+}
+
+/// Batch revocation in the security center names each affected profile,
+/// carries their exact identities in the confirmation command, and is fully
+/// localized for both languages. Live panes and saved profiles stay distinct.
+#[test]
+fn security_center_revokes_saved_permissions_in_both_languages() {
+    use ptsr_model::rdp::clipboard::Policy;
+    use ptsr_model::{DriveOverview, SecurityOverview};
+    for lang in [Language::Ru, Language::En] {
+        let (mut app, ctx, tx, cmd) = fixture_rdp();
+        app.ws.snapshot.settings.language = lang;
+        let mut second = app.ws.snapshot.profiles.last().unwrap().clone();
+        second.id = "rdp2".into();
+        second.name = "Second fixture".into();
+        second.host = "second.invalid".into();
+        second.rdp_options.clipboard = Policy {
+            to_remote: true,
+            to_local: false,
+        };
+        let first = app.ws.snapshot.profiles.last_mut().unwrap();
+        first.rdp_options.clipboard = Policy {
+            to_remote: true,
+            to_local: true,
+        };
+        app.ws.snapshot.profiles.push(second);
+        frame(&mut app, &ctx, 0.1, vec![]);
+        super::tests::click_text(&mut app, &ctx, 0.4, lang.text("Безопасность…", "Security…"));
+        let requests: Vec<u64> = cmd
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::ReadSecurityOverview { request } => Some(request),
+                _ => None,
+            })
+            .collect();
+        let [request] = requests[..] else {
+            panic!("expected one overview read");
+        };
+        let drives = DriveOverview {
+            writable: 1,
+            read_only: 2,
+            files: 1,
+            revision: Default::default(),
+        };
+        tx.send(Event::SecurityOverview {
+            request,
+            overview: Some(SecurityOverview {
+                ssh_pins: 0,
+                rdp_pins: 0,
+                drives: drives.clone(),
+                to_remote: 2,
+                to_local: 1,
+                drafts_used: Some(0),
+            }),
+        })
+        .unwrap();
+        let ready = frame(&mut app, &ctx, 0.6, vec![]);
+        assert!(has_text(
+            &ready,
+            &format!("{} 2", lang.text("На сервер:", "To server:"))
+        ));
+        assert!(has_text(
+            &ready,
+            &format!("{} 1", lang.text("С сервера:", "From server:"))
+        ));
+        assert!(has_text(
+            &ready,
+            &format!("{} 2", lang.text("Профилей RDP:", "RDP profiles:"))
+        ));
+        assert!(has_text(
+            &ready,
+            &format!("{} 1", lang.text("Папки с записью:", "Writable folders:"))
+        ));
+        super::tests::click_text(
+            &mut app,
+            &ctx,
+            0.9,
+            lang.text("Отключить обмен текстом…", "Disable text sharing…"),
+        );
+        let confirm = frame(&mut app, &ctx, 1.1, vec![]);
+        assert!(has_text(
+            &confirm,
+            lang.text(
+                "Отключить оба направления во всех этих профилях?",
+                "Disable both directions in all these profiles?"
+            )
+        ));
+        super::tests::click_text(
+            &mut app,
+            &ctx,
+            1.4,
+            lang.text("Подтвердить отключение", "Confirm disabling"),
+        );
+        let sent: Vec<_> = cmd.try_iter().collect();
+        let [Command::RevokeRdpText { request, expected }] = &sent[..] else {
+            panic!("expected one text revocation: {sent:?}");
+        };
+        let mut ids: Vec<_> = expected.iter().map(|p| p.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["rdp", "rdp2"], "both saved recipients are named");
+        tx.send(Event::RdpTextRevoked {
+            request: *request,
+            saved: true,
+        })
+        .unwrap();
+        let done = frame(&mut app, &ctx, 1.6, vec![]);
+        assert!(has_text(
+            &done,
+            lang.text(
+                "Обмен текстом отключён в профилях RDP.",
+                "Text sharing disabled in saved RDP profiles."
+            )
+        ));
+        // Reopen the overview for the saved folder grants.
+        super::tests::click_text(&mut app, &ctx, 1.9, lang.text("Закрыть", "Close"));
+        frame(&mut app, &ctx, 2.0, vec![]);
+        super::tests::click_text(&mut app, &ctx, 2.3, lang.text("Безопасность…", "Security…"));
+        let requests: Vec<u64> = cmd
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::ReadSecurityOverview { request } => Some(request),
+                _ => None,
+            })
+            .collect();
+        let [request] = requests[..] else {
+            panic!("expected one reopened overview read");
+        };
+        tx.send(Event::SecurityOverview {
+            request,
+            overview: Some(SecurityOverview {
+                ssh_pins: 0,
+                rdp_pins: 0,
+                drives: drives.clone(),
+                to_remote: 0,
+                to_local: 0,
+                drafts_used: Some(0),
+            }),
+        })
+        .unwrap();
+        frame(&mut app, &ctx, 2.5, vec![]);
+        super::tests::click_text(
+            &mut app,
+            &ctx,
+            2.8,
+            lang.text(
+                "Отозвать доступ к файлам и папкам…",
+                "Revoke file and folder access…",
+            ),
+        );
+        frame(&mut app, &ctx, 3.0, vec![]);
+        super::tests::click_text(
+            &mut app,
+            &ctx,
+            3.3,
+            lang.text("Подтвердить отзыв", "Confirm revocation"),
+        );
+        let sent: Vec<_> = cmd.try_iter().collect();
+        let [Command::RevokeRdpDrives { request, expected }] = &sent[..] else {
+            panic!("expected one drive revocation: {sent:?}");
+        };
+        assert_eq!(
+            (expected.writable, expected.read_only, expected.files),
+            (1, 2, 1),
+            "the command carries the counts the person confirmed"
+        );
+        tx.send(Event::RdpDrivesRevoked {
+            request: *request,
+            saved: true,
+        })
+        .unwrap();
+        let done = frame(&mut app, &ctx, 3.5, vec![]);
+        assert!(has_text(
+            &done,
+            lang.text(
+                "Сохранённые разрешения на файлы и папки RDP отозваны.",
+                "Saved RDP file and folder permissions revoked."
+            )
+        ));
+    }
 }

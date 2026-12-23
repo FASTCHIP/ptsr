@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod support;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,6 +30,10 @@ fn write(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 
 #[test]
 fn imported_rdp_domain_user_can_save_a_manual_password_and_resolution_then_reopen() {
+    #[cfg(target_os = "linux")]
+    if !support::child(true) {
+        return;
+    }
     use ptsr_model::{SecretText, rdp::Resolution};
     let tmp = fixture();
     let root = tmp.path();
@@ -397,7 +403,10 @@ fn protected_local_copy_has_distinct_binding_and_strict_framing() {
     assert!(decrypt_data(&bytes[12..], Scope::User, Some(b"PTSR.EditorRecovery.v1")).is_err());
     assert!(preview_import_file(&path, ImportFormat::NativeJson).is_err());
     let mode = ImportFormat::LocalProtected;
-    assert!(preview_import_file(&plain, mode).is_err());
+    assert!(matches!(
+        preview_import_file(&plain, mode),
+        Err(Error::InvalidProtectedCopy)
+    ));
     assert!(store.export_protected_file(&path).is_err());
     assert!(fs::read(&path).unwrap() == bytes);
     let bad = root.join("invalid.ptsr");
@@ -414,19 +423,25 @@ fn protected_local_copy_has_distinct_binding_and_strict_framing() {
         bytes[..bytes.len() - 1].to_vec(),
     ] {
         fs::write(&bad, invalid).unwrap();
-        assert!(preview_import_file(&bad, mode).is_err());
+        assert!(matches!(
+            preview_import_file(&bad, mode),
+            Err(Error::InvalidProtectedCopy)
+        ));
     }
     for i in [7, 8, bytes.len() - 1] {
         let mut corrupt = bytes.clone();
         corrupt[i] ^= 1;
         fs::write(&bad, corrupt).unwrap();
-        assert!(preview_import_file(&bad, mode).is_err());
+        assert!(matches!(
+            preview_import_file(&bad, mode),
+            Err(Error::InvalidProtectedCopy)
+        ));
     }
     let file = fs::File::create(&bad).unwrap();
     file.set_len(16 * 1024 * 1024).unwrap();
     assert!(matches!(
         preview_import_file(&bad, mode),
-        Err(Error::InvalidInput(_))
+        Err(Error::InvalidProtectedCopy)
     ));
     file.set_len(16 * 1024 * 1024 + 1).unwrap();
     assert!(matches!(preview_import_file(&bad, mode), Err(Error::Limit)));
@@ -442,6 +457,10 @@ fn protected_local_copy_has_distinct_binding_and_strict_framing() {
 #[cfg(not(windows))]
 #[test]
 fn protected_local_copy_never_falls_back_to_plain_json() {
+    #[cfg(target_os = "linux")]
+    if !support::child(false) {
+        return;
+    }
     let tmp = fixture();
     let store = Store::open(&tmp.path().join("source")).unwrap();
     let path = tmp.path().join("book.ptsr");
@@ -451,10 +470,11 @@ fn protected_local_copy_never_falls_back_to_plain_json() {
     ));
     assert!(!path.exists());
     store.export_metadata_file(&path).unwrap();
-    assert!(matches!(
-        preview_import_file(&path, ImportFormat::LocalProtected),
-        Err(Error::VaultUnavailable)
-    ));
+    let preview = preview_import_file(&path, ImportFormat::LocalProtected);
+    #[cfg(target_os = "linux")]
+    assert!(matches!(preview, Err(Error::InvalidProtectedCopy)));
+    #[cfg(not(target_os = "linux"))]
+    assert!(matches!(preview, Err(Error::VaultUnavailable)));
 }
 
 #[test]
@@ -576,4 +596,75 @@ fn own_folder_tags_require_valid_declared_keys_even_if_not_selected() {
     let duplicate = br#"{"format":"ptsr-sessions-v1","sessions":[],"folders":["B"],"folder_tags":{"B":["one"],"B":["two"]}}"#;
     fs::write(&file, duplicate).unwrap();
     assert!(preview_import_file(&file, ImportFormat::NativeJson).is_err());
+}
+
+#[test]
+fn portable_profiles_require_the_passphrase_and_explicit_restore() {
+    use ptsr_profiles::adapter::{export_portable, preview_portable};
+    let tmp = fixture();
+    let path = tmp.path().join("portable.ptsr");
+    let to = tmp.path().join("destination");
+    let mut origin = Store::open(&tmp.path().join("source")).unwrap();
+    origin.add_folder("Empty").unwrap();
+    origin.pin_ssh_key("host.invalid", 22, KEY).unwrap();
+    let saved = origin
+        .save_profile(
+            ProfileDraft {
+                icon: None,
+                resolution: Default::default(),
+                rdp_options: Default::default(),
+                gateway: None,
+                id: None,
+                name: "Display".into(),
+                folder: "".into(),
+                protocol: Protocol::Ssh,
+                host: "host.invalid".into(),
+                port: 22,
+                username: "some-user".into(),
+                tags: vec!["qa".into()],
+            },
+            PasswordChange::Clear,
+        )
+        .unwrap();
+    let data = origin.export_metadata().unwrap();
+    drop(origin);
+    let pass = "Только для проверки / example";
+    assert!(export_portable(&path, &data, "").is_err());
+    assert!(!path.exists());
+    export_portable(&path, &data, pass).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(!bytes.windows(12).any(|w| w == b"host.invalid"));
+    assert!(export_portable(&path, &data, pass).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let mut target = Store::open(&to).unwrap();
+    target.add_folder("Local").unwrap();
+    let original = fs::read(to.join("profiles-v1.json")).unwrap();
+    let truncated = write(tmp.path(), "short.ptsr", &bytes[..bytes.len() - 1]);
+    for (file, password) in [(&path, "Different passphrase"), (&truncated, pass)] {
+        assert!(matches!(
+            preview_portable(file, password),
+            Err(Error::InvalidProtectedCopy)
+        ));
+    }
+    let preview = preview_portable(&path, pass).unwrap();
+    assert_eq!(preview.rows().len(), 1);
+    assert_eq!(preview.rows()[0].tags, ["qa"]);
+    assert_eq!(fs::read(to.join("profiles-v1.json")).unwrap(), original);
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        target.apply_selected_import(&preview, &[0], &[0]).unwrap(),
+        (1, 1)
+    );
+    drop(target);
+    let reopened = Store::open(&to).unwrap();
+    let book = reopened.snapshot();
+    assert_eq!(book.profiles.len(), 1);
+    assert_ne!(book.profiles[0].id, saved.id);
+    let restored = serde_json::to_value(reopened.export_metadata().unwrap()).unwrap();
+    assert_eq!(
+        restored["sessions"],
+        serde_json::to_value(data).unwrap()["sessions"]
+    );
+    assert_eq!(restored["folders"], json!(["Empty", "Local"]));
+    assert!(!to.join("ssh-pins-v1.json").exists());
 }

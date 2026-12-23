@@ -167,6 +167,7 @@ pub(crate) struct Editor {
     remote_saving: bool,
     recovery: Option<PathBuf>,
     discard: bool,
+    reveal_discard: bool,
     notice: String,
     store_notice: String,
     picker: Selection,
@@ -206,6 +207,7 @@ impl Editor {
             remote_saving: false,
             recovery: None,
             discard: false,
+            reveal_discard: false,
             notice: String::new(),
             store_notice: String::new(),
             picker: Selection::default(),
@@ -305,13 +307,17 @@ impl Editor {
         self.hidden = false;
         self.raise = true;
     }
+    fn request_discard(&mut self, writing: bool) {
+        self.discard = !writing;
+        self.reveal_discard = self.discard;
+    }
     pub fn guard_hidden_close(&mut self, ctx: &egui::Context) {
         if (self.dirty || self.remote_saving || self.writing.is_some())
             && ctx.input(|i| i.viewport().close_requested())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.bring_back();
-            self.discard = !self.remote_saving && self.writing.is_none();
+            self.request_discard(self.remote_saving || self.writing.is_some());
         }
     }
     pub fn receive(&mut self, reply: EditorReply, l: Language) {
@@ -443,7 +449,7 @@ impl Editor {
         let writing = self.writing.is_some() || self.remote_saving;
         if (writing || self.dirty) && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.discard = !writing;
+            self.request_discard(writing);
         }
         if let Some(rx) = &self.writing {
             let done = match rx.try_recv() {
@@ -495,6 +501,7 @@ impl Editor {
                 .with_resizable(true)
                 .with_taskbar(true);
             return ctx.show_viewport_immediate(id, builder, |ui, _| {
+                crate::app::idle_lock::note_editor_input(ui);
                 let c = ui.ctx().clone();
                 if self.raise {
                     c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -506,7 +513,7 @@ impl Editor {
                         return Action::Close;
                     }
                     c.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.discard = !writing;
+                    self.request_discard(writing);
                 }
                 let large = c.input(|i| i.viewport().maximized.unwrap_or(false));
                 egui::Frame::central_panel(ui.style())
@@ -709,6 +716,12 @@ impl Editor {
             "Ctrl+S — запись на сервер в выбранной кодировке. Локальная копия — UTF-8 без шифрования PTSR.",
             "Ctrl+S saves to the server in the selected encoding. Local copies use UTF-8 without PTSR encryption.",
         ));
+        #[cfg(target_os = "linux")]
+        ui.small(t(
+            "Без доступа к Secret Service запись на сервер не начнётся. Восстановление: ptsr --recover-draft <черновик.ptsr> <новый файл>.",
+            "Saving to the server requires Secret Service. Restore with ptsr --recover-draft <draft.ptsr> <new file>.",
+        ));
+        #[cfg(not(target_os = "linux"))]
         ui.small(t("В Windows черновик шифруется для вашей учётной записи в editor-recovery. Восстановление: ptsr --recover-draft <файл.dpapi> <новый файл>. Без защиты запись не начинается.","Before upload, Windows encrypts the draft in editor-recovery for this user. Restore with ptsr --recover-draft <draft.dpapi> <new file>. It is kept on failure."));
         if let Some(p) = &self.recovery {
             ui.label(format!(
@@ -1181,8 +1194,11 @@ impl Editor {
         if !self.store_notice.is_empty() {
             ui.label(&self.store_notice);
         }
+        // A close request may arrive while the confirmation is below the fold.
+        // Reveal it once, without pinning the scroll position while editing.
+        let reveal = std::mem::take(&mut self.reveal_discard);
         if self.discard {
-            ui.label(t(
+            let warning = ui.label(t(
                 "Остались несохранённые правки.",
                 "There are unsaved edits.",
             ));
@@ -1192,10 +1208,15 @@ impl Editor {
             {
                 self.discard = false;
             }
-            if ui
-                .button(t("Закрыть без сохранения", "Discard and close"))
-                .clicked()
-            {
+            let discard = ui.button(t("Закрыть без сохранения", "Discard and close"));
+            if native && reveal {
+                ui.scroll_to_rect_animation(
+                    warning.rect.union(discard.rect),
+                    None,
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            if discard.clicked() {
                 action = Action::Close;
             }
         } else if ui
@@ -1206,7 +1227,7 @@ impl Editor {
             .clicked()
         {
             if self.dirty {
-                self.discard = true;
+                self.request_discard(writing);
             } else {
                 action = Action::Close;
             }
