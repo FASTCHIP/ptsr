@@ -128,6 +128,7 @@ def results(raw, binaries, spec):
     by_exe = {str(path): key for key, (path, _) in binaries.items()}
     expected = spec['cases']
     seen = {}
+    slow = set()
     active = count = None
     for row in strict_lines(raw):
         text = row.strip()
@@ -157,6 +158,14 @@ def results(raw, binaries, spec):
                     int(m[1]) == list(seen[active].values()).count('ok'), 'invalid summary')
             require(seen[active] == expected[active], 'unexpected test set: ' + active)
             active = count = None
+        elif notice := re.fullmatch(r'test (\S+) has been running for over 60 seconds', row):
+            # libtest reports progress before a slow case finishes. This is not
+            # a result: the named test must still complete and match its status.
+            name = notice[1]
+            require(count is not None and expected[active].get(name) == 'ok'
+                    and name not in seen[active] and (active, name) not in slow,
+                    'unexpected slow-test notice')
+            slow.add((active, name))
         elif text.startswith('test '):
             m = re.fullmatch(r'test (\S+) \.\.\. (ok|ignored, .+)', row)
             require(m and count is not None, 'invalid case')
@@ -166,6 +175,8 @@ def results(raw, binaries, spec):
         else:
             require(not seen, 'unexpected output after suite start')
     require(active is None and seen.keys() == expected.keys(), 'incomplete test inventory')
+    if slow:
+        print(f'libtest: verified results after slow-test notices: {len(slow)}')
     return seen
 
 
