@@ -280,3 +280,106 @@ fn number_of_reserved_close_slots_is_bounded_even_if_consumer_never_retires() {
     rx.retire(1);
     tx.send(open(100)).unwrap();
 }
+
+#[test]
+fn a_graphical_command_keeps_the_screen_generation_it_was_formed_for() {
+    use crate::rdp::Screen;
+    let (tx, rx) = channel(4);
+    tx.send(open(1)).unwrap();
+    next(&rx).unwrap();
+    let gate = rx.register_display(1);
+    let old = Screen::default();
+    let new = Screen::default();
+    gate.activate(old.id());
+    // Bound to the screen that was attached when the window sent it.
+    tx.send(key(1, true)).unwrap();
+    let (delivery, bound) = rx.0.queue.lock().unwrap().take_bound().unwrap();
+    assert!(matches!(
+        delivery,
+        Delivery::Command(Command::RdpInput { .. })
+    ));
+    assert!(bound == Some(old.id()));
+    // A disconnect drops new input immediately and counts it; nothing is queued.
+    gate.disconnect();
+    tx.send(key(1, false)).unwrap();
+    assert_eq!(gate.take_dropped(), 1);
+    assert!(rx.0.queue.lock().unwrap().take_bound().is_none());
+    // The delayed command from the old generation is not admissible to the
+    // replacement login, whose screen has a different identity.
+    gate.activate(new.id());
+    let admitted_old = gate.admit(&bound.unwrap(), || "old");
+    assert!(admitted_old.is_none());
+    tx.send(key(1, true)).unwrap();
+    let (delivery, bound) = rx.0.queue.lock().unwrap().take_bound().unwrap();
+    assert!(matches!(
+        delivery,
+        Delivery::Command(Command::RdpInput { .. })
+    ));
+    assert!(bound == Some(new.id()));
+    assert_eq!(gate.admit(&bound.unwrap(), || "new"), Some("new"));
+    // An unregistered pane still behaves as before (terminal fixtures).
+    tx.send(open(2)).unwrap();
+    next(&rx).unwrap();
+    tx.send(key(2, true)).unwrap();
+    let (delivery, bound) = rx.0.queue.lock().unwrap().take_bound().unwrap();
+    assert!(matches!(
+        delivery,
+        Delivery::Command(Command::RdpInput { .. })
+    ));
+    assert!(bound.is_none());
+}
+
+#[test]
+fn window_attached_screen_must_match_the_current_gate_generation() {
+    use crate::rdp::Screen;
+    let (tx, rx) = channel(4);
+    tx.send(open(1)).unwrap();
+    next(&rx).unwrap();
+    let gate = rx.register_display(1);
+    let old = Screen::default();
+    let new = Screen::default();
+    gate.activate(old.id());
+    // Window and route agree on the old screen: the command is bound to it.
+    tx.send_attached(key(1, true), Some(old.id())).unwrap();
+    let (_, bound) = rx.0.queue.lock().unwrap().take_bound().unwrap();
+    assert!(bound == Some(old.id()));
+    // The route reconnected, but the window still presents the old screen:
+    // its command is refused now and counted, never bound to the new login.
+    gate.activate(new.id());
+    tx.send_attached(key(1, false), Some(old.id())).unwrap();
+    assert_eq!(gate.take_dropped(), 1);
+    assert!(rx.0.queue.lock().unwrap().take_bound().is_none());
+    // A window with no attached screen is refused by a live gate too.
+    tx.send_attached(key(1, true), None).unwrap();
+    assert_eq!(gate.take_dropped(), 1);
+    assert!(rx.0.queue.lock().unwrap().take_bound().is_none());
+    // Once the window has the new screen its input is admitted to that one.
+    tx.send_attached(key(1, true), Some(new.id())).unwrap();
+    let (_, bound) = rx.0.queue.lock().unwrap().take_bound().unwrap();
+    assert!(bound == Some(new.id()));
+}
+
+#[test]
+fn a_full_mailbox_reclaims_commands_bound_to_the_retired_screen() {
+    use crate::rdp::Screen;
+    let (tx, rx) = channel(1);
+    tx.send(open(1)).unwrap();
+    next(&rx).unwrap();
+    let gate = rx.register_display(1);
+    let old = Screen::default();
+    let new = Screen::default();
+    gate.activate(old.id());
+    tx.send(key(1, true)).unwrap();
+    // Queue is full with an old-generation command. Activating the new screen
+    // makes it stale; the next send must reclaim it instead of reporting Busy.
+    gate.activate(new.id());
+    tx.send(key(1, false)).unwrap();
+    assert_eq!(gate.take_dropped(), 1);
+    let (delivery, bound) = rx.0.queue.lock().unwrap().take_bound().unwrap();
+    assert!(matches!(
+        delivery,
+        Delivery::Command(Command::RdpInput { .. })
+    ));
+    assert!(bound == Some(new.id()));
+    assert!(rx.0.queue.lock().unwrap().take_bound().is_none());
+}

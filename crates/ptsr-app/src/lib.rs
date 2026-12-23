@@ -20,6 +20,7 @@ use ptsr_model::command_queue::{
     self, COMMAND_CAPACITY, CommandReceiver, CommandSender, Delivery, MAX_PANES,
     RDP_INPUT_CANCELLED,
 };
+use ptsr_model::rdp::ScreenId;
 use ptsr_model::{Command, Event, PaneId, ProfileMeta, Protocol, Stage};
 use ptsr_profiles::Store;
 use ptsr_terminal::TerminalSize;
@@ -251,8 +252,24 @@ struct Route {
     gate: Gate,
     task: JoinHandle<()>,
 }
-struct TestReader(Arc<AtomicBool>);
 
+/// Enqueue graphical input only when the command was formed for the screen
+/// that is current now. The gate lock is held across the nonblocking send, so
+/// a disconnect cannot slip between the identity check and the enqueue.
+fn send_to_route(
+    route: &Route,
+    op: Op,
+    screen: Option<ScreenId>,
+) -> std::result::Result<(), aq::error::TrySendError<Op>> {
+    let Some(screen) = screen else {
+        return Ok(());
+    };
+    match route.stops.display.admit(&screen, || route.tx.try_send(op)) {
+        Some(sent) => sent,
+        None => Ok(()),
+    }
+}
+struct TestReader(Arc<AtomicBool>);
 impl ReaderSource for TestReader {
     fn name(&mut self) -> &str {
         // This lookup precedes encoding and delivery. It proves only a list request.
@@ -457,6 +474,13 @@ fn initial_slots_open_once_in_either_order() {
     assert!(fresh.claim(2) && !fresh.claim(1));
 }
 
+// Borrow the queue for display registration. The loop must remain its sole
+// owner so that shutdown drops pending commands before halting workers.
+struct Dispatch<'a> {
+    runtime: &'a Runtime,
+    commands: &'a CommandReceiver,
+}
+
 struct Controller {
     importer: interchange::Importer,
     panes: HashMap<PaneId, Route>,
@@ -495,7 +519,7 @@ fn drive(
 
 fn drive_loop(rt: Runtime, commands: CommandReceiver, app: &mut Controller) -> Result<()> {
     loop {
-        let next = commands.recv();
+        let (next, binding) = commands.recv_framed();
         let closing = match &next {
             Delivery::Shutdown => break,
             Delivery::Close { pane, .. } => Some(*pane),
@@ -517,7 +541,11 @@ fn drive_loop(rt: Runtime, commands: CommandReceiver, app: &mut Controller) -> R
             } => app.close(pane, input_rejected),
             Delivery::Command(command) => {
                 let opening = command_queue::opening(&command);
-                let result = app.command(&rt, command);
+                let dispatch = Dispatch {
+                    runtime: &rt,
+                    commands: &commands,
+                };
+                let result = app.command_at(&dispatch, command, binding);
                 if let Some(pane) = opening
                     && !app.panes.contains_key(&pane)
                 {
@@ -621,14 +649,26 @@ impl Controller {
             .context("Вкладка уже закрыта / Tab closed")
     }
     fn input(&self, id: PaneId, op: Op) -> Result<()> {
+        self.input_at(id, op, None)
+    }
+    fn input_at(&self, id: PaneId, op: Op, screen: Option<ScreenId>) -> Result<()> {
         let r = self.route(id)?;
         if r.graphical != matches!(&op, Op::Rdp(_) | Op::RdpResize { .. }) {
             bail!("Неверный тип ввода / Wrong input type for this pane");
         }
-        if !r.ready.load(Ordering::Acquire) {
-            bail!("Вкладка не подключена / Tab not connected");
-        }
-        r.tx.try_send(op).map_err(|err| {
+        // Graphical input carries the screen generation it was formed for.
+        // Admission holds the gate lock, so a disconnect that already closed
+        // the old screen cannot be raced by this enqueue; a replacement screen
+        // has a different identity and refuses the stale command.
+        let sent = if r.graphical {
+            send_to_route(r, op, screen)
+        } else {
+            if !r.ready.load(Ordering::Acquire) {
+                bail!("Вкладка не подключена / Tab not connected");
+            }
+            r.tx.try_send(op)
+        };
+        sent.map_err(|err| {
             // Never strand a pressed key after a graphical input overflow. Do not retry inputs.
             if r.graphical && matches!(err, aq::error::TrySendError::Full(_)) {
                 r.halt.send_replace(true);
@@ -656,7 +696,7 @@ impl Controller {
     }
     fn spawn(
         &mut self,
-        rt: &Runtime,
+        dispatch: &Dispatch<'_>,
         id: PaneId,
         profile: Requested,
         cols: u16,
@@ -719,12 +759,17 @@ impl Controller {
         // transport and must also exclude any one-shot device from setup.
         let grant = if restricted { None } else { explicit.or(grant) };
         let stops = Arc::new(rdp::Stops {
+            display: if graphical {
+                dispatch.commands.register_display(id)
+            } else {
+                Default::default()
+            },
             drive: AtomicBool::new(restricted),
             text: AtomicBool::new(restricted),
             printer: AtomicBool::new(restricted),
         });
         let worker_stops = stops.clone();
-        let task = rt.spawn(async move {
+        let task = dispatch.runtime.spawn(async move {
             let end = match meta {
                 Some(p) if p.protocol == Protocol::Rdp => {
                     rdp::run(&lane, store, p, ops, pcm, grant, worker_stops).await
@@ -781,7 +826,7 @@ impl Controller {
     }
     fn opening(
         &mut self,
-        rt: &Runtime,
+        dispatch: &Dispatch<'_>,
         id: PaneId,
         p: Requested,
         cols: u16,
@@ -792,7 +837,7 @@ impl Controller {
                 "Повторный идентификатор вкладки / Duplicate tab ID"
             ));
         }
-        match self.spawn(rt, id, p, cols, rows) {
+        match self.spawn(dispatch, id, p, cols, rows) {
             Ok(()) => Ok(()),
             Err(e) => self.bus.send(Event::State {
                 pane: id,
@@ -801,7 +846,22 @@ impl Controller {
             }),
         }
     }
+    #[cfg(test)]
     fn command(&mut self, rt: &Runtime, c: Command) -> Result<()> {
+        let (_tx, commands) = command_queue::channel(1);
+        let dispatch = Dispatch {
+            runtime: rt,
+            commands: &commands,
+        };
+        self.command_at(&dispatch, c, None)
+    }
+    fn command_at(
+        &mut self,
+        rt: &Dispatch<'_>,
+        c: Command,
+        binding: Option<command_queue::DisplayBinding>,
+    ) -> Result<()> {
+        let screen = binding.map(|b| b.screen);
         match c {
             Command::SaveKeys(text) => {
                 let (result, record) = {
@@ -983,7 +1043,9 @@ impl Controller {
             Command::ClearRdpShare { request, profile } => {
                 self.share_reply(request, profile, |store, id| Ok(store.clear_rdp_share(id)?))
             }
-            Command::Interchange(op) => self.importer.handle(rt, &self.bus, &self.store, op),
+            Command::Interchange(op) => {
+                self.importer.handle(rt.runtime, &self.bus, &self.store, op)
+            }
             Command::OpenLocal { pane, cols, rows } => {
                 self.opening(rt, pane, Requested::Local, cols, rows)
             }
@@ -1125,12 +1187,18 @@ impl Controller {
                 stop.store(true, Ordering::Release);
                 Ok(())
             }
-            Command::RdpInput { pane, events } => self.input(pane, Op::Rdp(events)),
+            Command::RdpInput { pane, events } => {
+                let batch = routing::RdpBatch {
+                    events,
+                    source: binding.and_then(|b| b.source),
+                };
+                self.input_at(pane, Op::Rdp(batch), screen)
+            }
             Command::RdpResize {
                 pane,
                 width,
                 height,
-            } => self.input(pane, Op::RdpResize { width, height }),
+            } => self.input_at(pane, Op::RdpResize { width, height }, screen),
             Command::Mux {
                 pane,
                 epoch,
@@ -1426,5 +1494,66 @@ impl Controller {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod input_generation_tests {
+    use super::*;
+    use ptsr_model::rdp::Screen;
+
+    fn route(display: command_queue::DisplayGate) -> (Route, aq::Receiver<Op>, Runtime) {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let task = rt.spawn(async {});
+        let (tx, rx) = aq::channel(4);
+        let (halt, _) = watch::channel(false);
+        let route = Route {
+            ssh: false,
+            graphical: true,
+            stops: Arc::new(rdp::Stops {
+                display,
+                ..Default::default()
+            }),
+            tx,
+            halt,
+            ready: Arc::new(AtomicBool::new(true)),
+            gate: Arc::new(Mutex::new(None)),
+            task,
+        };
+        (route, rx, rt)
+    }
+
+    #[test]
+    fn a_delayed_old_screen_command_never_enters_the_replacement_session() {
+        let display = command_queue::DisplayGate::default();
+        let (route, mut rx, _rt) = route(display.clone());
+        let old = Screen::default();
+        let new = Screen::default();
+        display.activate(old.id());
+        // The reconnect replaced the screen before this old command arrived.
+        display.disconnect();
+        display.activate(new.id());
+        assert!(send_to_route(&route, Op::Rdp(Default::default()), Some(old.id())).is_ok());
+        assert!(rx.try_recv().is_err(), "old generation was enqueued");
+        // The command formed for the current screen is admitted.
+        assert!(send_to_route(&route, Op::Rdp(Default::default()), Some(new.id())).is_ok());
+        assert!(matches!(rx.try_recv(), Ok(Op::Rdp(_))));
+        // A graphical command without a screen binding is dropped, not sent.
+        assert!(
+            send_to_route(
+                &route,
+                Op::RdpResize {
+                    width: 800,
+                    height: 600
+                },
+                None
+            )
+            .is_ok()
+        );
+        assert!(rx.try_recv().is_err());
+        // After disconnect even the last screen's commands are refused.
+        display.disconnect();
+        assert!(send_to_route(&route, Op::Rdp(Default::default()), Some(new.id())).is_ok());
+        assert!(rx.try_recv().is_err());
     }
 }

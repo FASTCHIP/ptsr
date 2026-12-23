@@ -5,6 +5,9 @@ use super::{
 use egui::{Color32, FullOutput, Modifiers, PointerButton, Pos2, Rect, accesskit};
 use ptsr_model::rdp::{Button as RdpButton, Input, Screen};
 
+#[path = "rdp_input_tests.rs"]
+mod d1_input;
+
 #[path = "rdp_delivery_tests.rs"]
 mod d2_delivery;
 

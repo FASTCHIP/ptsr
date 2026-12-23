@@ -465,6 +465,8 @@ impl PtsrApp {
                 // session keeps it and must forget the request instead.
                 lost_resize = !self.ws.send_rdp_resize(pane, width, height);
             }
+        } else if tab.stage == Stage::Connecting {
+            desktop.observe_waiting_keys(ui, !blocked && self.dialog.is_none());
         } else if restrict_retry {
             if let Some(profile) = self.ws.group(pane).and_then(|group| group.target.clone()) {
                 self.ws.focus(pane);

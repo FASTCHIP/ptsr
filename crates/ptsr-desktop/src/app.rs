@@ -65,6 +65,19 @@ impl CommandSink {
             Self::Standalone(tx) => tx.send(command).map_err(|_| SubmitError::Disconnected),
         }
     }
+
+    /// Graphical input from the window carries the screen it was formed for;
+    /// a standalone test sink has no controller generation to bind.
+    pub(crate) fn send_attached(
+        &self,
+        command: Command,
+        screen: Option<ptsr_model::command_queue::DisplayBinding>,
+    ) -> Result<(), SubmitError> {
+        match self {
+            Self::Controller(tx) => tx.send_framed(command, screen),
+            Self::Standalone(tx) => tx.send(command).map_err(|_| SubmitError::Disconnected),
+        }
+    }
 }
 
 /// Start the native window on the caller's UI thread. The host supplies the initial snapshot.
@@ -323,6 +336,9 @@ impl PtsrApp {
     pub fn show(&mut self, ui: &mut Ui) {
         self.ws.poll();
         self.poll_audio_devices(ui.ctx());
+        // Hidden and finished panes won't run rdp_area. A focused key-up can still
+        // retire a hold from their previous capture, never send a command.
+        self.ws.observe_inactive_rdp_releases(ui);
         // A discarded layout may have painted a tab that this pass hides.
         if ui.ctx().current_pass_index() > 0 {
             let frame = ui.ctx().cumulative_frame_nr();
@@ -545,6 +561,9 @@ impl PtsrApp {
             content.set_clip_rect(work.intersect(ui.clip_rect()));
             self.tabs(&mut content, &settings, p);
             if self.ws.active != previous {
+                // The old owner won't paint. Retire this frame's physical ups
+                // after the switch copied its holds, without sending a second up.
+                self.ws.observe_inactive_rdp_releases(ui);
                 self.focus_terminal = true;
                 self.sync_files();
                 ui.ctx().request_repaint();

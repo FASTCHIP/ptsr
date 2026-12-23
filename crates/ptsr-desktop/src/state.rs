@@ -593,6 +593,8 @@ pub(crate) struct Workspace {
     pub tabs: Vec<Tab>,
     pub groups: Vec<Group>,
     pub active: Option<PaneId>,
+    // The next desktop may not exist when the previous one loses capture.
+    rdp_holds: crate::rdp_view::RdpKeyHolds,
     pub selected: Option<String>,
     /// Ordered multi-row selection for the sidebar (Ctrl/Shift click). `selected`
     /// stays the active row so every single-row action keeps working.
@@ -668,6 +670,7 @@ impl Workspace {
             tabs: vec![],
             groups: vec![],
             active: None,
+            rdp_holds: Default::default(),
             selected: None,
             selection: selection::Selection::default(),
             recent: vec![],
@@ -856,7 +859,19 @@ impl Workspace {
         {
             view.cancel_delivery(text);
         }
-        match self.tx.send(command) {
+        // Bind both graphical operations to the window's screen, never to
+        // whichever screen the worker happens to have when the FIFO is read.
+        let sent = match &command {
+            Command::RdpInput { pane, .. } | Command::RdpResize { pane, .. } => {
+                let screen = self.tab(*pane).and_then(|tab| match &tab.content {
+                    Content::Desktop(view) => view.input_binding(),
+                    _ => None,
+                });
+                self.tx.send_attached(command, screen)
+            }
+            _ => self.tx.send(command),
+        };
+        match sent {
             Ok(()) => {
                 if let Some((pane, text)) = stop
                     && let Some(tab) = self.tab_mut(pane)
@@ -1181,11 +1196,52 @@ impl Workspace {
                     term.mouse.deactivate();
                 }
                 self.release_rdp(previous);
+                self.quarantine_rdp_keys(previous);
+            }
+            // Home may have acquired a new physical hold while a desktop was
+            // hidden. Suppress it on activation, without generating a down.
+            if self.active.is_none()
+                && let Some(id) = next
+                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                && let Content::Desktop(view) = &mut tab.content
+            {
+                view.suppress_foreign_holds(&self.rdp_holds);
             }
             self.active = next;
             self.layout_dirty = true;
         }
     }
+    // Include hidden desktops: focus may pass through a non-RDP tab first.
+    fn quarantine_rdp_keys(&mut self, pane: PaneId) {
+        let Some(Content::Desktop(source)) = self.tab(pane).map(|tab| &tab.content) else {
+            return;
+        };
+        self.rdp_holds = source.key_holds();
+        for tab in &mut self.tabs {
+            if tab.id != pane
+                && let Content::Desktop(view) = &mut tab.content
+            {
+                view.suppress_foreign_holds(&self.rdp_holds);
+            }
+        }
+    }
+    pub fn observe_inactive_rdp_releases(&mut self, ui: &eframe::egui::Ui) {
+        self.rdp_holds.observe_releases(ui, self.active.is_none());
+        for tab in &mut self.tabs {
+            if (Some(tab.id) != self.active || tab.ended())
+                && let Content::Desktop(view) = &mut tab.content
+            {
+                view.observe_rdp_releases(ui);
+            }
+        }
+    }
+
+    fn new_rdp_desktop(&self) -> crate::rdp_view::Desktop {
+        let mut desktop = crate::rdp_view::Desktop::default();
+        desktop.suppress_foreign_holds(&self.rdp_holds);
+        desktop
+    }
+
     pub fn release_rdp(&mut self, pane: PaneId) {
         if let Some(tab) = self.tab_mut(pane)
             && let Content::Desktop(view) = &mut tab.content
@@ -1290,6 +1346,12 @@ impl Workspace {
         let fresh = replacement.id;
         self.set_active(Some(fresh));
         let previous = std::mem::replace(&mut self.tabs[index], replacement);
+        // The replacement wasn't in tabs during set_active's quarantine.
+        if let (Content::Desktop(old), Content::Desktop(new)) =
+            (&previous.content, &mut self.tabs[index].content)
+        {
+            new.suppress_foreign_holds(&old.key_holds());
+        }
         self.retire_tab(previous);
         self.track_session(fresh, &profile);
         let group = &mut self.groups[group_index];
@@ -1483,7 +1545,7 @@ impl Workspace {
             protocol: profile.map(|p| p.protocol),
             message: String::new(),
             content: if profile.is_some_and(|p| p.protocol == Protocol::Rdp) {
-                let mut desktop = crate::rdp_view::Desktop::default();
+                let mut desktop = self.new_rdp_desktop();
                 desktop.print = print;
                 desktop.sound = sound;
                 desktop.output_audio = output;
@@ -1547,6 +1609,9 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == pane) else {
             return;
         };
+        if self.active == Some(pane) {
+            self.quarantine_rdp_keys(pane);
+        }
         let tab = self.tabs.remove(index);
         self.retire_tab(tab);
         let mut fallback = None;

@@ -150,14 +150,50 @@ pub struct Desktop {
     stage: ActiveStage,
     image: DecodedImage,
     input: input::Encoder,
+    pointer: input::PointerState,
     activation: ConnectionActivationFactory,
     io_channel: u16,
     user_channel: u16,
     /// MCS channel IDs of the static virtual channels this session negotiated.
-    /// Kept because a Data Indication for one of them must never be handed to the
-    /// activation sequence, which decodes no channel payload.
+    /// Kept because a Data Indication for one of them must never be handed to
+    /// the activation sequence, which decodes no channel payload.
     static_channels: Vec<u16>,
     closed: bool,
+}
+
+/// A frame sink for input writes. The real one is the TLS wire; tests give a
+/// simulator that can refuse a chosen write without a socket.
+trait FrameWriter {
+    fn send_frame(&mut self, data: &[u8]) -> bool;
+    fn fail(&mut self);
+}
+
+struct WireWriter<'a> {
+    wire: &'a mut Wire<TlsStream>,
+    closed: &'a mut bool,
+}
+
+impl FrameWriter for WireWriter<'_> {
+    fn send_frame(&mut self, data: &[u8]) -> bool {
+        self.wire.send(data).is_ok()
+    }
+
+    fn fail(&mut self) {
+        *self.closed = true;
+        let _ = self.wire.stream().sock.shutdown(Shutdown::Both);
+    }
+}
+
+/// Send input frames in order. A refused write closes the transport at once
+/// and never retries or continues with a later frame.
+fn write_frames(writer: &mut impl FrameWriter, frames: &[Vec<u8>]) -> Result<(), Failure> {
+    for data in frames {
+        if !writer.send_frame(data) {
+            writer.fail();
+            return Err(Failure::Transport);
+        }
+    }
+    Ok(())
 }
 
 impl Desktop {
@@ -300,6 +336,7 @@ impl Desktop {
             stage,
             image: DecodedImage::new(PixelFormat::RgbA32, width, height),
             input,
+            pointer: input::PointerState::default(),
             activation,
             io_channel,
             user_channel,
@@ -644,17 +681,24 @@ impl Desktop {
     }
 
     pub fn input(&mut self, events: &[Input]) -> Result<(), Failure> {
+        self.input_from(None, events)
+    }
+
+    pub fn input_from(
+        &mut self,
+        source: Option<(u16, u16)>,
+        events: &[Input],
+    ) -> Result<(), Failure> {
         if self.closed {
             return Err(Failure::Transport);
         }
-        let frames = self.input.frames(self.size(), events)?;
-        for data in frames {
-            if self.wire.send(&data).is_err() {
-                self.close();
-                return Err(Failure::Transport);
-            }
-        }
-        Ok(())
+        let size = self.size();
+        let frames = self.pointer.frames(&self.input, source, size, events)?;
+        let mut writer = WireWriter {
+            wire: &mut self.wire,
+            closed: &mut self.closed,
+        };
+        write_frames(&mut writer, &frames)
     }
 
     fn close(&mut self) {
@@ -681,6 +725,52 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_input_write_closes_at_once_and_never_sends_later_frames() {
+        struct Sim {
+            sent: Vec<Vec<u8>>,
+            calls: usize,
+            refuse: Option<usize>,
+            closed: bool,
+        }
+        impl FrameWriter for Sim {
+            fn send_frame(&mut self, data: &[u8]) -> bool {
+                self.calls += 1;
+                if self.refuse == Some(self.calls) {
+                    return false;
+                }
+                self.sent.push(data.to_vec());
+                true
+            }
+            fn fail(&mut self) {
+                self.closed = true;
+            }
+        }
+        let frames = vec![vec![1, 2], vec![3, 4], vec![5, 6]];
+        for refuse in [None, Some(1), Some(2), Some(3)] {
+            let mut sim = Sim {
+                sent: Vec::new(),
+                calls: 0,
+                refuse,
+                closed: false,
+            };
+            let result = write_frames(&mut sim, &frames);
+            match refuse {
+                None => {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(sim.sent, frames);
+                    assert!(!sim.closed);
+                }
+                Some(at) => {
+                    assert_eq!(result, Err(Failure::Transport));
+                    assert_eq!(sim.calls, at, "no write is attempted after the refusal");
+                    assert_eq!(sim.sent, frames[..at - 1].to_vec());
+                    assert!(sim.closed, "the failed write closes the transport");
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_different_rgb_replaces_the_single_slot_with_opaque_rgba() {

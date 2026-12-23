@@ -216,9 +216,15 @@ impl FileOp {
         }
     }
 }
+#[derive(Default)]
+pub(crate) struct RdpBatch {
+    pub events: Vec<ptsr_model::rdp::Input>,
+    pub source: Option<(u16, u16)>,
+}
+
 pub(crate) enum Op {
     Mux(u64, ptsr_model::mux::Request),
-    Rdp(Vec<ptsr_model::rdp::Input>),
+    Rdp(RdpBatch),
     /// Ask the Display Control channel to switch the remote desktop size.
     RdpResize {
         width: u16,

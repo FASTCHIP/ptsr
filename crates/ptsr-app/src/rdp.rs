@@ -59,6 +59,7 @@ pub(crate) struct Stops {
     pub text: std::sync::atomic::AtomicBool,
     pub drive: std::sync::atomic::AtomicBool,
     pub printer: std::sync::atomic::AtomicBool,
+    pub display: ptsr_model::command_queue::DisplayGate,
 }
 
 /// One explicit connection, including all its automatic attempts. A missing
@@ -587,7 +588,16 @@ impl<'a> NlaAttempt<'a> {
         Ok(start())
     }
 
+    #[cfg(test)]
     async fn publish(self, confirmed: ptsr_rdp::Protocol) -> Result<(Screen, Arc<NlaPackage>)> {
+        self.publish_ready(confirmed, |_| {}).await
+    }
+
+    async fn publish_ready(
+        self,
+        confirmed: ptsr_rdp::Protocol,
+        before_publish: impl FnOnce(&Screen),
+    ) -> Result<(Screen, Arc<NlaPackage>)> {
         alive(self.lane)?;
         if !matches!(
             (self.mode, confirmed),
@@ -598,21 +608,31 @@ impl<'a> NlaAttempt<'a> {
         ) {
             return Err(failure(self.lane, Failure::Unconfirmed));
         }
-        publish_activation(self.lane, confirmed).await
+        publish_screen(self.lane, confirmed, before_publish).await
     }
 }
 
 /// Publish the confirmed mechanism with the screen, returning the session's
 /// strong owner of that mechanism. The status event precedes the screen.
+#[cfg(test)]
 async fn publish_activation(
     lane: &Lane,
     mechanism: ptsr_rdp::Protocol,
+) -> Result<(Screen, Arc<NlaPackage>)> {
+    publish_screen(lane, mechanism, |_| {}).await
+}
+
+async fn publish_screen(
+    lane: &Lane,
+    mechanism: ptsr_rdp::Protocol,
+    before_publish: impl FnOnce(&Screen),
 ) -> Result<(Screen, Arc<NlaPackage>)> {
     let package = Arc::new(match mechanism {
         ptsr_rdp::Protocol::Ntlm => NlaPackage::Ntlm,
         ptsr_rdp::Protocol::Kerberos => NlaPackage::Kerberos,
     });
     let screen = Screen::activated(&package);
+    before_publish(&screen);
     lane.connected().await?;
     lane.publish(Event::RdpScreen {
         pane: lane.id,
@@ -922,7 +942,11 @@ async fn session(
             )),
             _ => failure(lane, e),
         })?;
-    let (screen, _active_package) = attempt.publish(desktop.mechanism()).await?;
+    let (screen, _active_package) = attempt
+        .publish_ready(desktop.mechanism(), |screen| {
+            stops.display.activate(screen.id());
+        })
+        .await?;
     // A login that reached the desktop resets the automatic retry budget.
     policy.settled();
     // Report this login's policy even when no clipboard channel was requested.
@@ -964,8 +988,8 @@ async fn session(
             }
             for _ in 0..8 {
                 match ops.try_recv() {
-                    Ok(Op::Rdp(events)) => {
-                        if let Err(e) = desktop.input(&events) {
+                    Ok(Op::Rdp(batch)) => {
+                        if let Err(e) = desktop.input_from(batch.source, &batch.events) {
                             return Ok(cut(&own, e));
                         }
                         cadence.sent(Instant::now());
@@ -1135,7 +1159,7 @@ pub(crate) async fn run(
     let mut policy = Policy::new(ATTEMPTS);
     let ops = Arc::new(Mutex::new(ops));
     loop {
-        match session(
+        let outcome = session(
             lane,
             store.clone(),
             &mut login,
@@ -1144,8 +1168,12 @@ pub(crate) async fn run(
             &pcm,
             grant.take(),
         )
-        .await
-        {
+        .await;
+        // Serialize the last mailbox push with disconnect before draining for retry.
+        login.stops.display.disconnect();
+        lane.ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        match outcome {
             Ok(End::Closed) => {
                 return Ok(lane.text("Соединение RDP закрыто.", "RDP connection closed."));
             }
@@ -1187,7 +1215,7 @@ pub(crate) async fn run(
                     // Anything typed while the link was down belongs to a session
                     // that no longer exists: it is dropped here so the next login
                     // cannot replay a keystroke meant for the dead desktop.
-                    let dropped = discard(&ops);
+                    let dropped = discard(&ops).saturating_add(login.stops.display.take_dropped());
                     if dropped > 0 {
                         lane.publish(lane.state(
                             Stage::Connecting,
@@ -1329,11 +1357,14 @@ mod retry_tests {
     }
 
     fn key(down: bool) -> Op {
-        Op::Rdp(vec![ptsr_model::rdp::Input::Key {
-            code: 30,
-            extended: false,
-            down,
-        }])
+        Op::Rdp(crate::routing::RdpBatch {
+            events: vec![ptsr_model::rdp::Input::Key {
+                code: 30,
+                extended: false,
+                down,
+            }],
+            source: None,
+        })
     }
 
     #[test]

@@ -372,8 +372,30 @@ pub enum NlaPackage {
 
 /// Keep the latest complete desktop. The consumer drains accumulated damage,
 /// not a queue of intermediate screenshots. Coordinates are inclusive.
-#[derive(Default, Clone)]
-pub struct Screen(Arc<Mutex<Surface>>, Option<std::sync::Weak<NlaPackage>>);
+#[derive(Clone)]
+pub struct Screen(
+    Arc<Mutex<Surface>>,
+    u64,
+    Option<std::sync::Weak<NlaPackage>>,
+);
+
+impl Default for Screen {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(
+            Arc::new(Mutex::new(Surface::default())),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            None,
+        )
+    }
+}
+
+/// Identity of one attached screen. A monotonic generation lets a queued
+/// command remember the surface it was formed for without keeping that
+/// framebuffer alive, and without reusing an identity after free.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScreenId(u64);
+
 #[derive(Default)]
 struct Surface {
     frame: Option<Frame>,
@@ -445,12 +467,13 @@ impl Screen {
     /// Only the active session owns the strong package reference. A queued screen
     /// or a retained framebuffer must not keep a finished login's mechanism alive.
     pub fn activated(package: &Arc<NlaPackage>) -> Self {
-        Self(Default::default(), Some(Arc::downgrade(package)))
+        let Self(surface, id, _) = Self::default();
+        Self(surface, id, Some(Arc::downgrade(package)))
     }
 
     /// The mechanism confirmed for this screen's owner, if that owner is still alive.
     pub fn nla_package(&self) -> Option<NlaPackage> {
-        self.1
+        self.2
             .as_ref()
             .and_then(|package| package.upgrade())
             .map(|package| *package)
@@ -459,9 +482,14 @@ impl Screen {
     /// A scoped screen never becomes attachable again after its owner exited.
     /// An unscoped `Screen::default()` (legacy tests only) is not stale.
     pub fn activation_expired(&self) -> bool {
-        self.1
+        self.2
             .as_ref()
             .is_some_and(|package| package.upgrade().is_none())
+    }
+
+    /// Identity of this attached surface, stable across clones and events.
+    pub fn id(&self) -> ScreenId {
+        ScreenId(self.1)
     }
 
     /// Observe the latest decoder size without consuming pending damage.

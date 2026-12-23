@@ -7,7 +7,7 @@ use ptsr_model::{
     Language, PaneId,
     rdp::{Button, Input, Screen, metrics::Reading},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 enum Presentation {
@@ -275,6 +275,65 @@ pub(crate) struct Shown {
     pub resize: Option<(u16, u16)>,
 }
 
+/// Window-wide physical holds, never the keys announced to a session.
+#[derive(Default)]
+pub(crate) struct RdpKeyHolds {
+    ordinary: BTreeMap<(u8, bool), Key>,
+    layout_released: BTreeMap<(u8, bool), Key>,
+    sides: [[bool; 2]; 3],
+    unknown: [bool; 3],
+}
+
+impl RdpKeyHolds {
+    // Home owns its presses until a physical release. Only retain the
+    // position and logical key for repeat disambiguation, never any text.
+    pub(crate) fn observe_releases(&mut self, ui: &Ui, home: bool) {
+        if !home
+            && self.ordinary.is_empty()
+            && self.layout_released.is_empty()
+            && self.sides == [[false; 2]; 3]
+            && !self.unknown.contains(&true)
+        {
+            return;
+        }
+        ui.input(|input| {
+            if !window_focused(input) {
+                return;
+            }
+            for event in &input.events {
+                if home
+                    && let Event::Key {
+                        key,
+                        physical_key: Some(position),
+                        pressed: true,
+                        ..
+                    } = *event
+                    && modifier_side(position).is_none()
+                    && let Some(scan) = scancode(position)
+                {
+                    self.layout_released.remove(&scan);
+                    self.ordinary.entry(scan).or_insert(key);
+                    continue;
+                }
+                let Some((identity, key)) = key_release(event, &mut self.layout_released) else {
+                    continue;
+                };
+                if let Some((i, side)) = modifier_side(identity) {
+                    self.sides[i][side] = false;
+                } else if let Some(scan) = scancode(identity) {
+                    retire_position(&mut self.ordinary, &mut self.layout_released, scan, key);
+                }
+            }
+            let m = input.modifiers;
+            for (i, held) in [m.ctrl, m.shift, m.alt].into_iter().enumerate() {
+                if !self.sides[i].contains(&true) {
+                    self.unknown[i] &= held;
+                }
+            }
+        });
+    }
+}
+
 impl Desktop {
     /// A new session replaces the one before it wholesale: the framebuffer, the
     /// measured numbers, held input and the resize planner all belonged to the
@@ -303,6 +362,16 @@ impl Desktop {
         }
         self.attach(screen);
         self.presentation = Presentation::Waiting;
+    }
+
+    /// Identity of the screen this window currently presents, if any. Input
+    /// commands carry it so the controller never binds them to a later login.
+    pub fn input_binding(&self) -> Option<ptsr_model::command_queue::DisplayBinding> {
+        Some(ptsr_model::command_queue::DisplayBinding {
+            screen: self.screen.as_ref()?.id(),
+            // Screen may already contain the next frame. Pixels came from the texture.
+            source: self.image.as_ref().map(|(_, size)| *size),
+        })
     }
 
     /// Only the last pass of a frame can present a new screen to the user.
@@ -411,15 +480,68 @@ impl Desktop {
         self.input.release()
     }
 
-    // A pane without input capture can still see a physical modifier
-    // release after reconnect, unless the window lost focus this frame.
-    fn inactive_frame(&mut self, ui: &Ui) -> Shown {
-        let inputs = self.release();
+    pub(crate) fn key_holds(&self) -> RdpKeyHolds {
+        let input = &self.input;
+        RdpKeyHolds {
+            ordinary: input.ordinary_held.clone(),
+            layout_released: input.layout_released.clone(),
+            sides: input.modifier_sides,
+            unknown: std::array::from_fn(|i| {
+                input.suppressed_modifiers[i]
+                    || input.precapture_modifiers[i]
+                    || input.modifiers[i]
+                    || input.released_on_capture_loss[i]
+            }),
+        }
+    }
+
+    pub(crate) fn suppress_foreign_holds(&mut self, holds: &RdpKeyHolds) {
+        self.input.ordinary_held.extend(&holds.ordinary);
+        self.input.layout_released.extend(&holds.layout_released);
+        for (i, sides) in holds.sides.into_iter().enumerate() {
+            for (side, held) in sides.into_iter().enumerate() {
+                self.input.modifier_sides[i][side] |= held;
+                self.input.modifier_tracked[i] |= held;
+            }
+            self.input.suppressed_modifiers[i] |= holds.unknown[i];
+        }
+    }
+
+    // Only the active pane can start an unannounced hold while waiting.
+    // Never request focus, create an input packet or handle local text.
+    pub(crate) fn observe_waiting_keys(&mut self, ui: &Ui, enabled: bool) {
+        if enabled && ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx()) {
+            self.input.observe_unpresented_frame(ui);
+        } else {
+            self.observe_rdp_releases(ui);
+        }
+    }
+
+    // No image widget on a hidden tab. Retire only
+    // outstanding holds; never acquire focus or enqueue input here.
+    pub(crate) fn observe_rdp_releases(&mut self, ui: &Ui) {
+        if self.input.ordinary_held.is_empty()
+            && self.input.layout_released.is_empty()
+            && !self.input.modifier_tracked.contains(&true)
+            && !self.input.suppressed_modifiers.contains(&true)
+            && !self.input.precapture_modifiers.contains(&true)
+            && !self.input.released_on_capture_loss.contains(&true)
+        {
+            return;
+        }
         ui.input(|input| {
             if window_focused(input) {
+                for event in &input.events {
+                    self.input.observe_key_up(event);
+                }
                 self.input.filter_modifiers(input.modifiers);
             }
         });
+    }
+
+    fn inactive_frame(&mut self, ui: &Ui) -> Shown {
+        let inputs = self.release();
+        self.observe_rdp_releases(ui);
         Shown {
             inputs,
             resize: None,
@@ -472,7 +594,12 @@ impl Desktop {
                 egui::FontId::proportional(14.0),
                 Color32::WHITE,
             );
-            return self.inactive_frame(ui);
+            let inputs = self.release();
+            self.observe_waiting_keys(ui, enabled);
+            return Shown {
+                inputs,
+                resize: None,
+            };
         };
         let rect = fit(
             bounds,
@@ -535,20 +662,10 @@ impl Desktop {
         let inputs = if matches!(self.presentation, Presentation::Live) {
             self.input.frame(&response, *size)
         } else {
-            // Keep existing focus, but never capture a stale down (or its
-            // eventual up). Aggregate modifiers can outlive the raw events.
+            // Never announce a first-paint down. A later repeat can have a
+            // different logical key, so suppress it by physical position.
             self.input.active &= response.has_focus();
-            ui.input(|input| {
-                if window_focused(input) {
-                    let m = input.modifiers;
-                    self.input.suppressed_modifiers = [m.ctrl, m.shift, m.alt];
-                    if self.input.active {
-                        self.input.pointer = input.pointer.hover_pos();
-                    }
-                } else {
-                    self.input.active = false;
-                }
-            });
+            self.input.observe_unpresented_frame(ui);
             Vec::new()
         };
         // Points are not pixels: on a 150 % display the desktop has to be 1.5x
@@ -641,9 +758,29 @@ fn pixel(rect: Rect, size: (u16, u16), pos: Pos2, clamp: bool) -> Option<(u16, u
 struct Capture {
     active: bool,
     keys: BTreeSet<(u8, bool)>,
+    // Unlike `keys`, physical holds survive capture loss and reattachment.
+    // A logical layout change can turn a repeat into a non-repeat in egui.
+    ordinary_held: BTreeMap<(u8, bool), Key>,
+    // A logical down may remain in egui when its physical up names a
+    // different logical key. Correct only the next matching press.
+    layout_released: BTreeMap<(u8, bool), Key>,
     modifiers: [bool; 3],
+    // Physical side (left, right) of Ctrl, Shift and Alt from the modifier key
+    // events themselves. Each side is an independent key on the wire; aggregate
+    // state is only used while no physical side information is available.
+    modifier_sides: [[bool; 2]; 3],
+    // A side still held but absent from `keys` was never announced on
+    // this capture. Only its own up can make that side fresh again.
+    // Once a modifier key event named a side, aggregate state no longer drives
+    // this modifier; the last physical release hands it back to the fallback.
+    modifier_tracked: [bool; 3],
+    // The aggregate fallback's currently announced modifier.
+    modifier_codes: [Option<(u8, bool)>; 3],
     // Held on the old connection; wait for a real release before sending again.
     suppressed_modifiers: [bool; 3],
+    // Unknown sides seen on this live surface before capture. Only a change
+    // of owner or generation turns these into suppression, not a local click.
+    precapture_modifiers: [bool; 3],
     // Synthetic ups may precede a reconnect. Don't suppress ordinary refocus.
     released_on_capture_loss: [bool; 3],
     buttons: [bool; 3],
@@ -653,7 +790,18 @@ struct Capture {
     last: (u16, u16),
 }
 const BUTTONS: [Button; 3] = [Button::Left, Button::Right, Button::Middle];
-const MODIFIERS: [u8; 3] = [0x1d, 0x2a, 0x38]; // Ctrl, Shift, Alt (egui exposes aggregate state).
+/// Ctrl, Shift, Alt as left-side scan codes (aggregate fallback).
+const MODIFIERS: [u8; 3] = [0x1d, 0x2a, 0x38];
+/// The same modifiers on the right: Right Ctrl and Right Alt are extended.
+const RIGHT_MODIFIERS: [(u8, bool); 3] = [(0x1d, true), (0x36, false), (0x38, true)];
+
+fn modifier_scan(index: usize, side: usize) -> (u8, bool) {
+    if side == 0 {
+        (MODIFIERS[index], false)
+    } else {
+        RIGHT_MODIFIERS[index]
+    }
+}
 
 fn window_focused(input: &egui::InputState) -> bool {
     input.focused
@@ -663,18 +811,138 @@ fn window_focused(input: &egui::InputState) -> bool {
             .any(|e| matches!(e, Event::WindowFocused(false)))
 }
 
+fn key_release(event: &Event, released: &mut BTreeMap<(u8, bool), Key>) -> Option<(Key, Key)> {
+    match *event {
+        // A press outside this desktop consumes any previous layout correction.
+        // Do not remember the local press or allow its repeats to use that correction.
+        Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            ..
+        } => {
+            if let Some(scan) = scancode(physical_key.unwrap_or(key)) {
+                released.remove(&scan);
+            }
+            None
+        }
+        Event::Key {
+            key,
+            physical_key,
+            pressed: false,
+            repeat: false,
+            ..
+        } => Some((physical_key.unwrap_or(key), key)),
+        _ => None,
+    }
+}
+
+// egui tracks repetition by logical name across the whole window. A physical
+// release under a different layout may leave that name marked as pressed.
+fn retire_position(
+    held: &mut BTreeMap<(u8, bool), Key>,
+    released: &mut BTreeMap<(u8, bool), Key>,
+    scan: (u8, bool),
+    key: Key,
+) -> bool {
+    let Some(initial) = held.remove(&scan) else {
+        return false;
+    };
+    if initial != key {
+        released.insert(scan, initial);
+    } else {
+        released.remove(&scan);
+    }
+    true
+}
+
 impl Capture {
+    fn ordinary_up(&mut self, scan: (u8, bool), key: Key) -> bool {
+        retire_position(
+            &mut self.ordinary_held,
+            &mut self.layout_released,
+            scan,
+            key,
+        )
+    }
+
+    fn observe_unpresented_frame(&mut self, ui: &Ui) {
+        ui.input(|input| {
+            if !window_focused(input) {
+                self.active = false;
+                return;
+            }
+            for event in &input.events {
+                self.observe_unannounced_key(event);
+            }
+            let m = input.modifiers;
+            for (i, held) in [m.ctrl, m.shift, m.alt].into_iter().enumerate() {
+                // A known side explains the aggregate. Do not turn it
+                // into a group-wide block, or erase an unresolved one.
+                self.suppressed_modifiers[i] =
+                    held && (self.suppressed_modifiers[i] || !self.modifier_tracked[i]);
+            }
+            if self.active {
+                self.pointer = input.pointer.hover_pos();
+            }
+        });
+    }
+
+    fn observe_unannounced_key(&mut self, event: &Event) {
+        if let Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat,
+            ..
+        } = *event
+        {
+            let identity = physical_key.unwrap_or(key);
+            if let Some((index, side)) = modifier_side(identity) {
+                // Remember both sides independently, without announcing either.
+                // An unresolved aggregate cannot be attributed to this side.
+                if !repeat && !self.suppressed_modifiers[index] {
+                    self.modifier_sides[index][side] = true;
+                    self.modifier_tracked[index] = true;
+                }
+            } else if let Some(scan) = scancode(identity) {
+                self.layout_released.remove(&scan);
+                self.ordinary_held.entry(scan).or_insert(key);
+            }
+        } else {
+            self.observe_key_up(event);
+        }
+    }
+
+    fn observe_key_up(&mut self, event: &Event) {
+        let Some((identity, key)) = key_release(event, &mut self.layout_released) else {
+            return;
+        };
+        if let Some((i, side)) = modifier_side(identity) {
+            self.modifier_sides[i][side] = false;
+            self.modifier_tracked[i] = self.modifier_sides[i].contains(&true);
+        } else if let Some(scan) = scancode(identity) {
+            self.ordinary_up(scan, key);
+        }
+    }
+
     /// The link went away: whatever was held against the session that died is
     /// forgotten, so the replacement cannot be told a key or a button is down
     /// when it never saw it go down. Focus is a property of the pane, not of
     /// the session, so `active` survives.
     fn forget_held(&mut self) {
         self.keys.clear();
-        for (i, blocked) in self.suppressed_modifiers.iter_mut().enumerate() {
-            *blocked |= self.modifiers[i] || self.released_on_capture_loss[i];
+        for i in 0..3 {
+            if !self.modifier_tracked[i] {
+                self.suppressed_modifiers[i] |= self.modifiers[i]
+                    || self.released_on_capture_loss[i]
+                    || self.precapture_modifiers[i];
+            }
         }
+        self.precapture_modifiers = [false; 3];
         self.released_on_capture_loss = [false; 3];
         self.modifiers = [false; 3];
+        self.modifier_codes = [None; 3];
         self.buttons = [false; 3];
         self.pointer = None;
         self.wheel_remainder = [0.; 2];
@@ -705,12 +973,18 @@ impl Capture {
             if gained_focus && !self.active && !input.pointer.any_pressed() {
                 self.active = true;
             }
+            // `hover_pos` already belongs to the end of this frame. Use it only
+            // after every event, never to answer a wheel that preceded a move.
+            if self.active && self.pointer.is_none() {
+                self.pointer = input.pointer.hover_pos();
+            }
             if self.active {
+                self.precapture_modifiers = [false; 3];
                 self.sync_modifiers(input.modifiers, &mut out);
                 retain_focus = true;
             } else {
-                // Observe physical releases even while another pane owns input.
-                self.filter_modifiers(input.modifiers);
+                // Only the focused, enabled Live path can start these holds.
+                self.precapture_modifiers = self.filter_modifiers(input.modifiers);
             }
         });
         if retain_focus {
@@ -869,27 +1143,107 @@ impl Capture {
                 repeat,
                 modifiers,
             } if self.active => {
-                self.sync_modifiers(modifiers, out);
-                // An unsupported physical key must not release a different held key.
-                if let Some(scan) = scancode(physical_key.unwrap_or(key)) {
-                    let send = if pressed {
-                        if repeat {
-                            self.keys.contains(&scan)
-                        } else {
-                            self.keys.insert(scan)
+                let identity = physical_key.unwrap_or(key);
+                if let Some((index, side)) = modifier_side(identity) {
+                    // Auto-repeat of a modifier is not a new press, must not
+                    // create one through the aggregate fallback, and must never
+                    // lift suppression left by a lost link.
+                    if repeat {
+                        return;
+                    }
+                    let scan = modifier_scan(index, side);
+                    if !self.modifier_tracked[index] {
+                        // Hand this modifier from the aggregate fallback to
+                        // independent physical sides. If the fallback had it
+                        // down, that announcement is closed before the side.
+                        if self.modifiers[index] {
+                            if let Some(sent) = self.modifier_codes[index].take() {
+                                out.push(Input::Key {
+                                    code: sent.0,
+                                    extended: sent.1,
+                                    down: false,
+                                });
+                            }
+                            self.modifiers[index] = false;
+                        }
+                        self.modifier_tracked[index] = true;
+                    }
+                    if pressed {
+                        let held = std::mem::replace(&mut self.modifier_sides[index][side], true);
+                        if !held
+                            && !self.suppressed_modifiers[index]
+                            && !self.released_on_capture_loss[index]
+                            && self.keys.insert(scan)
+                        {
+                            out.push(Input::Key {
+                                code: scan.0,
+                                extended: scan.1,
+                                down: true,
+                            });
                         }
                     } else {
-                        self.keys.remove(&scan)
-                    };
-                    if send {
-                        out.push(Input::Key {
-                            code: scan.0,
-                            extended: scan.1,
-                            down: pressed,
-                        });
+                        self.modifier_sides[index][side] = false;
+                        if self.keys.remove(&scan) {
+                            out.push(Input::Key {
+                                code: scan.0,
+                                extended: scan.1,
+                                down: false,
+                            });
+                        }
+                        if !self.modifier_sides[index].contains(&true) {
+                            self.modifier_tracked[index] = false;
+                            // A side up is not proof an unknown aggregate
+                            // hold ended. Filter the actual state before
+                            // excluding this event from fallback presses.
+                            let mut next = self.filter_modifiers(modifiers);
+                            next[index] = false;
+                            self.set_modifiers(next, out);
+                            return;
+                        }
                     }
+                    self.sync_modifiers(modifiers, out);
+                    return;
+                }
+                let Some(scan) = scancode(identity) else {
+                    if !repeat {
+                        self.sync_modifiers(modifiers, out);
+                    }
+                    return;
+                };
+                let mut repeat = repeat;
+                let held = if pressed {
+                    let held = self.ordinary_held.contains_key(&scan);
+                    self.ordinary_held.entry(scan).or_insert(key);
+                    let released = self.layout_released.remove(&scan);
+                    if physical_key.is_some() && (held || released == Some(key)) {
+                        repeat = held;
+                    }
+                    held
+                } else {
+                    self.ordinary_up(scan, key)
+                };
+                if held && !self.keys.contains(&scan) {
+                    return; // still owned by a previous capture
+                }
+                if !repeat {
+                    self.sync_modifiers(modifiers, out);
+                }
+                let send = match (pressed, repeat) {
+                    (true, true) => self.keys.contains(&scan),
+                    (true, false) => self.keys.insert(scan),
+                    (false, _) => self.keys.remove(&scan),
+                };
+                if send {
+                    out.push(Input::Key {
+                        code: scan.0,
+                        extended: scan.1,
+                        down: pressed,
+                    });
                 }
             }
+            // Live but not captured: a layout change may disguise a later
+            // repeat as a fresh down after a click or a tab switch.
+            Event::Key { .. } => self.observe_unannounced_key(event),
             // Physical scan codes let the remote keyboard layout decide text; never also emit Text,
             // Paste, Copy, Cut or IME payloads from the local UI.
             _ => {}
@@ -899,6 +1253,13 @@ impl Capture {
     fn filter_modifiers(&mut self, state: Modifiers) -> [bool; 3] {
         let mut next = [state.ctrl, state.shift, state.alt];
         for (i, held) in next.iter_mut().enumerate() {
+            self.precapture_modifiers[i] &= *held && !self.modifier_tracked[i];
+            if self.modifier_tracked[i] {
+                // Physical sides own this modifier; aggregate state neither
+                // presses it nor lifts suppression until a real release.
+                *held = false;
+                continue;
+            }
             self.released_on_capture_loss[i] &= *held;
             self.suppressed_modifiers[i] &= *held;
             *held &= !self.suppressed_modifiers[i];
@@ -914,11 +1275,21 @@ impl Capture {
     fn set_modifiers(&mut self, next: [bool; 3], out: &mut Vec<Input>) {
         for (i, code) in MODIFIERS.into_iter().enumerate() {
             if self.modifiers[i] != next[i] {
-                out.push(Input::Key {
-                    code,
-                    extended: false,
-                    down: next[i],
-                });
+                if next[i] {
+                    self.modifier_codes[i] = Some((code, false));
+                    out.push(Input::Key {
+                        code,
+                        extended: false,
+                        down: true,
+                    });
+                } else {
+                    let sent = self.modifier_codes[i].take().unwrap_or((code, false));
+                    out.push(Input::Key {
+                        code: sent.0,
+                        extended: sent.1,
+                        down: false,
+                    });
+                }
             }
         }
         self.modifiers = next;
@@ -952,8 +1323,8 @@ impl Capture {
         }
         self.release_buttons(&mut out);
         // Releasing capture is not evidence that the physical keys came up.
-        for (released, sent) in self.released_on_capture_loss.iter_mut().zip(self.modifiers) {
-            *released |= sent;
+        for (i, released) in self.released_on_capture_loss.iter_mut().enumerate() {
+            *released |= self.modifiers[i];
         }
         self.set_modifiers([false; 3], &mut out);
         out
@@ -964,7 +1335,7 @@ fn scancode(key: Key) -> Option<(u8, bool)> {
     use Key::*;
     let code = match key {
         Escape => 0x01,
-        Num1 => 0x02,
+        Num1 | Exclamationmark => 0x02,
         Num2 => 0x03,
         Num3 => 0x04,
         Num4 => 0x05,
@@ -1037,9 +1408,38 @@ fn scancode(key: Key) -> Option<(u8, bool)> {
         PageDown => return Some((0x51, true)),
         Insert => return Some((0x52, true)),
         Delete => return Some((0x53, true)),
-        _ => return None,
+        IntlBackslash => 0x56,
+        BrowserBack => return Some((0x6a, true)),
+        SuperLeft => return Some((0x5b, true)),
+        SuperRight => return Some((0x5c, true)),
+        ShiftLeft => 0x2a,
+        ShiftRight => 0x36,
+        ControlLeft => 0x1d,
+        ControlRight => return Some((0x1d, true)),
+        AltLeft => 0x38,
+        AltRight => return Some((0x38, true)),
+        // Clipboard shortcuts arrive as text/clipboard events, never as keys.
+        Copy | Cut | Paste => return None,
+        // The session advertises 12 function keys; higher ones have no linear scan code.
+        F13 | F14 | F15 | F16 | F17 | F18 | F19 | F20 => return None,
+        F21 | F22 | F23 | F24 | F25 | F26 | F27 | F28 | F29 | F30 => return None,
+        F31 | F32 | F33 | F34 | F35 => return None,
     };
     Some((code, false))
+}
+
+/// Ctrl, Shift and Alt are tracked as aggregate state; their physical key events
+/// only tell which side is held, so the right scan code can be announced.
+fn modifier_side(key: Key) -> Option<(usize, usize)> {
+    match key {
+        Key::ControlLeft => Some((0, 0)),
+        Key::ControlRight => Some((0, 1)),
+        Key::ShiftLeft => Some((1, 0)),
+        Key::ShiftRight => Some((1, 1)),
+        Key::AltLeft => Some((2, 0)),
+        Key::AltRight => Some((2, 1)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2188,6 +2588,222 @@ mod tests {
     }
 
     #[test]
+    fn wheel_before_a_move_in_the_same_frame_is_not_applied_to_the_future_point() {
+        let ctx = egui::Context::default();
+        let mut view = Desktop::default();
+        let screen = Screen::default();
+        assert!(screen.update(100, 100, &[5, 7, 3, 255].repeat(100 * 100)));
+        view.attach(screen);
+        let frame = |view: &mut Desktop, time: f64, events| {
+            let mut sent = Vec::new();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100., 100.))),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    sent.extend(view.show(ui, 1, Language::En, true).inputs);
+                },
+            );
+            sent
+        };
+        let _ = frame(&mut view, 0.1, vec![]);
+        let click = |pressed| Event::PointerButton {
+            pos: Pos2::new(50., 50.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = frame(&mut view, 0.2, vec![click(true), click(false)]);
+        assert!(view.input.active);
+        let _ = frame(&mut view, 0.3, vec![Event::PointerGone]);
+        assert!(view.input.pointer.is_none());
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0., 1.),
+            phase: egui::TouchPhase::Start,
+            modifiers: Modifiers::NONE,
+        };
+        // The pointer was gone at the wheel. The move later in this frame is
+        // the future position and must not give that wheel a target.
+        let sent = frame(
+            &mut view,
+            0.4,
+            vec![wheel.clone(), Event::PointerMoved(Pos2::new(50., 50.))],
+        );
+        assert!(
+            sent == [Input::Move { x: 50, y: 50 }],
+            "wheel used the end-of-frame pointer"
+        );
+        // Once the move happened, the same frame order delivers the wheel there.
+        let sent = frame(
+            &mut view,
+            0.5,
+            vec![Event::PointerMoved(Pos2::new(50., 50.)), wheel],
+        );
+        assert!(
+            sent == [
+                Input::Move { x: 50, y: 50 },
+                Input::Wheel {
+                    horizontal: false,
+                    delta: 120,
+                    x: 50,
+                    y: 50
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn repeat_of_held_modifier_never_lifts_suppression_before_or_after_first_show() {
+        let ctx = egui::Context::default();
+        let paint = |red: u8| {
+            let screen = Screen::default();
+            assert!(screen.update(100, 100, &[red, 7, 3, 255].repeat(100 * 100)));
+            screen
+        };
+        let mut view = Desktop::default();
+        view.attach_queued(paint(11));
+        let frame = |view: &mut Desktop, time: f64, modifiers, events| {
+            let mut sent = Vec::new();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100., 100.))),
+                    time: Some(time),
+                    focused: true,
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    sent.extend(view.show(ui, 1, Language::En, true).inputs);
+                },
+            );
+            sent
+        };
+        // Present and focus the old screen by clicking it.
+        let _ = frame(&mut view, 0.1, Modifiers::NONE, vec![]);
+        let (press, release) = (
+            Event::PointerButton {
+                pos: Pos2::new(50., 50.),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: Pos2::new(50., 50.),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        );
+        let _ = frame(&mut view, 0.2, Modifiers::NONE, vec![press, release]);
+        assert!(view.input.active);
+        // The old link has Ctrl down through the aggregate fallback.
+        let _ = frame(&mut view, 0.3, Modifiers::CTRL, vec![]);
+        assert!(view.input.modifiers[0] && view.input.keys.is_empty());
+        // Link loss and automatic re-attach while Ctrl stays physically held.
+        view.attach_queued(paint(22));
+        assert!(view.input.suppressed_modifiers[0]);
+        let repeat = |pressed, modifiers| Event::Key {
+            key: Key::ControlRight,
+            physical_key: Some(Key::ControlRight),
+            pressed,
+            repeat: true,
+            modifiers,
+        };
+        // Repeat before the first show (Waiting/FirstFrame) and after it (Live)
+        // is not a physical press: suppression stays and nothing is announced.
+        assert!(
+            frame(
+                &mut view,
+                0.4,
+                Modifiers::CTRL,
+                vec![repeat(true, Modifiers::CTRL)]
+            )
+            .is_empty()
+        );
+        assert!(
+            frame(
+                &mut view,
+                0.5,
+                Modifiers::CTRL,
+                vec![repeat(true, Modifiers::CTRL)]
+            )
+            .is_empty()
+        );
+        assert_eq!(view.input.modifier_tracked, [false; 3]);
+        assert!(view.input.suppressed_modifiers[0]);
+        assert!(
+            frame(
+                &mut view,
+                0.6,
+                Modifiers::CTRL,
+                vec![repeat(true, Modifiers::CTRL)]
+            )
+            .is_empty()
+        );
+        assert!(view.input.modifier_tracked == [false; 3] && view.input.keys.is_empty());
+        // Even a non-repeat press while the old side is unresolved waits for
+        // the physical release; the release itself emits no up (none was sent).
+        let press_event = |pressed, modifiers| Event::Key {
+            key: Key::ControlRight,
+            physical_key: Some(Key::ControlRight),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        assert!(
+            frame(
+                &mut view,
+                0.7,
+                Modifiers::CTRL,
+                vec![press_event(true, Modifiers::CTRL)]
+            )
+            .is_empty()
+        );
+        assert!(view.input.suppressed_modifiers[0]);
+        assert!(
+            frame(
+                &mut view,
+                0.8,
+                Modifiers::NONE,
+                vec![press_event(false, Modifiers::NONE)]
+            )
+            .is_empty()
+        );
+        assert!(!view.input.suppressed_modifiers[0] && view.input.modifier_tracked == [false; 3]);
+        // A fresh press after that release reaches the replacement screen.
+        assert!(
+            frame(
+                &mut view,
+                0.9,
+                Modifiers::CTRL,
+                vec![press_event(true, Modifiers::CTRL)]
+            ) == [Input::Key {
+                code: 0x1d,
+                extended: true,
+                down: true
+            }]
+        );
+        assert!(
+            frame(
+                &mut view,
+                1.0,
+                Modifiers::NONE,
+                vec![press_event(false, Modifiers::NONE)]
+            ) == [Input::Key {
+                code: 0x1d,
+                extended: true,
+                down: false
+            }]
+        );
+    }
+
+    #[test]
     fn a_new_session_keeps_the_focus_but_not_the_held_keys() {
         let mut view = Desktop::default();
         // The pane was in use when the link dropped: focus held, a key and a
@@ -2207,6 +2823,559 @@ mod tests {
                 && view.input.modifiers == [false; 3],
             "keys and buttons held against the dead session must not reach its replacement"
         );
+    }
+
+    #[test]
+    fn focus_acquisition_discard_does_not_replay_the_same_pointer_or_wheel() {
+        let ctx = egui::Context::default();
+        let screen = Screen::default();
+        assert!(screen.update(100, 100, &vec![0; 100 * 100 * 4]));
+        let mut view = Desktop::default();
+        view.attach(screen);
+        let raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100., 100.))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw(), |ui| {
+            view.show(ui, 1, Language::En, true);
+        });
+        let mut sent = Vec::new();
+        let mut passes = 0;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100., 100.))),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(50., 50.)),
+                    Event::PointerButton {
+                        pos: Pos2::new(50., 50.),
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos: Pos2::new(50., 50.),
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0., 1.),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::PointerMoved(Pos2::new(60., 50.)),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                passes += 1;
+                sent.extend(view.show(ui, 1, Language::En, true).inputs);
+            },
+        );
+        // Installing the focus filter asks egui to run the frame again; the
+        // second pass must not announce the click, the move or the wheel twice.
+        assert!(passes >= 2, "focus installation did not discard");
+        assert!(
+            sent == [
+                Input::Button {
+                    which: Button::Left,
+                    down: true,
+                    x: 50,
+                    y: 50
+                },
+                Input::Button {
+                    which: Button::Left,
+                    down: false,
+                    x: 50,
+                    y: 50
+                },
+                Input::Wheel {
+                    horizontal: false,
+                    delta: 3,
+                    x: 50,
+                    y: 50
+                },
+                Input::Move { x: 60, y: 50 },
+            ]
+        );
+    }
+
+    fn modifier_event(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn d1_boundary_waiting_does_not_arm_hidden_or_blocked_desktops() {
+        let mut waiting = Desktop::default();
+        let mut hidden = Desktop::default();
+        let mut blocked = Desktop::default();
+        let ctrl = Key::ControlRight;
+        let raw = egui::RawInput {
+            modifiers: Modifiers::CTRL,
+            events: vec![
+                modifier_event(ctrl, true, Modifiers::CTRL),
+                Event::Key {
+                    key: Key::W,
+                    physical_key: Some(Key::S),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = egui::Context::default().run_ui(raw, |ui| {
+            waiting.observe_waiting_keys(ui, true);
+            hidden.observe_rdp_releases(ui);
+            blocked.observe_waiting_keys(ui, false);
+        });
+        assert_eq!(waiting.input.modifier_sides[0], [false, true]);
+        assert_eq!(
+            waiting.input.ordinary_held.get(&(0x1f, false)),
+            Some(&Key::W)
+        );
+        for view in [&hidden, &blocked] {
+            assert!(view.input.ordinary_held.is_empty());
+            assert_eq!(view.input.modifier_sides, [[false; 2]; 3]);
+            assert_eq!(view.input.suppressed_modifiers, [false; 3]);
+        }
+        for view in [&mut waiting, &mut hidden, &mut blocked] {
+            assert!(!view.input.active);
+            assert!(view.release().is_empty());
+        }
+    }
+
+    #[test]
+    fn modifier_sides_super_and_layout_keys_keep_their_own_scan_codes() {
+        let ctx = egui::Context::default();
+        let screen = Screen::default();
+        assert!(screen.update(100, 100, &vec![0; 100 * 100 * 4]));
+        let mut view = Desktop::default();
+        view.attach(screen);
+        let mut frame = |events, modifiers| {
+            let mut sent = Vec::new();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100., 100.))),
+                    focused: true,
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    sent.extend(view.show(ui, 1, Language::En, true).inputs);
+                },
+            );
+            sent
+        };
+        // First click gives the image input capture.
+        let click = |pressed| Event::PointerButton {
+            pos: Pos2::new(50., 50.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![click(true), click(false)], Modifiers::NONE);
+        // Right Shift, Right Ctrl and Right Alt are distinct scan codes from
+        // their left counterparts; Right Ctrl and Right Alt are extended.
+        for (key, modifiers, code, extended) in [
+            (Key::ShiftRight, Modifiers::SHIFT, 0x36, false),
+            (Key::ControlRight, Modifiers::CTRL, 0x1d, true),
+            (Key::AltRight, Modifiers::ALT, 0x38, true),
+        ] {
+            assert!(
+                frame(vec![modifier_event(key, true, modifiers)], modifiers)
+                    == [Input::Key {
+                        code,
+                        extended,
+                        down: true
+                    }]
+            );
+            assert!(
+                frame(
+                    vec![modifier_event(key, false, Modifiers::NONE)],
+                    Modifiers::NONE
+                ) == [Input::Key {
+                    code,
+                    extended,
+                    down: false
+                }]
+            );
+        }
+        // Left modifiers keep the aggregate fallback and the left codes.
+        assert!(
+            frame(
+                vec![modifier_event(Key::ControlLeft, true, Modifiers::CTRL)],
+                Modifiers::CTRL
+            ) == [Input::Key {
+                code: 0x1d,
+                extended: false,
+                down: true
+            }]
+        );
+        assert!(
+            frame(
+                vec![modifier_event(Key::ControlLeft, false, Modifiers::NONE)],
+                Modifiers::NONE
+            ) == [Input::Key {
+                code: 0x1d,
+                extended: false,
+                down: false
+            }]
+        );
+        // The Windows key and the 102nd ISO key reach the remote too.
+        for (key, code, extended) in [
+            (Key::SuperLeft, 0x5b, true),
+            (Key::SuperRight, 0x5c, true),
+            (Key::IntlBackslash, 0x56, false),
+        ] {
+            assert!(
+                frame(
+                    vec![modifier_event(key, true, Modifiers::NONE)],
+                    Modifiers::NONE
+                ) == [Input::Key {
+                    code,
+                    extended,
+                    down: true
+                }]
+            );
+            assert!(
+                frame(
+                    vec![modifier_event(key, false, Modifiers::NONE)],
+                    Modifiers::NONE
+                ) == [Input::Key {
+                    code,
+                    extended,
+                    down: false
+                }]
+            );
+        }
+        // A shifted alias from the logical key still maps to its physical key.
+        assert!(
+            frame(
+                vec![Event::Key {
+                    key: Key::Exclamationmark,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::SHIFT,
+                }],
+                Modifiers::SHIFT
+            ) == [
+                Input::Key {
+                    code: 0x2a,
+                    extended: false,
+                    down: true
+                },
+                Input::Key {
+                    code: 0x02,
+                    extended: false,
+                    down: true
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn d1_unresolved_aggregate_is_not_released_by_a_single_side_up() {
+        for (held, side) in [
+            (Modifiers::CTRL, Key::ControlRight),
+            (Modifiers::SHIFT, Key::ShiftRight),
+            (Modifiers::ALT, Key::AltRight),
+        ] {
+            let mut capture = Capture {
+                active: true,
+                ..Default::default()
+            };
+            let mut sent = Vec::new();
+            capture.sync_modifiers(held, &mut sent);
+            assert_eq!(sent.len(), 1);
+            capture.forget_held();
+            sent.clear();
+            for down in [true, false] {
+                capture.event(
+                    Rect::EVERYTHING,
+                    (10, 10),
+                    &modifier_event(side, down, held),
+                    &mut sent,
+                );
+                capture.sync_modifiers(held, &mut sent);
+                assert!(sent.is_empty());
+            }
+            capture.sync_modifiers(Modifiers::NONE, &mut sent);
+            assert!(sent.is_empty());
+            capture.sync_modifiers(held, &mut sent);
+            assert_eq!(sent.len(), 1);
+        }
+    }
+
+    #[test]
+    fn physical_modifier_sides_are_independent_keys_in_both_orders() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.));
+        let cases = [
+            (
+                Key::ShiftLeft,
+                Key::ShiftRight,
+                (0x2a, false),
+                (0x36, false),
+                Modifiers::SHIFT,
+            ),
+            (
+                Key::ControlLeft,
+                Key::ControlRight,
+                (0x1d, false),
+                (0x1d, true),
+                Modifiers::CTRL,
+            ),
+            (
+                Key::AltLeft,
+                Key::AltRight,
+                (0x38, false),
+                (0x38, true),
+                Modifiers::ALT,
+            ),
+        ];
+        for (left, right, left_scan, right_scan, group) in cases {
+            for reverse in [false, true] {
+                let mut c = Capture {
+                    active: true,
+                    ..Default::default()
+                };
+                let mut out = Vec::new();
+                let step =
+                    |c: &mut Capture, key: Key, pressed: bool, modifiers, out: &mut Vec<Input>| {
+                        out.clear();
+                        c.event(
+                            rect,
+                            (100, 100),
+                            &modifier_event(key, pressed, modifiers),
+                            out,
+                        );
+                    };
+                let expected = |scan: (u8, bool), down| Input::Key {
+                    code: scan.0,
+                    extended: scan.1,
+                    down,
+                };
+                if !reverse {
+                    step(&mut c, left, true, group, &mut out);
+                    assert!(out == [expected(left_scan, true)]);
+                    step(&mut c, right, true, group, &mut out);
+                    assert!(out == [expected(right_scan, true)]);
+                    step(&mut c, left, false, group, &mut out);
+                    assert!(out == [expected(left_scan, false)]);
+                    step(&mut c, right, false, Modifiers::NONE, &mut out);
+                    assert!(out == [expected(right_scan, false)]);
+                } else {
+                    step(&mut c, right, true, group, &mut out);
+                    assert!(out == [expected(right_scan, true)]);
+                    step(&mut c, left, true, group, &mut out);
+                    assert!(out == [expected(left_scan, true)]);
+                    step(&mut c, right, false, group, &mut out);
+                    assert!(out == [expected(right_scan, false)]);
+                    step(&mut c, left, false, Modifiers::NONE, &mut out);
+                    assert!(out == [expected(left_scan, false)]);
+                }
+                assert!(c.keys.is_empty());
+                assert!(c.modifier_tracked == [false; 3]);
+            }
+        }
+        // Losing the window releases the right-hand code that was announced.
+        let mut c = Capture {
+            active: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        c.event(
+            rect,
+            (100, 100),
+            &modifier_event(Key::AltRight, true, Modifiers::ALT),
+            &mut out,
+        );
+        assert!(
+            out == [Input::Key {
+                code: 0x38,
+                extended: true,
+                down: true
+            }]
+        );
+        assert!(
+            c.release()
+                == [Input::Key {
+                    code: 0x38,
+                    extended: true,
+                    down: false
+                }]
+        );
+        assert!(c.release().is_empty());
+    }
+
+    #[test]
+    fn all_three_buttons_are_independent_then_pointer_gone_releases_the_rest() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(100., 100.));
+        let mut c = Capture {
+            active: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let button = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (pos, which, expected) in [
+            (Pos2::new(10., 10.), PointerButton::Primary, Button::Left),
+            (Pos2::new(20., 20.), PointerButton::Secondary, Button::Right),
+            (Pos2::new(30., 30.), PointerButton::Middle, Button::Middle),
+        ] {
+            out.clear();
+            c.event(rect, (100, 100), &button(pos, which, true), &mut out);
+            assert!(
+                out == [Input::Button {
+                    which: expected,
+                    down: true,
+                    x: pos.x as u16,
+                    y: pos.y as u16
+                }]
+            );
+        }
+        assert_eq!(c.buttons, [true; 3]);
+        out.clear();
+        c.event(
+            rect,
+            (100, 100),
+            &button(Pos2::new(40., 40.), PointerButton::Primary, false),
+            &mut out,
+        );
+        assert!(
+            out == [Input::Button {
+                which: Button::Left,
+                down: false,
+                x: 40,
+                y: 40
+            }]
+        );
+        out.clear();
+        c.event(rect, (100, 100), &Event::PointerGone, &mut out);
+        assert!(
+            out == [
+                Input::Button {
+                    which: Button::Right,
+                    down: false,
+                    x: 40,
+                    y: 40
+                },
+                Input::Button {
+                    which: Button::Middle,
+                    down: false,
+                    x: 40,
+                    y: 40
+                }
+            ]
+        );
+        assert_eq!(c.buttons, [false; 3]);
+        out.clear();
+        c.event(rect, (100, 100), &Event::PointerGone, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn middle_button_drags_clamp_at_both_image_edges_and_release_once() {
+        let rect = Rect::from_min_size(Pos2::new(10., 10.), Vec2::splat(100.));
+        let size = (100, 100);
+        let mut c = Capture {
+            active: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Middle,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        c.event(rect, size, &press(rect.center(), true), &mut out);
+        assert!(
+            out == [Input::Button {
+                which: Button::Middle,
+                down: true,
+                x: 50,
+                y: 50
+            }]
+        );
+        out.clear();
+        for (pos, expected) in [
+            (Pos2::new(-50., 50.), (0, 40)),
+            (Pos2::new(500., -50.), (99, 0)),
+            (Pos2::new(500., 500.), (99, 99)),
+        ] {
+            c.event(rect, size, &Event::PointerMoved(pos), &mut out);
+            assert!(
+                out == [Input::Move {
+                    x: expected.0,
+                    y: expected.1
+                }]
+            );
+            out.clear();
+        }
+        c.event(rect, size, &press(Pos2::new(500., 500.), false), &mut out);
+        assert!(
+            out == [Input::Button {
+                which: Button::Middle,
+                down: false,
+                x: 99,
+                y: 99
+            }]
+        );
+        out.clear();
+        c.event(rect, size, &Event::PointerGone, &mut out);
+        assert!(out.is_empty() && c.buttons == [false; 3]);
+    }
+
+    #[test]
+    fn scaled_letterbox_pixels_follow_the_displayed_rect_at_any_dpi() {
+        let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(1024.0, 900.0));
+        let size = (2048, 1536);
+        let image = fit(bounds, size, None);
+        let at = |x, y| pixel(image, size, Pos2::new(x, y), false);
+        assert_eq!(at(0.0, 65.0), None);
+        assert_eq!(at(0.0, 66.0), Some((0, 0)));
+        assert_eq!(at(511.75, 449.75), Some((1023, 767)));
+        assert_eq!(at(512.0, 450.0), Some((1024, 768)));
+        assert_eq!(at(1023.75, 833.75), Some((2047, 1535)));
+        assert_eq!(at(512.0, 835.0), None);
+        // Shrink-only presents one framebuffer pixel per physical pixel: at
+        // 150 % the image in points is the framebuffer divided by 1.5.
+        let large = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 1200.));
+        let small = (1024u16, 768u16);
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let rect = fit(large, small, Some(scale.recip()));
+            assert!((rect.width() - 1024.0 / scale).abs() < 0.01);
+            assert!((rect.height() - 768.0 / scale).abs() < 0.01);
+            // The whole framebuffer is reachable, corner to corner, even when
+            // the rect in points has a fractional origin.
+            assert_eq!(
+                pixel(rect, small, rect.min + Vec2::splat(0.001), false),
+                Some((0, 0))
+            );
+            assert_eq!(
+                pixel(rect, small, rect.max - Vec2::splat(0.001), false),
+                Some((1023, 767))
+            );
+            let center = pixel(rect, small, rect.center(), false).unwrap();
+            assert!(
+                (511..=512).contains(&center.0) && (383..=384).contains(&center.1),
+                "center maps to {center:?} at scale {scale}"
+            );
+        }
     }
 
     #[test]
