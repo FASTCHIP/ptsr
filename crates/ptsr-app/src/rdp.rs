@@ -1,14 +1,17 @@
-//! Own exactly one graphical pane and one TCP connection throughout trust, login and display.
+//! Own one graphical pane and its transport throughout trust, login and display.
+mod gateway;
 use crate::clipboard::{Bridge, Offered, Peer, System};
 use crate::routing::{Expected, Lane, Op, Reply, SharedStore, cancelled, guard};
 use anyhow::{Result, anyhow, bail};
+#[cfg(test)]
+use ptsr_model::rdp::display::Layout;
 use ptsr_model::rdp::reconnect::{Decision, Policy};
-use ptsr_model::rdp::{DriveAccess, Nla, NlaPackage};
+use ptsr_model::rdp::{DriveAccess, LayoutSelection, Nla, NlaPackage};
 use ptsr_model::{Event, ProfileMeta, Protocol, SecretText, Stage, rdp::Screen};
 use ptsr_profiles::{RDP_SHARE_DOS_NAME, Store};
 use ptsr_rdp::{
     peer,
-    session::{ClipboardSend, Desktop, Failure, Resize, Step},
+    session::{ClipboardSend, Desktop, DisplayEvent, Failure, LayoutRequest, Resize, Step},
 };
 use std::{
     net::{Shutdown, TcpStream},
@@ -22,11 +25,30 @@ use tokio::{
 };
 
 // Interrupt the owning blocking read on close, timeout or task cancellation. No other pane knows its socket.
-struct StopSocket(TcpStream, Arc<std::sync::atomic::AtomicBool>);
+type Interrupt = Arc<std::sync::atomic::AtomicBool>;
+
+enum StopSocket {
+    Direct(TcpStream, Interrupt),
+    Gateway(tokio::sync::watch::Sender<bool>, Interrupt),
+}
 impl StopSocket {
+    fn cancellation(&self) -> &Interrupt {
+        match self {
+            Self::Direct(_, flag) | Self::Gateway(_, flag) => flag,
+        }
+    }
+
     fn interrupt(&self) {
-        self.1.store(true, std::sync::atomic::Ordering::Release);
-        let _ = self.0.shutdown(Shutdown::Both);
+        self.cancellation()
+            .store(true, std::sync::atomic::Ordering::Release);
+        match self {
+            Self::Direct(socket, _) => {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            Self::Gateway(signal, _) => {
+                signal.send_replace(true);
+            }
+        }
     }
 }
 impl Drop for StopSocket {
@@ -48,14 +70,54 @@ fn saved_destination(store: &Store, p: &ProfileMeta) -> Result<ProfileMeta> {
 // Recheck at each admission boundary, including after a prompt. A retry may
 // lose permissions, but only a new explicit connection gets a fresh grant.
 fn refresh_login(store: &Store, p: &mut ProfileMeta) -> Result<()> {
-    let saved = saved_destination(store, p)?;
+    refresh_rdp_destination(store.snapshot().profiles, p)
+}
+
+fn refresh_rdp_destination(rows: Vec<ProfileMeta>, p: &mut ProfileMeta) -> Result<()> {
+    let Some(saved) = rows
+        .into_iter()
+        .find(|row| row.protocol == Protocol::Rdp && row.id == p.id)
+    else {
+        bail!("Назначение RDP изменилось / RDP destination changed")
+    };
+    if saved.rdp_options.rd_gateway != p.rdp_options.rd_gateway {
+        return Err(anyhow::Error::new(gateway::Fault::RouteChanged).context(
+            "Маршрут RD Gateway изменён. Подключитесь заново / RD Gateway route changed. Reconnect manually.",
+        ));
+    }
+    if !saved.same_destination(p) {
+        bail!("Назначение RDP изменилось / RDP destination changed")
+    }
     p.rdp_options.clipboard.to_remote &= saved.rdp_options.clipboard.to_remote;
     p.rdp_options.clipboard.to_local &= saved.rdp_options.clipboard.to_local;
+    refresh_display(
+        &mut p.rdp_options,
+        &mut p.resolution,
+        saved.rdp_options.dual_monitor,
+        saved.resolution,
+    );
     Ok(())
 }
-/// Monotonic per-pane requests, independent of the transient input queue.
+
+// Reconnect can lose consent but must not silently acquire a new topology.
+fn refresh_display(
+    options: &mut ptsr_model::rdp::Options,
+    resolution: &mut ptsr_model::rdp::Resolution,
+    allowed: bool,
+    saved: ptsr_model::rdp::Resolution,
+) {
+    options.dual_monitor &= allowed && resolution.layout() == saved.layout();
+    if !options.dual_monitor {
+        *resolution = resolution.single();
+    }
+}
+/// Shared pane controls. Only the display gate is renewed on retry;
+/// text and drive stops remain monotonic for the entire pane.
 #[derive(Default)]
 pub(crate) struct Stops {
+    pub display: ptsr_model::command_queue::DisplayGate,
+    #[cfg(test)]
+    pub probe: Option<mpsc::UnboundedSender<p7_display_delivery::Attempt>>,
     pub text: std::sync::atomic::AtomicBool,
     pub drive: std::sync::atomic::AtomicBool,
     pub printer: std::sync::atomic::AtomicBool,
@@ -109,6 +171,13 @@ impl Login {
         };
         Ok(())
     }
+}
+
+fn check_pin(lane: &Lane, current: Option<&str>, expected: Option<&str>) -> Result<()> {
+    if current != expected {
+        bail!(lane.text("Доверие к RDP изменилось.", "RDP trust changed."));
+    }
+    Ok(())
 }
 
 fn trust_changed(lane: &Lane) -> anyhow::Error {
@@ -169,6 +238,10 @@ fn failure_text(lane: &Lane, f: Failure) -> String {
             "Не удалось открыть рабочий стол RDP.",
             "RDP desktop activation failed."
         ).to_owned(),
+        Failure::Display => lane.text(
+            "Сервер не подтвердил расположение мониторов. Выберите один экран и войдите снова.",
+            "Server did not confirm the monitor layout. Select one display and sign in again."
+        ).to_owned(),
         Failure::Graphics => lane.text(
             "Ошибка графики RDP или неподдерживаемый размер.",
             "RDP graphics failed or the desktop size is unsupported."
@@ -177,6 +250,42 @@ fn failure_text(lane: &Lane, f: Failure) -> String {
         Failure::Transport => lane.text("Соединение RDP прервано.", "RDP transport disconnected.").to_owned(),
     }
 }
+#[cfg(test)]
+mod p7_display;
+#[cfg(test)]
+pub(crate) mod p7_display_delivery;
+
+#[test]
+fn p7_display_profile_roundtrip_and_invalid_primary() {
+    use ptsr_model::rdp::display::{Grid, Plan, Scale};
+    use ptsr_model::rdp::{Options, Resolution};
+    let plan = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap();
+    let selected = Resolution::HdPlus.with_plan(plan);
+    let mut value = serde_json::to_value(selected).unwrap();
+    let restored = serde_json::from_value::<Resolution>(value.clone()).unwrap();
+    assert_eq!(restored, selected);
+    assert_eq!(restored.single(), Resolution::HdPlus);
+    value["Displays"]["plan"]["primary"] = serde_json::json!(4);
+    assert!(serde_json::from_value::<Resolution>(value).is_err());
+    assert!(!serde_json::from_str::<Options>("{}").unwrap().dual_monitor);
+    let legacy: Resolution = serde_json::from_str(r#""1024x768""#).unwrap();
+    assert_eq!(legacy.plan().grid(), Grid::Across);
+    let mut options = Options {
+        dual_monitor: true,
+        ..Default::default()
+    };
+    let mut retry = restored;
+    refresh_display(&mut options, &mut retry, true, selected);
+    assert!(options.dual_monitor && retry == selected);
+    refresh_display(&mut options, &mut retry, false, selected);
+    assert!(!options.dual_monitor && retry == Resolution::HdPlus);
+    refresh_display(&mut options, &mut retry, true, legacy);
+    assert!(!options.dual_monitor);
+    options.dual_monitor = true;
+    refresh_display(&mut options, &mut retry, true, selected);
+    assert!(!options.dual_monitor);
+}
+
 /// A pane message that must not rewrite the stage: the session is still alive.
 fn tell(lane: &Lane, message: String) -> Result<()> {
     lane.bus.emit_blocking(
@@ -303,56 +412,244 @@ impl DriveReport {
         Some(DriveNotice::Unconfirmed(state))
     }
 }
+// Admission and consumption can straddle a reactivation. Check at dequeue,
+// on the same thread that advances the decoder, before any effects.
+fn stale_display(op: &Op, current: &ptsr_model::rdp::ScreenId) -> bool {
+    match op {
+        Op::Rdp((id, _)) | Op::RdpResize { screen: id, .. } | Op::RdpLayout((id, _)) => {
+            id != current
+        }
+        _ => false,
+    }
+}
+
 /// The desktop can be active before Display Control opens. Hold only the latest
 /// target for this login. Replacing it must not extend the wait indefinitely.
+#[derive(Clone, Copy)]
+enum PendingRequest {
+    Resize(u16, u16),
+    Layout(LayoutSelection),
+}
+
+enum RequestOutcome {
+    Waiting,
+    Refused(String),
+    DeliveryError,
+}
+
 #[derive(Default)]
 struct PendingResize {
-    target: Option<((u16, u16), Instant)>,
-    reported: bool,
+    target: Option<(PendingRequest, Instant)>,
+    waiting: Option<Instant>,
+    replacing_grid: bool,
 }
 
 impl PendingResize {
-    fn replace(&mut self, width: u16, height: u16, now: Instant) {
+    fn consume(
+        &mut self,
+        op: Op,
+        screen: &ptsr_model::rdp::ScreenId,
+        now: Instant,
+    ) -> Result<Option<crate::routing::RdpBatch>> {
+        if stale_display(&op, screen) {
+            return Ok(None);
+        }
+        match op {
+            Op::Rdp((_, batch)) => return Ok(Some(batch)),
+            Op::RdpResize { width, height, .. } => self.replace_resize(width, height, now),
+            Op::RdpLayout((_, selection)) => self.replace_layout(*selection, now),
+            _ => bail!("Incorrect RDP input type"),
+        }
+        Ok(None)
+    }
+
+    fn replace(&mut self, request: PendingRequest, now: Instant) {
         // A new decision after expiry gets its own window, even if the worker
         // was in a blocking read at the deadline. Allow for the 5 s UI cooldown.
         let deadline = match self.target {
             Some((_, deadline)) if now < deadline => deadline,
             _ => now + Duration::from_secs(10),
         };
-        self.target = Some(((width, height), deadline));
+        self.target = Some((request, deadline));
     }
 
-    fn flush(&mut self, desktop: &mut Desktop, lane: &Lane) -> Result<()> {
-        let Some(((width, height), deadline)) = self.target else {
-            return Ok(());
+    fn replace_resize(&mut self, width: u16, height: u16, now: Instant) {
+        let request = match self.target {
+            Some((PendingRequest::Layout(mut selection), deadline)) if now < deadline => {
+                selection.viewport = Some((width, height));
+                PendingRequest::Layout(selection)
+            }
+            _ => PendingRequest::Resize(width, height),
         };
-        let result = match desktop.display_control_ready() {
-            _ if Instant::now() >= deadline => Resize::Unavailable,
-            Some(false) => return Ok(()),
-            Some(true) => desktop.request_resize(width, height),
-            None => Resize::Unavailable,
-        };
-        // Never replay a socket write, even on failure. Only a new frame
-        // confirms the requested dimensions, not the result of this call.
+        self.replace(request, now);
+    }
+
+    fn replace_layout(&mut self, selection: impl Into<LayoutSelection>, now: Instant) {
+        let mut selection = selection.into();
+        // Only the unsent target owns a viewport. A request already handed to
+        // the writer (including a refusal) must never seed another selection.
+        if selection.viewport.is_none()
+            && let Some((previous, deadline)) = self.target
+            && now < deadline
+        {
+            selection.viewport = match previous {
+                PendingRequest::Resize(w, h) => Some((w, h)),
+                PendingRequest::Layout(previous) => previous.viewport,
+            };
+        }
+        self.replace(PendingRequest::Layout(selection), now);
+    }
+
+    fn clear(&mut self) {
         self.target = None;
-        if self.reported {
+        self.waiting = None;
+        self.replacing_grid = false;
+    }
+
+    fn activated(&mut self, now: Instant, event: Option<DisplayEvent>) {
+        // A server alternative or an accepted preset invalidates the old panel
+        // identities. Keep an independent unsent viewport, not a stale edit.
+        let changed_grid = match event {
+            Some(DisplayEvent::Confirmed { .. }) => self.replacing_grid,
+            Some(DisplayEvent::Refused { .. }) => false,
+            Some(DisplayEvent::Alternative { .. }) | None => true,
+        };
+        if changed_grid
+            && let Some((PendingRequest::Layout(selection), deadline)) = self.target
+            && !selection.replaces_grid()
+        {
+            self.target = selection
+                .viewport
+                .map(|(w, h)| (PendingRequest::Resize(w, h), deadline));
+        }
+        self.reactivated(now);
+    }
+
+    fn reactivated(&mut self, now: Instant) {
+        self.replacing_grid = false;
+        // Only a decision already accepted by this worker while waiting
+        // may follow the completed request. A spontaneous reset retires it.
+        if self.waiting.take().is_none() {
+            self.clear();
+        } else if let Some((_, deadline)) = &mut self.target {
+            *deadline = now + Duration::from_secs(10);
+        }
+    }
+
+    // At most one request may await a finalization. Consume the target before
+    // invoking the writer: neither refusal nor delivery failure is replayable.
+    fn send_ready(
+        &mut self,
+        now: Instant,
+        send: impl FnOnce(PendingRequest) -> RequestOutcome,
+    ) -> Option<RequestOutcome> {
+        if self.waiting.is_some() {
+            return None;
+        }
+        let (request, _) = self.target.take()?;
+        let outcome = send(request);
+        if matches!(outcome, RequestOutcome::Waiting) {
+            self.waiting = Some(now + Duration::from_secs(10));
+            self.replacing_grid = matches!(request, PendingRequest::Layout(s) if s.replaces_grid());
+        }
+        Some(outcome)
+    }
+
+    fn flush(&mut self, desktop: &mut Desktop, lane: &Lane, now: Instant) -> Result<()> {
+        if let Some(deadline) = self.waiting {
+            if now >= deadline {
+                self.reactivated(now);
+                desktop.cancel_pending_layout();
+                tell(
+                    lane,
+                    lane.text(
+                        "Сервер не подтвердил новую схему; оставлена прежняя.",
+                        "Server did not confirm the new layout; the previous one stays active.",
+                    ),
+                )?;
+            }
             return Ok(());
         }
-        let message = match result {
-            Resize::Sent => return Ok(()),
-            Resize::Unavailable => lane.text(
-                "Не удалось отправить запрос размера через Display Control.",
-                "Could not send the resize request over Display Control.",
-            ),
-            Resize::Invalid(error) => {
-                lane.text(
-                    "Запрос изменения размера отклонён: ",
-                    "Resize request rejected: ",
-                ) + &error.to_string()
-            }
+        let Some((_, deadline)) = self.target else {
+            return Ok(());
         };
-        self.reported = true;
-        tell(lane, message)
+        if now >= deadline {
+            self.clear();
+            tell(
+                lane,
+                lane.text(
+                    "Не удалось отправить запрос схемы через Display Control.",
+                    "Could not send the layout request over Display Control.",
+                ),
+            )?;
+            return Ok(());
+        }
+        match desktop.display_control_ready() {
+            Some(true) => {}
+            Some(false) => return Ok(()),
+            None => {
+                self.clear();
+                tell(
+                    lane,
+                    lane.text(
+                        "Не удалось отправить запрос схемы через Display Control.",
+                        "Could not send the layout request over Display Control.",
+                    ),
+                )?;
+                return Ok(());
+            }
+        }
+        let Some(outcome) = self.send_ready(now, |request| match request {
+            PendingRequest::Layout(selection) => match desktop.request_selection(selection) {
+                LayoutRequest::Waiting => RequestOutcome::Waiting,
+                LayoutRequest::Refused(error) => {
+                    RequestOutcome::Refused(error.message().to_owned())
+                }
+                LayoutRequest::DeliveryError => RequestOutcome::DeliveryError,
+            },
+            PendingRequest::Resize(width, height) => match desktop.request_resize(width, height) {
+                Resize::Sent => RequestOutcome::Waiting,
+                Resize::Unavailable => RequestOutcome::DeliveryError,
+                Resize::Invalid(error) => RequestOutcome::Refused(error.to_string()),
+            },
+        }) else {
+            return Ok(());
+        };
+        match outcome {
+            RequestOutcome::Waiting => {
+                tell(
+                    lane,
+                    lane.text(
+                        "Ожидание подтверждения новой схемы…",
+                        "Waiting for the server to confirm the new layout…",
+                    ),
+                )?;
+            }
+            RequestOutcome::Refused(error) => {
+                tell(
+                    lane,
+                    format!(
+                        "{} {}; {}",
+                        lane.text("Новая схема отклонена:", "The new layout was refused:"),
+                        error,
+                        lane.text("оставлена прежняя.", "the previous layout stays active.")
+                    ),
+                )?;
+            }
+            RequestOutcome::DeliveryError => {
+                if desktop.is_closed() {
+                    return Ok(()); // The worker routes transport loss through cut.
+                }
+                tell(
+                    lane,
+                    lane.text(
+                        "Не удалось доставить схему через Display Control; оставлена прежняя.",
+                        "Could not deliver the layout over Display Control; the previous layout stays active.",
+                    ),
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -587,7 +884,16 @@ impl<'a> NlaAttempt<'a> {
         Ok(start())
     }
 
+    #[cfg(test)]
     async fn publish(self, confirmed: ptsr_rdp::Protocol) -> Result<(Screen, Arc<NlaPackage>)> {
+        self.publish_ready(confirmed, |_| {}).await
+    }
+
+    async fn publish_ready(
+        self,
+        confirmed: ptsr_rdp::Protocol,
+        before_publish: impl FnOnce(&Screen),
+    ) -> Result<(Screen, Arc<NlaPackage>)> {
         alive(self.lane)?;
         if !matches!(
             (self.mode, confirmed),
@@ -598,21 +904,31 @@ impl<'a> NlaAttempt<'a> {
         ) {
             return Err(failure(self.lane, Failure::Unconfirmed));
         }
-        publish_activation(self.lane, confirmed).await
+        publish_screen(self.lane, confirmed, before_publish).await
     }
 }
 
 /// Publish the confirmed mechanism with the screen, returning the session's
 /// strong owner of that mechanism. The status event precedes the screen.
+#[cfg(test)]
 async fn publish_activation(
     lane: &Lane,
     mechanism: ptsr_rdp::Protocol,
+) -> Result<(Screen, Arc<NlaPackage>)> {
+    publish_screen(lane, mechanism, |_| {}).await
+}
+
+async fn publish_screen(
+    lane: &Lane,
+    mechanism: ptsr_rdp::Protocol,
+    before_publish: impl FnOnce(&Screen),
 ) -> Result<(Screen, Arc<NlaPackage>)> {
     let package = Arc::new(match mechanism {
         ptsr_rdp::Protocol::Ntlm => NlaPackage::Ntlm,
         ptsr_rdp::Protocol::Kerberos => NlaPackage::Kerberos,
     });
     let screen = Screen::activated(&package);
+    before_publish(&screen);
     lane.connected().await?;
     lane.publish(Event::RdpScreen {
         pane: lane.id,
@@ -756,71 +1072,190 @@ fn pin_trust(
     Ok(())
 }
 
-/// One connection attempt from the first byte to the last frame. Every attempt
-/// is a brand-new TCP connection, a fresh certificate check and a fresh login:
-/// a retry never reuses a socket.
-async fn session(
+#[cfg(test)]
+async fn show(
     lane: &Lane,
-    store: SharedStore,
-    login: &mut Login,
-    ops: Arc<Mutex<mpsc::Receiver<Op>>>,
     policy: &mut Policy,
-    pcm: &crate::PcmFactory,
-    grant: Option<crate::LoginGrant>,
-) -> Result<End> {
-    if login.profile.username.trim().is_empty() {
-        bail!(lane.text(
-            "Укажите пользователя в профиле RDP.",
-            "Set a username in the RDP profile."
-        ));
+    stops: &Stops,
+    layout: Option<Layout>,
+) -> Result<Screen> {
+    let screen = Screen::default();
+    if let Some(layout) = layout {
+        screen.replace_layout(layout);
     }
-    let (prior, connect) = {
-        let s = guard(&store)?;
-        login.refresh(&s)?;
-        let p = &login.profile;
-        // Construct a lazy future only. Do not poll until pin and grants are checked.
-        let connect = nla_transport(lane, p.rdp_options.nla, &p.host, &p.username, || {
-            tokio::net::TcpStream::connect((p.host.clone(), p.port))
+    stops.display.activate(screen.id());
+    lane.connected().await?;
+    policy.settled();
+    lane.publish(Event::RdpScreen {
+        pane: lane.id,
+        screen: screen.clone(),
+    })
+    .await?;
+    Ok(screen)
+}
+
+/// Validates the backend, the exact descriptor and its one-shot permission
+/// before any socket is opened, then builds the standard RDPDR smart-card
+/// device. Other transports are refused: this build must not invent a channel
+/// or present a fake adapter as a standard device.
+fn prepare_peripheral(
+    lane: &Lane,
+    backend: Arc<dyn ptsr_rdp::session::peripheral::PeripheralBackend>,
+    descriptor: &ptsr_model::rdp::peripheral::Descriptor,
+    permit: ptsr_model::rdp::peripheral::Permit,
+) -> Result<ptsr_rdp::session::Rdpdr> {
+    use ptsr_model::rdp::peripheral::Refusal;
+    use ptsr_rdp::session::peripheral::{Redirected, bind_desktop};
+    let (descriptor, permit, source) = bind_desktop(backend, descriptor, permit)
+        .and_then(Redirected::into_smart_card)
+        .map_err(|refusal| {
+            anyhow!(match refusal {
+                Refusal::Unavailable => lane.text(
+                    "Устройство больше не предлагается адаптером периферии.",
+                    "The peripheral adapter no longer offers this device.",
+                ),
+                Refusal::Mismatch => lane.text(
+                    "Описание устройства не совпадает с выданным разрешением.",
+                    "The device descriptor does not match its permission.",
+                ),
+                Refusal::Revoked => lane.text(
+                    "Разрешение на устройство уже отозвано.",
+                    "The device permission was already revoked.",
+                ),
+                Refusal::Unsupported => lane.text(
+                    "Адаптер не предоставляет стандартный канал RDP для этого устройства.",
+                    "The adapter has no standard RDP transport for this device.",
+                ),
+                Refusal::Denied => lane.text(
+                    "Адаптер отклонил устройство.",
+                    "The adapter denied the device.",
+                ),
+                Refusal::ServerDenied => lane.text(
+                    "Сервер отклонил устройство или не объявил поддержку SCARD.",
+                    "The server denied the device or omitted SCARD support.",
+                ),
+                Refusal::AdapterError => lane.text(
+                    "Адаптер периферии завершил устройство с ошибкой.",
+                    "The peripheral adapter failed the device.",
+                ),
+                Refusal::Policy => lane.text(
+                    "Политика запрещает этот тип периферии.",
+                    "Policy forbids this peripheral kind.",
+                ),
+            })
         })?;
-        if s.rdp_pin(&p.host, p.port)? != login.pin.as_deref() {
+    Ok(ptsr_rdp::session::Rdpdr::smartcard(
+        descriptor, permit, source,
+    ))
+}
+
+// Persistence boundary. The stored destination must still match after prompts.
+trait TargetStore {
+    fn current(&mut self) -> Result<(Option<ptsr_model::rdp::gateway::Gateway>, Option<String>)>;
+    fn remember(&mut self, lane: &Lane, fp: &str) -> Result<()>;
+}
+
+struct SavedTarget<'a> {
+    store: &'a SharedStore,
+    login: &'a mut Login,
+}
+
+impl TargetStore for SavedTarget<'_> {
+    fn current(&mut self) -> Result<(Option<ptsr_model::rdp::gateway::Gateway>, Option<String>)> {
+        let store = guard(self.store)?;
+        self.login.refresh(&store)?;
+        let p = &self.login.profile;
+        let current = store.rdp_pin(&p.host, p.port)?;
+        if current != self.login.pin.as_deref() {
+            bail!("Доверие к RDP изменилось / RDP trust changed");
+        }
+        Ok((p.rdp_options.rd_gateway, current.map(str::to_owned)))
+    }
+
+    fn remember(&mut self, lane: &Lane, fp: &str) -> Result<()> {
+        if self.login.pin.is_some() {
             return Err(trust_changed(lane));
         }
-        (login.pin.clone(), connect)
-    };
-    if login.disk.is_some() && matches!(grant, Some(crate::LoginGrant::Reader(_))) {
-        bail!(lane.text(
-            "Для виртуального считывателя нужен профиль без диска RDP.",
-            "The virtual reader requires a profile without a redirected drive."
-        ));
+        pin_trust(lane, self.store, self.login, fp, None)
     }
-    // Refuse a missing resource before opening a socket. Do not retain this
-    // drive across prompts: its authority or the resource itself may change.
-    prepare_drive(lane, login)?;
-    let p = &login.profile;
+}
+
+// None denotes a retryable direct TCP failure only. A selected gateway
+// never enters the direct branch, even on refusal or cancellation.
+async fn connect_target<F>(
+    lane: &Lane,
+    p: &ProfileMeta,
+    store: &mut impl TargetStore,
+    backend: Arc<dyn gateway::Backend>,
+    direct: impl FnOnce(String, u16) -> F,
+) -> Result<Option<(StopSocket, peer::Candidate, String)>>
+where
+    F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
+    nla_transport(lane, p.rdp_options.nla, &p.host, &p.username, || ())?;
+    if let Some(route) = p.rdp_options.rd_gateway {
+        let host = p.host.clone();
+        let warn_ip = !p.rdp_options.strict_name && !p.rdp_options.nla.requires_kerberos();
+        let (socket, candidate, fp) = gateway::establish(
+            lane,
+            route,
+            &p.host,
+            p.port,
+            store,
+            backend,
+            move |link, known| {
+                use gateway::InspectFault;
+                use ptsr_rdp::Error;
+                let candidate =
+                    peer::inspect_channel(link, host, known, warn_ip).map_err(|e| match e {
+                        Error::Io(_) => InspectFault::Channel("I/O"),
+                        Error::ServerRefused(code) => InspectFault::TargetRefused(code),
+                        Error::NlaRequired => InspectFault::TargetMode,
+                        Error::CertificateRejected(ref err) => {
+                            InspectFault::Certificate(peer::CertIssue::classify(err))
+                        }
+                        Error::Tls(_) | Error::InvalidPin | Error::UnsupportedKey => {
+                            InspectFault::Target("TLS")
+                        }
+                        _ => InspectFault::Target("RDP"),
+                    })?;
+                let cert = gateway::TargetCertificate {
+                    fingerprint: candidate.fingerprint().to_owned(),
+                    name_mismatch: candidate.name_mismatch(),
+                };
+                Ok((candidate, cert))
+            },
+        )
+        .await?;
+        return Ok(Some((socket, candidate, fp)));
+    }
+    let (route, prior) = store.current()?;
+    if route.is_some() {
+        return Err(gateway::Fault::RouteChanged.into_error(lane));
+    }
     let mut stop = lane.stop.clone();
-    let opened = tokio::select! {biased;_=cancelled(&mut stop)=>bail!("Closed"),result=timeout(Duration::from_secs(8),connect)=>result};
-    // A refused or timed-out connect is exactly what a retry is for: the server
-    // may be restoring the same port. It stays a lost link, not a hard failure.
-    let stream = match opened.ok().and_then(Result::ok) {
-        Some(stream) => stream,
-        None => {
-            return Ok(End::Lost(anyhow!(lane.text(
-                "Не удалось соединиться с RDP-сервером.",
-                "Could not connect to the RDP server."
-            ))));
-        }
-    }
-    .into_std()?;
-    stream.set_nonblocking(false)?;
-    stream.set_nodelay(true)?;
-    let socket = StopSocket(stream.try_clone()?, Arc::default());
     let host = p.host.clone();
+    let port = p.port;
     let known = prior.clone();
     let warn_ip = !p.rdp_options.strict_name && !p.rdp_options.nla.requires_kerberos();
+    let opened = tokio::select! {
+        biased;
+        _ = cancelled(&mut stop) => bail!("Closed"),
+        result = timeout(Duration::from_secs(8), direct(host.clone(), port)) => result,
+    };
+    let Some(stream) = opened.ok().and_then(Result::ok) else {
+        return Ok(None);
+    };
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    let socket = StopSocket::Direct(stream.try_clone()?, Arc::default());
+    let inspect =
+        task::spawn_blocking(move || peer::inspect_with_ip_warning(stream, host, known, warn_ip));
     let candidate = bounded(
         lane,
         &socket,
-        task::spawn_blocking(move || peer::inspect_with_ip_warning(stream, host, known,warn_ip)),
+        inspect,
         Duration::from_secs(18),
     )
     .await?
@@ -850,22 +1285,115 @@ async fn session(
         })
     })?;
     alive(lane)?;
+    let current = store.current()?;
+    if current.0.is_some() {
+        bail!(lane.text(
+            "Маршрут RDP изменился. Требуется новое явное подключение.",
+            "RDP route changed. A new explicit connection is required."
+        ));
+    }
+    check_pin(lane, current.1.as_deref(), prior.as_deref())?;
     let fp = candidate.fingerprint().to_owned();
-    let decision = ask_trust(
+    Ok(Some((socket, candidate, fp)))
+}
+
+/// One connection attempt from the first byte to the last frame. Every attempt
+/// uses a fresh transport, certificate check and login. A retry never reuses a channel.
+async fn session(
+    lane: &Lane,
+    store: SharedStore,
+    login: &mut Login,
+    ops: Arc<Mutex<mpsc::Receiver<Op>>>,
+    policy: &mut Policy,
+    pcm: &crate::PcmFactory,
+    grant: Option<crate::LoginGrant>,
+) -> Result<End> {
+    // A peripheral consent is consumed before any socket or trust prompt: a
+    // stale descriptor, revoked permission or backend without a standard
+    // transport must fail without touching the network.
+    let mut grant = grant;
+    let mut peripheral = None;
+    if matches!(grant, Some(crate::LoginGrant::Peripheral { .. }))
+        && let Some(crate::LoginGrant::Peripheral {
+            backend,
+            descriptor,
+            permit,
+        }) = grant.take()
+    {
+        peripheral = Some(prepare_peripheral(lane, backend, &descriptor, permit)?);
+    }
+    #[cfg(test)]
+    if let Some(probe) = &login.stops.probe {
+        return p7_display_delivery::attempt(probe, lane, ops, policy, &login.stops).await;
+    }
+    if login.profile.username.trim().is_empty() {
+        bail!(lane.text(
+            "Укажите пользователя в профиле RDP.",
+            "Set a username in the RDP profile."
+        ));
+    }
+    let prior = {
+        let s = guard(&store)?;
+        login.refresh(&s)?;
+        let p = &login.profile;
+        if s.rdp_pin(&p.host, p.port)? != login.pin.as_deref() {
+            return Err(trust_changed(lane));
+        }
+        login.pin.clone()
+    };
+    if login.disk.is_some() && matches!(grant, Some(crate::LoginGrant::Reader(_))) {
+        bail!(lane.text(
+            "Для виртуального считывателя нужен профиль без диска RDP.",
+            "The virtual reader requires a profile without a redirected drive."
+        ));
+    }
+    // Refuse a missing resource before opening a socket. Do not retain this
+    // drive across prompts: its authority or the resource itself may change.
+    prepare_drive(lane, login)?;
+    let mut stop = lane.stop.clone();
+    let profile = login.profile.clone();
+    let connected = connect_target(
         lane,
-        &store,
-        login,
-        &fp,
-        candidate.name_mismatch(),
-        prior.as_deref(),
+        &profile,
+        &mut SavedTarget {
+            store: &store,
+            login,
+        },
+        gateway::installed(),
+        |host, port| tokio::net::TcpStream::connect((host, port)),
     )
-    .await;
+    .await?;
+    let Some((socket, candidate, fp)) = connected else {
+        return Ok(End::Lost(anyhow!(lane.text(
+            "Не удалось соединиться с RDP-сервером.",
+            "Could not connect to the RDP server."
+        ))));
+    };
+    // The gateway's inspected target already completed the addressed trust
+    // prompt. Re-check the saved binding on the same connection before NLA.
+    let via_gateway = matches!(&socket, StopSocket::Gateway(..));
+    let decision = if via_gateway {
+        let s = guard(&store)?;
+        trusted(lane, &s, login, &fp)
+    } else {
+        ask_trust(
+            lane,
+            &store,
+            login,
+            &fp,
+            candidate.name_mismatch(),
+            prior.as_deref(),
+        )
+        .await
+    };
     let attempt = NlaAttempt::trusted(lane, login.profile.rdp_options.nla, decision)?;
     let verified = candidate
         .approve(&fp)
         .map_err(|_| anyhow!("RDP certificate approval mismatch"))?
-        .with_cancellation(socket.1.clone());
-    pin_trust(lane, &store, login, &fp, prior.as_deref())?;
+        .with_cancellation(socket.cancellation().clone());
+    if !via_gateway {
+        pin_trust(lane, &store, login, &fp, prior.as_deref())?;
+    }
     lane.publish(lane.state(Stage::Authenticating, String::new()))
         .await?;
     let secret = credential(lane, &store, login, &fp).await?;
@@ -886,13 +1414,21 @@ async fn session(
     }
     let clipboard = p.rdp_options.clipboard;
     use ptsr_rdp::session::{Audio, Rdpdr};
-    let (device, audio) = match grant {
-        Some(crate::LoginGrant::Reader(source)) => (Some(Rdpdr::reader(source)), None),
-        Some(crate::LoginGrant::Printer(sink)) => {
-            (Some(Rdpdr::printer_with_drive(sink, share)), None)
+    let (device, audio) = if let Some(device) = peripheral {
+        // A device attempt is isolated from drive, text and audio.
+        (Some(device), None)
+    } else {
+        match grant {
+            Some(crate::LoginGrant::Reader(source)) => (Some(Rdpdr::reader(source)), None),
+            Some(crate::LoginGrant::Printer(sink)) => {
+                (Some(Rdpdr::printer_with_drive(sink, share)), None)
+            }
+            Some(crate::LoginGrant::Audio(audio)) => (share.map(Rdpdr::new), Some(audio)),
+            Some(crate::LoginGrant::Peripheral { .. }) => {
+                bail!("peripheral consent was not prepared before connect")
+            }
+            None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
         }
-        Some(crate::LoginGrant::Audio(audio)) => (share.map(Rdpdr::new), Some(audio)),
-        None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
     };
     let nla = p.rdp_options.nla;
     let user = p.username;
@@ -922,7 +1458,13 @@ async fn session(
             )),
             _ => failure(lane, e),
         })?;
-    let (screen, _active_package) = attempt.publish(desktop.mechanism()).await?;
+    let layout = desktop.layout();
+    let (screen, _active_package) = attempt
+        .publish_ready(desktop.mechanism(), |screen| {
+            screen.replace_layout(layout);
+            stops.display.activate(screen.id());
+        })
+        .await?;
     // A login that reached the desktop resets the automatic retry budget.
     policy.settled();
     // Report this login's policy even when no clipboard channel was requested.
@@ -945,6 +1487,20 @@ async fn session(
             .lock()
             .map_err(|_| anyhow!("RDP input channel poisoned"))?;
         let mut resize = PendingResize::default();
+        let mut last_screen = screen.id();
+        let initial_layout = desktop.layout();
+        if p.rdp_options.dual_monitor || initial_layout.len() > 1 {
+            let (w, h) = desktop.size();
+            let count = initial_layout.len();
+            let primary = initial_layout.primary().map_or(1, |panel| panel.id);
+            tell(
+                &own,
+                own.text(
+                    &format!("Схема подтверждена: {count}, {w} × {h}, основной #{primary}. DPI запрошен, не подтверждён."),
+                    &format!("Layout confirmed: {count} displays, {w} × {h}, primary #{primary}. DPI requested, not confirmed."),
+                ),
+            )?;
+        }
         // The redirected disk is reported only from the channel's own handshake
         // state and from a frame that actually arrived: a session with no drive
         // never produces a claim, and a drive the server did not confirm is
@@ -964,20 +1520,15 @@ async fn session(
             }
             for _ in 0..8 {
                 match ops.try_recv() {
-                    Ok(Op::Rdp(events)) => {
-                        if let Err(e) = desktop.input(&events) {
+                    Ok(op) => {
+                        let Some(batch) = resize.consume(op, &last_screen, Instant::now())? else {
+                            continue;
+                        };
+                        if let Err(e) = desktop.input_from(batch.source, &batch.events) {
                             return Ok(cut(&own, e));
                         }
                         cadence.sent(Instant::now());
                     }
-                    Ok(Op::RdpResize { width, height }) => {
-                        // Display Control currently sends one monitor. Do not replace
-                        // the fixed pair requested at login when the tab changes size.
-                        if !p.rdp_options.dual_monitor {
-                            resize.replace(width, height, Instant::now());
-                        }
-                    }
-                    Ok(_) => bail!("Incorrect RDP input type"),
                     Err(mpsc::error::TryRecvError::Disconnected) => return Ok(End::Closed),
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
@@ -1023,11 +1574,76 @@ async fn session(
                     &own.stop,
                 )?;
             }
-            resize.flush(&mut desktop, &own)?;
+            resize.flush(&mut desktop, &own, Instant::now())?;
+            if desktop.is_closed() {
+                return Ok(cut(&own, Failure::Transport));
+            }
             let step = match desktop.advance(&screen) {
                 Ok(step) => step,
                 Err(e) => return Ok(cut(&own, e)),
             };
+            // Every activation boundary rotates the Screen generation. Renew the
+            // input gate before republishing so old operations cannot retarget.
+            let current_screen = screen.id();
+            let display_event = desktop.take_display_event();
+            if current_screen != last_screen {
+                last_screen = current_screen;
+                stops.display.activate(current_screen);
+                resize.activated(Instant::now(), display_event);
+                own.bus.emit_blocking(
+                    Event::RdpScreen {
+                        pane,
+                        screen: screen.clone(),
+                    },
+                    &own.stop,
+                )?;
+            }
+            if let Some(event) = display_event {
+                match event {
+                    DisplayEvent::Alternative { layout } => {
+                        let (w, h) = layout.size();
+                        let n = layout.len();
+                        tell(&own, own.text(
+                            &format!("Сервер применил другую схему: {n} панелей, {w} × {h}. DPI неизвестен."),
+                            &format!("Server applied another layout: {n} displays, {w} × {h}. DPI unknown."),
+                        ))?;
+                    }
+                    DisplayEvent::Confirmed { layout, .. } => {
+                        let (w, h) = desktop.size();
+                        let primary = layout.primary().map_or(1, |panel| panel.id);
+                        tell(
+                            &own,
+                            own.text(
+                                &format!(
+                                    "Схема подтверждена: {} панелей, {w} × {h}, основная #{primary}. DPI запрошен, не подтверждён.",
+                                    layout.len()
+                                ),
+                                &format!(
+                                    "Layout confirmed: {} displays, {w} × {h}, primary #{primary}. DPI requested, not confirmed.",
+                                    layout.len()
+                                ),
+                            ),
+                        )?;
+                    }
+                    DisplayEvent::Refused { reason, .. } => {
+                        tell(
+                            &own,
+                            own.text(
+                                &format!(
+                                    "Сервер не подтвердил схему ({}). Оставлена прежняя: {} панелей.",
+                                    reason.message(),
+                                    desktop.layout().len()
+                                ),
+                                &format!(
+                                    "Server did not confirm the layout ({}). Previous layout stays active: {} displays.",
+                                    reason.message(),
+                                    desktop.layout().len()
+                                ),
+                            ),
+                        )?;
+                    }
+                }
+            }
             match step {
                 Step::Closed => return Ok(End::Closed),
                 Step::Idle => {}
@@ -1135,7 +1751,7 @@ pub(crate) async fn run(
     let mut policy = Policy::new(ATTEMPTS);
     let ops = Arc::new(Mutex::new(ops));
     loop {
-        match session(
+        let outcome = session(
             lane,
             store.clone(),
             &mut login,
@@ -1144,7 +1760,14 @@ pub(crate) async fn run(
             &pcm,
             grant.take(),
         )
-        .await
+        .await;
+        // No enqueue for this screen can finish after this barrier. The
+        // bounded inbox (32 slots) is drained before another screen opens.
+        login.stops.display.disconnect();
+        lane.ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        match outcome
+            .map(|end| gateway::attempt_end(lane, login.profile.rdp_options.rd_gateway, end))
         {
             Ok(End::Closed) => {
                 return Ok(lane.text("Соединение RDP закрыто.", "RDP connection closed."));
@@ -1187,7 +1810,7 @@ pub(crate) async fn run(
                     // Anything typed while the link was down belongs to a session
                     // that no longer exists: it is dropped here so the next login
                     // cannot replay a keystroke meant for the dead desktop.
-                    let dropped = discard(&ops);
+                    let dropped = discard(&ops).saturating_add(login.stops.display.take_dropped());
                     if dropped > 0 {
                         lane.publish(lane.state(
                             Stage::Connecting,
@@ -1229,6 +1852,595 @@ fn discard(ops: &Arc<Mutex<mpsc::Receiver<Op>>>) -> usize {
 #[cfg(test)]
 mod nla;
 #[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn d4_display_equal_size_rotation_rejects_stale_input_and_keeps_source() {
+        use ptsr_model::{
+            Command,
+            command_queue::{Delivery, DisplayBinding, channel},
+            rdp::{
+                Input,
+                display::{Grid, Plan, Scale},
+            },
+        };
+        let (tx, rx) = channel(2);
+        tx.send(Command::OpenLocal {
+            pane: 1,
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+        assert!(matches!(
+            rx.recv(),
+            Delivery::Command(Command::OpenLocal { pane: 1, .. })
+        ));
+        let gate = rx.register_display(1);
+        let screen = Screen::default();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        screen.replace_layout(quad).unwrap();
+        let old = screen.id();
+        gate.activate(old);
+        let mouse = Input::Move { x: 1024, y: 768 };
+        let send = || {
+            let binding = DisplayBinding {
+                screen: screen.id(),
+                source: Some(quad.size()),
+            };
+            tx.send_framed(
+                Command::RdpInput {
+                    pane: 1,
+                    events: vec![mouse],
+                },
+                Some(binding),
+            )
+            .unwrap();
+            let (Delivery::Command(command), Some(frame)) = rx.recv_framed() else {
+                panic!("framed input missing")
+            };
+            let Command::RdpDisplay {
+                pane: 1,
+                screen,
+                action,
+            } = frame.attach(command)
+            else {
+                panic!("wrong route")
+            };
+            Op::display_from(screen, action, frame.source)
+        };
+        let queued = send();
+        let rotated = quad.with_primary(1).unwrap();
+        assert_eq!(rotated.size(), quad.size());
+        screen.replace_layout(rotated).unwrap();
+        let fresh = screen.id();
+        gate.activate(fresh);
+        assert!(old != fresh);
+        assert!(gate.admit(&old, || ()).is_none());
+        let mut pending = PendingResize::default();
+        assert!(
+            pending
+                .consume(queued, &fresh, Instant::now())
+                .unwrap()
+                .is_none()
+        );
+        let batch = pending
+            .consume(send(), &fresh, Instant::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.source, Some(quad.size()));
+        assert!(batch.events == [mouse]);
+        assert_eq!(screen.display_point(1024, 768).unwrap().panel, 4);
+        assert!(pending.waiting.is_none() && pending.target.is_none());
+    }
+
+    #[test]
+    fn d4_display_single_survives_wait_and_retires_old_panel_ids() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        use ptsr_model::rdp::{DisplayAction, LayoutEdit};
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let small = quad.resize_to(402, 401).unwrap();
+        let large = quad.resize_to(1280, 800).unwrap();
+        let now = Instant::now();
+        let screen = Screen::default();
+        screen.replace_layout(small).unwrap();
+        let id = screen.id();
+        let mut pending = PendingResize::default();
+        pending.replace_resize(1280, 800, now);
+        assert!(matches!(
+            pending.send_ready(now, |_| RequestOutcome::Waiting),
+            Some(RequestOutcome::Waiting)
+        ));
+        let single = LayoutSelection::relative(small, LayoutEdit::Single).unwrap();
+        pending
+            .consume(Op::display(id, DisplayAction::Layout(single)), &id, now)
+            .unwrap();
+        assert!(pending.send_ready(now, |_| unreachable!()).is_none());
+        let generation = screen.replace_layout(large).unwrap();
+        pending.activated(
+            now,
+            Some(DisplayEvent::Confirmed {
+                layout: large,
+                generation,
+            }),
+        );
+        assert!(matches!(
+            pending.send_ready(now, |request| {
+                let PendingRequest::Layout(selection) = request else {
+                    panic!()
+                };
+                assert_eq!(selection, single);
+                assert_eq!(selection.viewport, None);
+                assert_eq!(
+                    selection
+                        .edit
+                        .unwrap()
+                        .apply(screen.layout().unwrap())
+                        .unwrap(),
+                    ptsr_model::rdp::display::Layout::single(1280, 800)
+                );
+                RequestOutcome::Waiting
+            }),
+            Some(RequestOutcome::Waiting)
+        ));
+        let old_edit = LayoutSelection::relative(large, LayoutEdit::Primary(2)).unwrap();
+        pending.replace_layout(old_edit, now);
+        let one = ptsr_model::rdp::display::Layout::single(1280, 800);
+        let generation = screen.replace_layout(one).unwrap();
+        pending.activated(
+            now,
+            Some(DisplayEvent::Confirmed {
+                layout: one,
+                generation,
+            }),
+        );
+        assert!(pending.send_ready(now, |_| unreachable!()).is_none());
+        pending.replace_resize(1024, 768, now);
+        pending.replace_layout(single, now);
+        assert!(
+            matches!(pending.target,Some((PendingRequest::Layout(x),_)) if x.viewport==Some((1024,768)))
+        );
+    }
+
+    #[test]
+    fn d4_display_relative_selection_consumed_while_resize_waits() {
+        use ptsr_model::rdp::display::{Grid, LayoutError, Plan, Scale};
+        use ptsr_model::rdp::{DisplayAction, LayoutEdit};
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let small = quad.resize_to(402, 401).unwrap();
+        let large = quad.resize_to(1280, 800).unwrap();
+        let pair = Plan::new(Grid::Across, 0, Scale::ALL).unwrap().layout();
+        let now = Instant::now();
+        for (replacement, answer) in [(false, large), (false, small), (false, pair), (true, pair)] {
+            let screen = Screen::default();
+            screen.replace_layout(small).unwrap();
+            let id = screen.id();
+            let mut pending = PendingResize::default();
+            let initial = if replacement {
+                DisplayAction::Layout(pair.into())
+            } else {
+                DisplayAction::Resize {
+                    width: 1280,
+                    height: 800,
+                }
+            };
+            pending.consume(Op::display(id, initial), &id, now).unwrap();
+            let first = pending.send_ready(now, |request| {
+                if replacement {
+                    assert!(matches!(request, PendingRequest::Layout(s) if s == pair.into()));
+                } else {
+                    assert!(matches!(request, PendingRequest::Resize(1280, 800)));
+                }
+                RequestOutcome::Waiting
+            });
+            assert!(matches!(first, Some(RequestOutcome::Waiting)));
+            let edit = LayoutSelection::relative(small, LayoutEdit::Primary(2)).unwrap();
+            let op = |owner| Op::display(owner, DisplayAction::Layout(edit));
+            let other = Screen::default();
+            other.replace_layout(small).unwrap();
+            pending.consume(op(other.id()), &id, now).unwrap();
+            assert!(pending.target.is_none());
+            pending.consume(op(id), &id, now).unwrap();
+            assert!(matches!(pending.target, Some((PendingRequest::Layout(s), _)) if s == edit));
+            assert!(pending.send_ready(now, |_| unreachable!()).is_none());
+            let generation = screen.replace_layout(answer).unwrap();
+            let event = if answer == small {
+                DisplayEvent::Refused {
+                    requested: large,
+                    reason: LayoutError::NotConfirmed,
+                }
+            } else if answer == pair && !replacement {
+                DisplayEvent::Alternative { layout: pair }
+            } else {
+                DisplayEvent::Confirmed {
+                    layout: answer,
+                    generation,
+                }
+            };
+            let at = now + Duration::from_secs(2);
+            pending.activated(at, Some(event));
+            if answer != pair {
+                let result = pending.send_ready(at, |request| {
+                    let PendingRequest::Layout(selection) = request else {
+                        panic!()
+                    };
+                    assert_eq!(selection, edit);
+                    let next = selection
+                        .edit
+                        .unwrap()
+                        .apply(screen.layout().unwrap())
+                        .unwrap();
+                    assert_eq!(next, answer.with_primary(2).unwrap());
+                    RequestOutcome::Waiting
+                });
+                assert!(matches!(result, Some(RequestOutcome::Waiting)));
+                assert!(pending.target.is_none());
+            }
+            pending.consume(op(id), &screen.id(), at).unwrap();
+            assert!(pending.target.is_none());
+            assert!(pending.send_ready(at, |_| unreachable!()).is_none());
+        }
+    }
+
+    #[test]
+    fn d4_display_immediate_selection_then_plain_resize() {
+        use ptsr_model::rdp::DisplayAction;
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let screen = Screen::default();
+        screen.replace_layout(Layout::default()).unwrap();
+        let mut pending = PendingResize::default();
+        let now = Instant::now();
+        let selection = LayoutSelection {
+            basis: Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout(),
+            edit: None,
+            viewport: Some((402, 401)),
+        };
+        let op = Op::display(screen.id(), DisplayAction::Layout(selection));
+        pending.consume(op, &screen.id(), now).unwrap();
+        let outcome = pending.send_ready(now, |request| {
+            assert!(matches!(request, PendingRequest::Layout(sent) if sent == selection));
+            RequestOutcome::Waiting
+        });
+        assert!(matches!(outcome, Some(RequestOutcome::Waiting)));
+        screen.replace_layout(selection.target()).unwrap();
+        pending.reactivated(now + Duration::from_secs(1));
+        let later = now + Duration::from_secs(6);
+        let resize = DisplayAction::Resize {
+            width: 1280,
+            height: 800,
+        };
+        pending
+            .consume(Op::display(screen.id(), resize), &screen.id(), later)
+            .unwrap();
+        let outcome = pending.send_ready(later, |request| {
+            assert!(matches!(request, PendingRequest::Resize(1280, 800)));
+            RequestOutcome::Refused(String::new())
+        });
+        assert!(matches!(outcome, Some(RequestOutcome::Refused(_))));
+        assert!(pending.send_ready(later, |_| unreachable!()).is_none());
+        assert_eq!(screen.layout(), Some(selection.target()));
+    }
+
+    #[test]
+    fn d4_display_grouped_and_separate_queue_after_refusal() {
+        use ptsr_model::Command;
+        use ptsr_model::command_queue::{Delivery, SubmitError, channel};
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let pair = Plan::new(Grid::Across, 1, Scale::ALL).unwrap().layout();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let expected = quad.resize_to(1280, 800).unwrap();
+        for (grouped, resize_first) in [(false, true), (false, false), (true, false)] {
+            let (tx, rx) = channel(1);
+            // Only establish queue bookkeeping. The opening packet is discarded here.
+            tx.send(Command::OpenLocal {
+                pane: 1,
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+            assert!(matches!(
+                rx.recv(),
+                Delivery::Command(Command::OpenLocal { .. })
+            ));
+            let gate = rx.register_display(1);
+            let screen = Screen::default();
+            let single = Layout::default();
+            screen.replace_layout(single).unwrap();
+            let id = screen.id();
+            gate.activate(id);
+            let now = Instant::now();
+            let mut pending = PendingResize::default();
+            let deliver = |pending: &mut PendingResize, cmd, seconds| {
+                tx.send(cmd).unwrap();
+                let Delivery::Command(Command::RdpDisplay {
+                    pane,
+                    screen,
+                    action,
+                }) = rx.recv()
+                else {
+                    panic!("expected a bound display command");
+                };
+                assert_eq!(pane, 1);
+                assert!(screen == id);
+                let at = now + Duration::from_secs(seconds);
+                let op = Op::display(screen, action);
+                assert!(pending.consume(op, &id, at).unwrap().is_none());
+            };
+            deliver(
+                &mut pending,
+                Command::RdpLayout {
+                    pane: 1,
+                    layout: pair,
+                },
+                0,
+            );
+            pending.send_ready(now, |request| {
+                assert!(matches!(request, PendingRequest::Layout(l) if l == pair.into()));
+                RequestOutcome::Waiting
+            });
+            let selection = LayoutSelection {
+                basis: quad,
+                edit: None,
+                viewport: grouped.then_some((402, 401)),
+            };
+            let resize = |width, height| Command::RdpResize {
+                pane: 1,
+                width,
+                height,
+            };
+            if resize_first {
+                deliver(&mut pending, resize(1280, 800), 1);
+                let deadline = pending.target.unwrap().1;
+                deliver(&mut pending, selection.command(1, id), 6);
+                assert_eq!(pending.target.unwrap().1, deadline);
+            } else {
+                deliver(&mut pending, selection.command(1, id), 1);
+                if !grouped {
+                    deliver(&mut pending, resize(402, 401), 1);
+                }
+                assert!(
+                    matches!(pending.target, Some((PendingRequest::Layout(l), _))
+                    if l.basis == quad && l.target() == quad.resize_to(402, 401).unwrap())
+                );
+                deliver(&mut pending, resize(1280, 800), 6);
+            }
+            let end = now + Duration::from_secs(7);
+            assert!(pending.send_ready(end, |_| unreachable!()).is_none());
+            screen.replace_layout(single).unwrap();
+            gate.activate(screen.id());
+            pending.reactivated(end);
+            assert!(matches!(
+                tx.send(selection.command(1, id)),
+                Err(SubmitError::PaneClosed)
+            ));
+            let result = pending.send_ready(end, |request| {
+                let PendingRequest::Layout(selection) = request else {
+                    panic!("lost Quad");
+                };
+                assert_eq!(selection.basis, quad);
+                assert_eq!(selection.viewport, Some((1280, 800)));
+                let actual = selection.target();
+                assert_eq!(actual.bounds(), (-640, -400, 639, 399));
+                assert_eq!(actual, expected);
+                assert_eq!(actual.at(640, 400).unwrap().panel, 4);
+                RequestOutcome::Refused(String::new())
+            });
+            assert!(matches!(result, Some(RequestOutcome::Refused(_))));
+            assert!(pending.send_ready(end, |_| unreachable!()).is_none());
+            assert_eq!(screen.layout(), Some(single));
+            assert!(pending.target.is_none());
+        }
+    }
+
+    #[test]
+    fn d4_display_waiting_latest_viewport_owns_seam() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let screen = Screen::default();
+        let single = Layout::default();
+        screen.replace_layout(single).unwrap();
+        let id = screen.id();
+        let now = Instant::now();
+        let pair = Plan::new(Grid::Across, 1, Scale::ALL).unwrap().layout();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let mut pending = PendingResize::default();
+        pending.replace_layout(pair, now);
+        pending.send_ready(now, |_| RequestOutcome::Waiting);
+        pending
+            .consume(Op::RdpLayout((id, Box::new(quad.into()))), &id, now)
+            .unwrap();
+        for (seconds, width, height) in [(1, 402, 401), (6, 1280, 800)] {
+            let at = now + Duration::from_secs(seconds);
+            pending
+                .consume(
+                    Op::RdpResize {
+                        screen: id,
+                        width,
+                        height,
+                    },
+                    &id,
+                    at,
+                )
+                .unwrap();
+            assert!(pending.send_ready(at, |_| unreachable!()).is_none());
+        }
+        // The pair was refused; the separately selected Quad is still queued.
+        screen.replace_layout(single).unwrap();
+        let end = now + Duration::from_secs(7);
+        pending.reactivated(end);
+        let result = pending.send_ready(end, |request| {
+            let PendingRequest::Layout(selection) = request else {
+                panic!("lost explicit Quad");
+            };
+            assert_eq!(selection.basis, quad);
+            let layout = selection.target();
+            assert_eq!(layout.size(), (1280, 800));
+            assert_eq!(layout.bounds(), (-640, -400, 639, 399));
+            assert_eq!(layout, quad.resize_to(1280, 800).unwrap());
+            RequestOutcome::Refused(String::new())
+        });
+        assert!(matches!(result, Some(RequestOutcome::Refused(_))));
+        assert!(pending.send_ready(end, |_| unreachable!()).is_none());
+        assert_eq!(screen.layout(), Some(single));
+    }
+
+    #[test]
+    fn d4_display_dequeue_and_serialized_decisions() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let screen = Screen::default();
+        let pair = Plan::new(Grid::Across, 0, Scale::ALL).unwrap().layout();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        screen.replace_layout(Layout::default()).unwrap();
+        let id = screen.id();
+        let now = Instant::now();
+        let mut pending = PendingResize::default();
+        pending
+            .consume(Op::RdpLayout((id, Box::new(pair.into()))), &id, now)
+            .unwrap();
+        let sent = pending.send_ready(now, |request| {
+            assert!(matches!(request, PendingRequest::Layout(l) if l == pair.into()));
+            RequestOutcome::Waiting
+        });
+        assert!(matches!(sent, Some(RequestOutcome::Waiting)));
+        let deadline = now + Duration::from_secs(10);
+        pending
+            .consume(Op::RdpLayout((id, Box::new(quad.into()))), &id, now)
+            .unwrap();
+        let resize = || Op::RdpResize {
+            screen: id,
+            width: 1280,
+            height: 800,
+        };
+        pending.consume(resize(), &id, now).unwrap();
+        assert_eq!(pending.waiting, Some(deadline));
+        assert!(
+            pending
+                .send_ready(now, |_| panic!("overwrote the pair"))
+                .is_none()
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        for op in [
+            Op::Rdp((id, Default::default())),
+            Op::RdpLayout((id, Box::new(pair.into()))),
+            resize(),
+        ] {
+            tx.try_send(op).unwrap();
+        }
+        screen.replace_layout(pair).unwrap();
+        pending.reactivated(now);
+        let live = screen.id();
+        while let Ok(op) = rx.try_recv() {
+            assert!(pending.consume(op, &live, now).unwrap().is_none());
+        }
+        assert!(pending.waiting.is_none());
+        assert!(
+            matches!(pending.target, Some((PendingRequest::Layout(l), _)) if l.target() == quad.resize_to(1280, 800).unwrap())
+        );
+        assert!(
+            pending
+                .consume(Op::Rdp((live, Default::default())), &live, now)
+                .unwrap()
+                .is_some()
+        );
+        let refused = pending.send_ready(now, |request| {
+            assert!(matches!(request, PendingRequest::Layout(l) if l.target().len() == 4));
+            RequestOutcome::Refused(String::new())
+        });
+        assert!(matches!(refused, Some(RequestOutcome::Refused(_))));
+        assert!(
+            pending
+                .send_ready(now, |_| panic!("retried refusal"))
+                .is_none()
+        );
+        pending.replace_layout(pair, now);
+        let failed = pending.send_ready(now, |_| RequestOutcome::DeliveryError);
+        assert!(matches!(failed, Some(RequestOutcome::DeliveryError)));
+        assert!(
+            pending
+                .send_ready(now, |_| panic!("retried write"))
+                .is_none()
+        );
+        pending.replace_layout(quad, now);
+        pending.reactivated(now);
+        assert!(pending.target.is_none());
+    }
+
+    #[test]
+    fn d4_display_unsent_viewport_expires_and_explicit_size_wins() {
+        use ptsr_model::rdp::display::{Grid, Plan, Scale};
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let now = Instant::now();
+        let mut pending = PendingResize::default();
+        pending.replace_resize(1280, 800, now);
+        let deadline = pending.target.unwrap().1;
+        pending.replace_layout(quad, deadline);
+        let (request, renewed) = pending.target.unwrap();
+        assert!(matches!(request, PendingRequest::Layout(l) if l == quad.into()));
+        assert_eq!(renewed, deadline + Duration::from_secs(10));
+        pending.replace_resize(1024, 768, deadline);
+        let newer = LayoutSelection {
+            basis: quad,
+            edit: None,
+            viewport: Some((1280, 800)),
+        };
+        pending.replace_layout(newer, deadline);
+        pending.replace_layout(quad.with_primary(2).unwrap(), deadline);
+        assert_eq!(pending.target.unwrap().1, renewed);
+        let outcome = pending.send_ready(deadline, |request| {
+            let PendingRequest::Layout(selected) = request else {
+                panic!()
+            };
+            assert_eq!(selected.viewport, newer.viewport);
+            assert_eq!(selected.target().primary().unwrap().id, 2);
+            RequestOutcome::Refused(String::new())
+        });
+        assert!(matches!(outcome, Some(RequestOutcome::Refused(_))));
+        assert!(pending.send_ready(deadline, |_| unreachable!()).is_none());
+        pending.replace_layout(quad, deadline);
+        assert!(matches!(pending.target, Some((PendingRequest::Layout(l), _)) if l == quad.into()));
+        pending.replace_resize(1280, 800, deadline);
+        pending.clear();
+        pending.replace_layout(quad, deadline);
+        assert!(matches!(pending.target, Some((PendingRequest::Layout(l), _)) if l == quad.into()));
+    }
+
+    #[test]
+    fn deferred_target_replacement_keeps_its_window_and_returns_on_clear() {
+        let now = Instant::now();
+        let mut pending = PendingResize::default();
+        pending.replace_resize(800, 600, now);
+        let deadline = pending.target.expect("target").1;
+        assert_eq!(deadline, now + Duration::from_secs(10));
+        // Replacing the target before the window closes must not extend it.
+        let layout = Layout::from_plan(
+            ptsr_model::rdp::display::Plan::new(
+                ptsr_model::rdp::display::Grid::Across,
+                0,
+                ptsr_model::rdp::display::Scale::ALL,
+            )
+            .unwrap(),
+        );
+        pending.replace_layout(layout, now + Duration::from_secs(5));
+        let (request, kept) = pending.target.expect("replacement target");
+        assert_eq!(kept, deadline);
+        let expected = LayoutSelection {
+            basis: layout,
+            edit: None,
+            viewport: Some((800, 600)),
+        };
+        assert!(matches!(request, PendingRequest::Layout(got) if got == expected));
+        pending.waiting = Some(now + Duration::from_secs(10));
+        pending.clear();
+        assert!(pending.target.is_none() && pending.waiting.is_none());
+        // After expiry, a new target gets a fresh window.
+        pending.replace_resize(700, 500, deadline + Duration::from_secs(1));
+        assert_eq!(
+            pending.target.expect("fresh target").1,
+            deadline + Duration::from_secs(11)
+        );
+    }
+}
+
+#[cfg(test)]
 mod retry_tests {
     use super::*;
     use ptsr_model::Language;
@@ -1257,6 +2469,7 @@ mod retry_tests {
         for failure in [
             Failure::Credssp,
             Failure::Activation,
+            Failure::Display,
             Failure::Graphics,
             Failure::Input,
         ] {
@@ -1329,11 +2542,17 @@ mod retry_tests {
     }
 
     fn key(down: bool) -> Op {
-        Op::Rdp(vec![ptsr_model::rdp::Input::Key {
-            code: 30,
-            extended: false,
-            down,
-        }])
+        Op::Rdp((
+            Screen::default().id(),
+            crate::routing::RdpBatch {
+                events: vec![ptsr_model::rdp::Input::Key {
+                    code: 30,
+                    extended: false,
+                    down,
+                }],
+                source: None,
+            },
+        ))
     }
 
     #[test]
@@ -1342,6 +2561,7 @@ mod retry_tests {
             key(true),
             key(false),
             Op::RdpResize {
+                screen: Screen::default().id(),
                 width: 800,
                 height: 600,
             },
@@ -1931,5 +3151,814 @@ mod entry_tests {
             1,
             "a permitted login must dial exactly once through the same entry point"
         );
+    }
+
+    struct FakePeripheralLink;
+
+    impl ptsr_rdp::session::peripheral::SyntheticLink for FakePeripheralLink {
+        fn kind(&self) -> ptsr_model::rdp::peripheral::Kind {
+            ptsr_model::rdp::peripheral::Kind::Usb
+        }
+        fn exchange(&mut self, _: &[u8]) -> Result<Vec<u8>, ptsr_model::rdp::peripheral::Refusal> {
+            Ok(b"USB:TEST-01".to_vec())
+        }
+    }
+
+    struct FakeReader;
+
+    impl ptsr_rdp::session::ReaderSource for FakeReader {
+        fn name(&mut self) -> &str {
+            "PTSR Reader"
+        }
+    }
+
+    struct Backend {
+        catalog: ptsr_model::rdp::peripheral::Catalog,
+        transport: ptsr_model::rdp::peripheral::Support,
+    }
+
+    impl ptsr_rdp::session::peripheral::PeripheralBackend for Backend {
+        fn supports_scard(&self) -> bool {
+            true
+        }
+        fn support(
+            &self,
+            _: ptsr_model::rdp::peripheral::Kind,
+        ) -> ptsr_model::rdp::peripheral::Support {
+            self.transport
+        }
+        fn catalog(&self) -> ptsr_model::rdp::peripheral::Catalog {
+            self.catalog.clone()
+        }
+        fn open(
+            &self,
+            descriptor: &ptsr_model::rdp::peripheral::Descriptor,
+            _: &ptsr_model::rdp::peripheral::Permit,
+        ) -> Result<ptsr_rdp::session::peripheral::Link, ptsr_model::rdp::peripheral::Refusal>
+        {
+            match descriptor.kind() {
+                ptsr_model::rdp::peripheral::Kind::SmartCard => Ok(
+                    ptsr_rdp::session::peripheral::Link::SmartCard(Box::new(FakeReader)),
+                ),
+                _ => Ok(ptsr_rdp::session::peripheral::Link::Synthetic(Box::new(
+                    FakePeripheralLink,
+                ))),
+            }
+        }
+    }
+
+    fn requested(
+        kind: ptsr_model::rdp::peripheral::Kind,
+    ) -> (
+        ptsr_model::rdp::peripheral::Descriptor,
+        ptsr_model::rdp::peripheral::Catalog,
+    ) {
+        use ptsr_model::rdp::peripheral::{Catalog, Descriptor, KindSet};
+        let descriptor = match kind {
+            ptsr_model::rdp::peripheral::Kind::Usb => {
+                Descriptor::usb(1, "USB TEST-01", 0x1d6b, 0x0104, 0x09).unwrap()
+            }
+            ptsr_model::rdp::peripheral::Kind::SmartCard => {
+                Descriptor::smart_card(2, "PTSR reader", "PTSR Reader").unwrap()
+            }
+            ptsr_model::rdp::peripheral::Kind::Token => {
+                Descriptor::token(3, "Test token", "Synthetic").unwrap()
+            }
+        };
+        let catalog = Catalog::new(KindSet::from_kinds([kind]), vec![descriptor.clone()]);
+        (descriptor, catalog)
+    }
+
+    #[tokio::test]
+    async fn peripheral_refusals_happen_before_the_first_socket_byte() {
+        use ptsr_model::rdp::peripheral::State;
+        let stand = Stand::open(true).await;
+        let (smart, smart_catalog) = requested(ptsr_model::rdp::peripheral::Kind::SmartCard);
+        // A descriptor no longer in the backend catalog is stale.
+        let (usb, _) = requested(ptsr_model::rdp::peripheral::Kind::Usb);
+        let (control, permit) = usb.allow_once();
+        let grant = crate::LoginGrant::Peripheral {
+            backend: Arc::new(Backend {
+                catalog: smart_catalog.clone(),
+                transport: ptsr_model::rdp::peripheral::Support::Available,
+            }),
+            descriptor: usb.clone(),
+            permit,
+        };
+        let error = stand
+            .attempt_with(Some(grant))
+            .await
+            .expect("stale descriptor must not wait")
+            .unwrap_err();
+        assert!(error.contains("не предлагается"), "{error}");
+        assert_eq!(control.state(), State::Denied);
+
+        // A fake USB adapter has no standard RDP transport and must be refused,
+        // not presented as a redirected device.
+        let (control, permit) = usb.allow_once();
+        let (_, usb_catalog) = requested(ptsr_model::rdp::peripheral::Kind::Usb);
+        let grant = crate::LoginGrant::Peripheral {
+            backend: Arc::new(Backend {
+                catalog: usb_catalog,
+                transport: ptsr_model::rdp::peripheral::Support::NoTransport,
+            }),
+            descriptor: usb,
+            permit,
+        };
+        let error = stand
+            .attempt_with(Some(grant))
+            .await
+            .expect("unsupported transport must not wait")
+            .unwrap_err();
+        assert!(
+            error.contains("не предоставляет стандартный канал"),
+            "{error}"
+        );
+        assert_eq!(control.state(), State::Denied);
+        assert_eq!(
+            control.refusal(),
+            Some(ptsr_model::rdp::peripheral::Refusal::Unsupported)
+        );
+
+        // A revoked permit is refused before opening anything.
+        let (control, permit) = smart.allow_once();
+        let (_, catalog) = requested(ptsr_model::rdp::peripheral::Kind::SmartCard);
+        permit.close();
+        let grant = crate::LoginGrant::Peripheral {
+            backend: Arc::new(Backend {
+                catalog,
+                transport: ptsr_model::rdp::peripheral::Support::Available,
+            }),
+            descriptor: smart,
+            permit,
+        };
+        let error = stand
+            .attempt_with(Some(grant))
+            .await
+            .expect("revoked permit must not wait")
+            .unwrap_err();
+        assert!(error.contains("отозвано"), "{error}");
+        assert_eq!(control.state(), State::Closed);
+        assert_eq!(stand.arrivals(), 0);
+    }
+
+    #[tokio::test]
+    async fn consented_smartcard_reaches_connect_with_the_standard_link() {
+        use ptsr_model::rdp::peripheral::State;
+        let stand = Stand::open(true).await;
+        let (smart, catalog) = requested(ptsr_model::rdp::peripheral::Kind::SmartCard);
+        let (control, permit) = smart.allow_once();
+        let grant = crate::LoginGrant::Peripheral {
+            backend: Arc::new(Backend {
+                catalog,
+                transport: ptsr_model::rdp::peripheral::Support::Available,
+            }),
+            descriptor: smart,
+            permit,
+        };
+        let _ = stand.attempt_with(Some(grant)).await;
+        assert_eq!(stand.arrivals(), 1);
+        assert!(matches!(control.state(), State::Closed | State::Denied));
+    }
+
+    struct CountingBackend {
+        inner: Backend,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ptsr_rdp::session::peripheral::PeripheralBackend for CountingBackend {
+        fn supports_scard(&self) -> bool {
+            self.inner.supports_scard()
+        }
+        fn support(
+            &self,
+            kind: ptsr_model::rdp::peripheral::Kind,
+        ) -> ptsr_model::rdp::peripheral::Support {
+            self.inner.support(kind)
+        }
+        fn catalog(&self) -> ptsr_model::rdp::peripheral::Catalog {
+            self.inner.catalog()
+        }
+        fn open(
+            &self,
+            descriptor: &ptsr_model::rdp::peripheral::Descriptor,
+            permit: &ptsr_model::rdp::peripheral::Permit,
+        ) -> Result<ptsr_rdp::session::peripheral::Link, ptsr_model::rdp::peripheral::Refusal>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.open(descriptor, permit)
+        }
+    }
+
+    fn rdpdr_server_announce() -> Vec<u8> {
+        use ptsr_model::rdp::rdpdr::{Pdu, encode};
+        encode(&Pdu::ServerAnnounceRequest {
+            version_major: 1,
+            version_minor: 0x000C,
+            client_id: 0x1234_5678,
+        })
+    }
+
+    fn rdpdr_confirm() -> Vec<u8> {
+        use ptsr_model::rdp::rdpdr::{Pdu, encode};
+        encode(&Pdu::ClientIdConfirm {
+            version_major: 1,
+            version_minor: 0x000C,
+            client_id: 0x1234_5678,
+        })
+    }
+
+    fn rdpdr_server_caps_card() -> Vec<u8> {
+        use ptsr_model::rdp::rdpdr;
+        let mut out = Vec::new();
+        out.extend_from_slice(&rdpdr::COMPONENT_CORE.to_le_bytes());
+        out.extend_from_slice(&rdpdr::PKT_SERVER_CAPABILITY.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44u16.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 36]);
+        out.extend_from_slice(&[5, 0, 8, 0, 1, 0, 0, 0]);
+        out
+    }
+
+    fn scard_request(code: u32, words: &[u32]) -> Vec<u8> {
+        let mut data = vec![0; 32];
+        data[..4].copy_from_slice(&512u32.to_le_bytes());
+        data[8..12].copy_from_slice(&code.to_le_bytes());
+        let size = (words.len() * 4).next_multiple_of(8);
+        let mut out = ((16 + size) as u32).to_le_bytes().to_vec();
+        out.extend([1, 0x10, 8, 0, 0xcc, 0xcc, 0xcc, 0xcc]);
+        out.extend((size as u32).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        for word in words {
+            out.extend(word.to_le_bytes());
+        }
+        out.resize(20 + size, 0);
+        data[4..8].copy_from_slice(&out[..4]);
+        data.extend(&out[4..]);
+        data
+    }
+
+    fn rdpdr_device_control(device_id: u32, completion_id: u32, body: &[u8]) -> Vec<u8> {
+        use ptsr_model::rdp::rdpdr::{Pdu, encode};
+        encode(&Pdu::IoRequest {
+            device_id,
+            file_id: 0,
+            completion_id,
+            major_function: ptsr_model::rdp::rdpdr::IRP_DEVICE_CONTROL,
+            minor_function: 0,
+            body: body.to_vec(),
+        })
+    }
+
+    fn rdpdr_completion(bytes: &[u8]) -> (u32, u32, u32, Vec<u8>) {
+        use ptsr_model::rdp::rdpdr;
+        assert_eq!(bytes[0..2], rdpdr::COMPONENT_CORE.to_le_bytes());
+        assert_eq!(bytes[2..4], rdpdr::PKT_DEVICE_IO_COMPLETION.to_le_bytes());
+        (
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            bytes[16..].to_vec(),
+        )
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    // Send the exact permission created by the rendered dialog through production
+    // admission, the reader adapter, RDPDR and an independently decoded LIST_W.
+    // The test holds the handler after UI teardown; Drop cannot fake revocation.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn d6_peripheral_dialog_disconnect_and_loss_stop_the_same_scard_context() {
+        use ptsr_desktop::{PtsrApp, egui};
+        use ptsr_model::{
+            Command, Settings, Snapshot, Stage,
+            rdp::rdpdr::{Pdu, encode},
+        };
+        use std::sync::mpsc::channel;
+        fn text(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for item in children {
+                        text(item, clip, out)
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    let center = t.pos + t.galley.rect.center().to_vec2();
+                    if clip.contains(center) {
+                        out.push((t.galley.job.text.clone(), center));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ending in ["disconnect", "controller", "retry", "failed"] {
+            let (events, rx) = channel();
+            let (sink, commands) = channel();
+            let mut app = PtsrApp::new(sink, rx);
+            let target = ProfileMeta {
+                id: "rdp-qa".into(),
+                name: "Device QA".into(),
+                folder: String::new(),
+                protocol: Protocol::Rdp,
+                icon: None,
+                host: "fixture.invalid".into(),
+                port: 3389,
+                username: "qa".into(),
+                has_password: false,
+                tags: vec![],
+                resolution: Default::default(),
+                gateway: None,
+                rdp_options: Default::default(),
+            };
+            events
+                .send(Event::Snapshot(Snapshot {
+                    profiles: vec![target.clone()],
+                    settings: Settings {
+                        language: Language::En,
+                        ssh_metrics: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }))
+                .unwrap();
+            let (_, setup) = crate::peripherals::desktop_adapters(None);
+            let offers = crate::peripherals::peripheral_offers(&setup);
+            let [wanted] = offers.catalog().devices() else {
+                panic!("single virtual reader required")
+            };
+            events
+                .send(Event::PeripheralOffers {
+                    request: 0,
+                    offers: offers.clone(),
+                })
+                .unwrap();
+            let ctx = egui::Context::default();
+            let mut t = 0.;
+            let mut frame = |input| {
+                t += 0.08;
+                let size = egui::vec2(1200., 800.);
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        events: input,
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ui| app.show(ui),
+                );
+                let mut labels = Vec::new();
+                for s in &output.shapes {
+                    text(&s.shape, s.clip_rect, &mut labels);
+                }
+                labels
+            };
+            let mut action = |s: &str| {
+                let mut previous = None;
+                for _ in 0..7 {
+                    let labels = frame(vec![]);
+                    if let Some((_, pos)) = labels
+                        .iter()
+                        .filter(|(label, _)| label == s)
+                        .min_by(|a, b| a.1.x.total_cmp(&b.1.x))
+                    {
+                        if previous == Some(*pos) {
+                            let pos = *pos;
+                            let button = |pressed| egui::Event::PointerButton {
+                                pos,
+                                pressed,
+                                button: egui::PointerButton::Primary,
+                                modifiers: egui::Modifiers::NONE,
+                            };
+                            frame(vec![egui::Event::PointerMoved(pos)]);
+                            frame(vec![
+                                egui::Event::PointerMoved(pos),
+                                button(true),
+                                button(false),
+                            ]);
+                            return;
+                        }
+                        previous = Some(*pos);
+                    }
+                }
+                panic!("missing or moving control: {s}");
+            };
+            action("Device QA");
+            action("PTSR  ▾");
+            action("RDP: peripherals…");
+            let Command::QueryPeripheralOffers { request } = commands.try_recv().expect("query")
+            else {
+                panic!("query not sent")
+            };
+            events
+                .send(Event::PeripheralOffers {
+                    request,
+                    offers: offers.clone(),
+                })
+                .unwrap();
+            action(&format!(
+                "#{} · Smart card (reader): {} · PTSR Reader",
+                wanted.id(),
+                wanted.name()
+            ));
+            assert!(commands.try_recv().is_err());
+            action("Allow for this login");
+            let Command::ConnectPeripheralOnce {
+                pane,
+                target: address,
+                descriptor,
+                permit,
+                ..
+            } = commands.try_recv().unwrap()
+            else {
+                panic!("one peripheral connection expected")
+            };
+            assert_eq!(address, target);
+            assert_eq!(&descriptor, wanted);
+            let (bus, _other) = sync_channel(4);
+            let (_sender, stop) = watch::channel(false);
+            let lane = Lane {
+                id: pane,
+                lang: Language::En,
+                bus: Bus(bus),
+                stop,
+                gate: Default::default(),
+                connected_at: Arc::default(),
+                ready: Arc::default(),
+            };
+            let Some(crate::LoginGrant::Peripheral {
+                backend,
+                descriptor,
+                permit,
+            }) = crate::OpeningIds::new(false)
+                .admit_peripheral(
+                    pane,
+                    &setup,
+                    descriptor,
+                    permit,
+                    &lane.bus,
+                    || Ok(lane.lang),
+                )
+                .unwrap()
+            else {
+                panic!("admission")
+            };
+            let mut handler =
+                super::prepare_peripheral(&lane, backend, &descriptor, permit).unwrap();
+            for msg in [
+                rdpdr_server_announce(),
+                rdpdr_confirm(),
+                rdpdr_server_caps_card(),
+                encode(&Pdu::DeviceReply {
+                    device_id: 3,
+                    result_code: 0,
+                }),
+            ] {
+                handler.handle_server_frame(&msg).unwrap();
+            }
+            let state = |stage| Event::State {
+                pane,
+                stage,
+                message: String::new(),
+            };
+            events.send(state(Stage::Connecting)).unwrap();
+            events.send(state(Stage::Connected)).unwrap();
+            let mut invoke = |cid, request: &[u8]| {
+                let replies = handler
+                    .handle_server_frame(&rdpdr_device_control(3, cid, request))
+                    .unwrap();
+                assert_eq!(replies.len(), 1);
+                let (d, c, status, bytes) = rdpdr_completion(&replies[0]);
+                assert_eq!((d, c), (3, cid));
+                (status, bytes)
+            };
+            let (status, created) = invoke(1, &scard_request(0x0009_0014, &[0]));
+            assert_eq!((status, u32_at(&created, 36)), (0, Some(1)));
+            let list = scard_request(0x0009_002c, &[4, 0x0002_0000, 0, 0, 0, 128, 4, 1]);
+            let (status, got) = invoke(2, &list);
+            let units: Vec<_> = "PTSR Reader\0\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!((status, u32_at(&got, 20)), (0, Some(0)));
+            assert_eq!(&got[36..36 + units.len()], units);
+            match ending {
+                "disconnect" => action("Disconnect peripheral"),
+                "controller" => drop(events),
+                "failed" => events.send(state(Stage::Failed)).unwrap(),
+                "retry" => events.send(state(Stage::Connecting)).unwrap(),
+                _ => unreachable!(),
+            }
+            let labels = frame(vec![]);
+            let (status, reply) = invoke(3, &list);
+            assert_eq!(
+                status,
+                ptsr_rdp::session::rdpdr::STATUS_INVALID_HANDLE,
+                "reader after {ending}"
+            );
+            assert_eq!(reply, vec![0; 4]);
+            assert!(!labels.iter().any(|(s, _)| s.contains("channel open")));
+            let (again, _) = invoke(4, &scard_request(0x0009_0014, &[0]));
+            assert_eq!(again, ptsr_rdp::session::rdpdr::STATUS_INVALID_HANDLE);
+        }
+    }
+
+    #[test]
+    fn prepared_smartcard_d6_same_name_removal_isolated_between_open_panes() {
+        use ptsr_model::rdp::peripheral::{
+            Catalog, Descriptor, Kind, KindSet, PeripheralPolicy, Permit, Refusal, State, Support,
+        };
+        use ptsr_model::rdp::rdpdr::{Pdu, encode};
+        use ptsr_rdp::session::peripheral::{Link, PeripheralBackend};
+
+        struct Source(u32, Arc<Mutex<Vec<u32>>>);
+        impl ptsr_rdp::session::ReaderSource for Source {
+            fn name(&mut self) -> &str {
+                self.1.lock().unwrap().push(self.0);
+                "PTSR Reader"
+            }
+        }
+        struct Readers {
+            catalog: Mutex<Catalog>,
+            opens: Mutex<Vec<u32>>,
+            reads: Arc<Mutex<Vec<u32>>>,
+        }
+        impl PeripheralBackend for Readers {
+            fn supports_scard(&self) -> bool {
+                true
+            }
+            fn support(&self, _: Kind) -> Support {
+                Support::Available
+            }
+            fn catalog(&self) -> Catalog {
+                self.catalog.lock().unwrap().clone()
+            }
+            fn open(&self, d: &Descriptor, permit: &Permit) -> Result<Link, Refusal> {
+                assert_eq!(permit.descriptor(), d);
+                self.opens.lock().unwrap().push(d.id());
+                Ok(Link::SmartCard(Box::new(Source(
+                    d.id(),
+                    self.reads.clone(),
+                ))))
+            }
+        }
+
+        let first = Descriptor::smart_card(1, "Shared", "PTSR Reader").unwrap();
+        let second = Descriptor::smart_card(2, "Shared", "PTSR Reader").unwrap();
+        let usb = Descriptor::usb(3, "USB", 1, 1, 1).unwrap();
+        let token = Descriptor::token(4, "Token", "Synthetic").unwrap();
+        let readers = Arc::new(Readers {
+            catalog: Mutex::new(Catalog::new(
+                KindSet::all(),
+                vec![first.clone(), second.clone(), usb.clone(), token.clone()],
+            )),
+            opens: Mutex::default(),
+            reads: Arc::default(),
+        });
+        let setup = crate::PeripheralSetup {
+            peripheral: Some(readers.clone()),
+            policy: PeripheralPolicy::allow_all(),
+        };
+        let offers = crate::peripherals::peripheral_offers(&setup);
+        let (halt, _stop) = watch::channel(false);
+        let (bus, _events) = sync_channel::<Event>(16);
+        let lane = |id| Lane {
+            id,
+            lang: Language::En,
+            bus: Bus(bus.clone()),
+            stop: halt.subscribe(),
+            gate: Arc::new(Mutex::new(None)),
+            connected_at: Arc::default(),
+            ready: Arc::new(AtomicBool::new(false)),
+        };
+        for unsupported in [usb, token] {
+            assert_eq!(offers.support(unsupported.kind()), Support::NoTransport);
+            assert!(!offers.offers(&unsupported));
+            let (control, permit) = unsupported.allow_once();
+            assert!(
+                super::prepare_peripheral(&lane(9), readers.clone(), &unsupported, permit).is_err()
+            );
+            assert_eq!(
+                control.snapshot(),
+                (State::Denied, Some(Refusal::Unsupported))
+            );
+        }
+        assert!(readers.opens.lock().unwrap().is_empty());
+        let mut ids = crate::OpeningIds::new(false);
+        let (sender, events) = sync_channel::<Event>(4);
+        let admission_bus = Bus(sender);
+        let mut open = |pane, chosen: &Descriptor| {
+            assert!(offers.offers(chosen));
+            let (control, permit) = chosen.allow_once();
+            let Some(crate::LoginGrant::Peripheral {
+                backend,
+                descriptor,
+                permit,
+            }) = ids
+                .admit_peripheral(pane, &setup, chosen.clone(), permit, &admission_bus, || {
+                    Ok(Language::En)
+                })
+                .unwrap()
+            else {
+                panic!("expected a single peripheral grant");
+            };
+            assert_eq!(&descriptor, chosen);
+            let mut device =
+                super::prepare_peripheral(&lane(pane), backend, &descriptor, permit).unwrap();
+            for frame in [
+                rdpdr_server_announce(),
+                rdpdr_confirm(),
+                rdpdr_server_caps_card(),
+            ] {
+                device.handle_server_frame(&frame).unwrap();
+            }
+            assert_eq!(control.state(), State::Announced);
+            let reply = encode(&Pdu::DeviceReply {
+                device_id: 3,
+                result_code: 0,
+            });
+            device.handle_server_frame(&reply).unwrap();
+            assert_eq!(control.state(), State::Open);
+            let start = rdpdr_device_control(3, 1, &scard_request(0x0009_0014, &[0]));
+            let frames = device.handle_server_frame(&start).unwrap();
+            let (id, cid, status, payload) = rdpdr_completion(&frames[0]);
+            assert_eq!((id, cid, status, u32_at(&payload, 36)), (3, 1, 0, Some(1)));
+            (control, device)
+        };
+        let (a, mut left) = open(11, &first);
+        let (b, mut right) = open(12, &second);
+        assert_eq!(*readers.opens.lock().unwrap(), [1, 2]);
+        *readers.catalog.lock().unwrap() = Catalog::new(KindSet::all(), vec![second.clone()]);
+        let list = rdpdr_device_control(
+            3,
+            2,
+            &scard_request(0x0009_002c, &[4, 0x0002_0000, 0, 0, 0, 128, 4, 1]),
+        );
+        let invalid = ptsr_rdp::session::rdpdr::STATUS_INVALID_HANDLE;
+        let frames = left.handle_server_frame(&list).unwrap();
+        let (id, cid, status, _) = rdpdr_completion(&frames[0]);
+        assert_eq!((id, cid, status), (3, 2, invalid));
+        assert_eq!(a.snapshot(), (State::Closed, Some(Refusal::Unavailable)));
+        assert!(readers.reads.lock().unwrap().is_empty());
+        // A stale selection targeting the other, still open pane must not
+        // publish a terminal state to that pane's receiver.
+        let (stale, permit) = first.allow_once();
+        let duplicate =
+            ids.admit_peripheral(12, &setup, first.clone(), permit, &admission_bus, || {
+                Ok(Language::En)
+            });
+        assert!(matches!(
+            events.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(
+            duplicate
+                .err()
+                .is_some_and(|e| e.to_string().contains("Duplicate tab ID"))
+        );
+        assert_eq!(stale.state(), State::Closed);
+        assert_eq!(b.state(), State::Open);
+        let frames = right.handle_server_frame(&list).unwrap();
+        let (id, cid, status, payload) = rdpdr_completion(&frames[0]);
+        assert_eq!((id, cid, status, u32_at(&payload, 20)), (3, 2, 0, Some(0)));
+        let name: Vec<_> = "PTSR Reader"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(payload[36..].starts_with(&name));
+        assert_eq!(*readers.reads.lock().unwrap(), [2]);
+        *readers.catalog.lock().unwrap() = Catalog::new(KindSet::all(), vec![first, second]);
+        let frames = left.handle_server_frame(&list).unwrap();
+        assert_eq!(rdpdr_completion(&frames[0]).2, invalid);
+        assert_eq!(*readers.opens.lock().unwrap(), [1, 2]);
+        assert_eq!(*readers.reads.lock().unwrap(), [2]);
+        drop(right);
+        assert_eq!(b.snapshot(), (State::Closed, None));
+    }
+
+    #[tokio::test]
+    async fn prepared_smartcard_reaches_open_valid_irp_and_revocation_without_manual_advance() {
+        use ptsr_model::rdp::peripheral::{Kind, PeripheralPolicy, Support};
+        let (smart, catalog) = requested(ptsr_model::rdp::peripheral::Kind::SmartCard);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = CountingBackend {
+            inner: Backend {
+                catalog,
+                transport: ptsr_model::rdp::peripheral::Support::Available,
+            },
+            calls: calls.clone(),
+        };
+        let (halt, _stop) = watch::channel(false);
+        let (bus, _events) = sync_channel::<Event>(16);
+        let lane = Lane {
+            id: 1,
+            lang: Language::Ru,
+            bus: Bus(bus),
+            stop: halt.subscribe(),
+            gate: Arc::new(Mutex::new(None)),
+            connected_at: Arc::default(),
+            ready: Arc::new(AtomicBool::new(false)),
+        };
+        let counting = crate::PeripheralSetup {
+            peripheral: Some(Arc::new(backend)),
+            policy: PeripheralPolicy::allow_all(),
+        };
+        check_reader_roundtrip(&lane, &counting, smart);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Use the same adapters as launch, without starting a store or an OS window.
+        let (rdp, desktop) = crate::peripherals::desktop_adapters(None);
+        assert!(rdp.grant.is_none() && rdp.audio.is_none());
+        let offers = crate::peripherals::peripheral_offers(&desktop);
+        assert_eq!(offers.support(Kind::Usb), Support::NoTransport);
+        assert_eq!(offers.support(Kind::Token), Support::NoTransport);
+        let [reader] = offers.catalog().devices() else {
+            panic!("expected one synthetic reader");
+        };
+        assert_eq!(reader.kind(), Kind::SmartCard);
+        check_reader_roundtrip(&lane, &desktop, reader.clone());
+    }
+
+    fn check_reader_roundtrip(
+        lane: &Lane,
+        setup: &crate::PeripheralSetup,
+        smart: ptsr_model::rdp::peripheral::Descriptor,
+    ) {
+        use ptsr_model::rdp::peripheral::{Refusal, State};
+        let (control, permit) = smart.allow_once();
+        let grant = crate::OpeningIds::new(false)
+            .admit_peripheral(lane.id, setup, smart, permit, &lane.bus, || Ok(lane.lang))
+            .unwrap();
+        let Some(crate::LoginGrant::Peripheral {
+            backend,
+            descriptor,
+            permit,
+        }) = grant
+        else {
+            panic!("missing one-time grant");
+        };
+        let mut device = super::prepare_peripheral(lane, backend, &descriptor, permit)
+            .expect("standard smart-card link");
+        assert_eq!(control.state(), State::Granted);
+
+        let replies = device
+            .handle_server_frame(&rdpdr_server_announce())
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        device.handle_server_frame(&rdpdr_confirm()).unwrap();
+        let replies = device
+            .handle_server_frame(&rdpdr_server_caps_card())
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(control.state(), State::Announced);
+        let replies = device
+            .handle_server_frame(&{
+                use ptsr_model::rdp::rdpdr::{Pdu, encode};
+                encode(&Pdu::DeviceReply {
+                    device_id: 3,
+                    result_code: 0,
+                })
+            })
+            .unwrap();
+        assert!(replies.is_empty());
+        assert_eq!(control.state(), State::Open);
+
+        let start = rdpdr_device_control(3, 1, &scard_request(0x0009_0014, &[0]));
+        let replies = device.handle_server_frame(&start).unwrap();
+        assert_eq!(replies.len(), 1);
+        let (dev, cid, status, payload) = rdpdr_completion(&replies[0]);
+        assert_eq!((dev, cid, status), (3, 1, 0));
+        assert_eq!(u32_at(&payload, 36), Some(1));
+
+        let list = rdpdr_device_control(
+            3,
+            2,
+            &scard_request(0x0009_002c, &[4, 0x0002_0000, 0, 0, 0, 128, 4, 1]),
+        );
+        let replies = device.handle_server_frame(&list).unwrap();
+        let (_, cid, status, payload) = rdpdr_completion(&replies[0]);
+        assert_eq!((cid, status), (2, 0));
+        let name: Vec<u8> = "PTSR Reader\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(&payload[36..36 + name.len()], name);
+
+        control.disconnect();
+        assert_eq!(control.state(), State::Closed);
+        let late = rdpdr_device_control(
+            3,
+            3,
+            &scard_request(0x0009_002c, &[4, 0x0002_0000, 0, 0, 0, 128, 4, 1]),
+        );
+        let replies = device.handle_server_frame(&late).unwrap();
+        let (_, _, status, _) = rdpdr_completion(&replies[0]);
+        assert_eq!(status, ptsr_rdp::session::rdpdr::STATUS_INVALID_HANDLE);
+        assert_eq!(control.refusal(), None::<Refusal>);
     }
 }

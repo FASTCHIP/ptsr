@@ -5,6 +5,9 @@ use super::{
 use egui::{Color32, FullOutput, Modifiers, PointerButton, Pos2, Rect, accesskit};
 use ptsr_model::rdp::{Button as RdpButton, Input, Screen};
 
+#[path = "rdp_input_tests.rs"]
+mod d1_input;
+
 #[path = "rdp_delivery_tests.rs"]
 mod d2_delivery;
 
@@ -1094,6 +1097,240 @@ fn the_resize_request_follows_the_display_scale_in_physical_pixels() {
 }
 
 #[test]
+fn d4_display_release_after_screen_change_cannot_select_for_replacement() {
+    use super::tests::open_menu;
+    use ptsr_model::rdp::DisplayAction;
+    use ptsr_model::rdp::display::{Grid, Layout, Plan, Scale};
+
+    for (reconnect, swap) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut app, ctx, tx, cmd) = fixture_rdp();
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        assert!(matches!(cmd.try_recv(), Ok(Command::ConnectChecked { .. })));
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        })
+        .unwrap();
+        let layout = if swap {
+            Plan::new(Grid::Across, 0, Scale::ALL)
+                .unwrap()
+                .layout()
+                .resize_to(1024, 768)
+                .unwrap()
+        } else {
+            Layout::default()
+        };
+        let publish = |screen: &Screen| {
+            screen.replace_layout(layout).unwrap();
+            assert!(screen.update(1024, 768, &[4, 5, 6, 255].repeat(1024 * 768)));
+            tx.send(Event::RdpScreen {
+                pane,
+                screen: screen.clone(),
+            })
+            .unwrap();
+        };
+        let old = Screen::default();
+        publish(&old);
+        frame(&mut app, &ctx, 0.1, vec![]);
+        frame(&mut app, &ctx, 0.8, vec![]);
+        assert_no_input(&cmd, pane);
+        let choice = "4 · основная справа снизу";
+        let pos = if swap {
+            label(&frame(&mut app, &ctx, 1.0, vec![]), "Переставить панели")
+        } else {
+            label(&open_menu(&mut app, &ctx, 1.0, "Мониторы"), choice)
+        };
+        frame(
+            &mut app,
+            &ctx,
+            1.1,
+            vec![
+                egui::Event::PointerMoved(pos),
+                mouse(pos, PointerButton::Primary, true),
+            ],
+        );
+        assert!(cmd.try_recv().is_err());
+        let previous = old.id();
+        let new = if reconnect {
+            Screen::default()
+        } else {
+            old.clone()
+        };
+        publish(&new);
+        assert!(new.id() != previous);
+        if swap {
+            frame(&mut app, &ctx, 1.15, vec![]);
+        }
+        frame(
+            &mut app,
+            &ctx,
+            1.2,
+            vec![mouse(pos, PointerButton::Primary, false)],
+        );
+        if let Ok(unexpected) = cmd.try_recv() {
+            panic!("old selection reached replacement: {unexpected:?}");
+        }
+        assert!(!egui::Popup::is_any_open(&ctx));
+        frame(&mut app, &ctx, 2.0, vec![]);
+        assert_no_input(&cmd, pane);
+        let menu = open_menu(&mut app, &ctx, 2.2, "Мониторы");
+        click_at(&mut app, &ctx, 2.3, label(&menu, choice));
+        assert!(matches!(cmd.try_recv(), Ok(Command::RdpDisplay {
+            pane: p, screen, action: DisplayAction::Layout(selection),
+        }) if p == pane && screen == new.id() && selection.basis.len() == 4));
+        assert!(cmd.try_recv().is_err());
+    }
+}
+
+#[test]
+fn d4_display_full_pane_menu_preserves_viewport_and_targets_live_screen() {
+    use super::tests::open_menu;
+    use ptsr_model::rdp::DisplayAction;
+    use ptsr_model::rdp::display::{Grid, Layout, Plan, Scale};
+
+    for scale in [100, 150] {
+        let (mut app, ctx, tx, cmd) = fixture_rdp();
+        app.ws.snapshot.settings.ui_scale_percent = scale;
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        assert!(matches!(cmd.try_recv(), Ok(Command::ConnectChecked { .. })));
+        let screen = Screen::default();
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: String::new(),
+        })
+        .unwrap();
+        let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+        let mut current = Layout::default();
+        let mut time = 0.1;
+        let mut original_height = None;
+        for (name, expected) in [
+            (
+                "2",
+                Plan::new(Grid::Across, 0, Scale::ALL).unwrap().layout(),
+            ),
+            ("4 · основная справа снизу", quad),
+            ("#2 · 125%", quad.with_primary(2).unwrap()),
+            (
+                "Убрать верхнюю левую",
+                quad.with_primary(2).unwrap().remove(1).unwrap(),
+            ),
+            ("1", Layout::single(2048, 1536)),
+        ] {
+            screen.replace_layout(current).unwrap();
+            // Reactivation republishes the same surface with its new generation.
+            tx.send(Event::RdpScreen {
+                pane,
+                screen: screen.clone(),
+            })
+            .unwrap();
+            let (w, h) = current.size();
+            let mut pixels = [8, 12, 16, 255].repeat(usize::from(w) * usize::from(h));
+            let seam = [
+                (1023, 767, 1),
+                (1024, 767, 2),
+                (1023, 768, 3),
+                (1024, 768, 4),
+            ];
+            if current.len() == 4 {
+                for (x, y, owner) in seam {
+                    pixels[4 * (y * 2048 + x)] = owner;
+                }
+            }
+            assert!(screen.update(w, h, &pixels));
+            let first = frame(&mut app, &ctx, time, vec![]);
+            if current.len() == 4 {
+                let (texture, upload) = first
+                    .textures_delta
+                    .set
+                    .iter()
+                    .find(|(_, delta)| delta.image.size() == [2048, 1536])
+                    .expect("new quad texture on reactivation");
+                let egui::ImageData::Color(image) = &upload.image;
+                for (x, y, owner) in seam {
+                    let point = screen.display_point(x as u16, y as u16).unwrap();
+                    assert_eq!(point.panel, owner);
+                    assert_eq!(image.pixels[y * 2048 + x].to_array(), [owner, 12, 16, 255]);
+                }
+                let tiles: Vec<_> = first
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Mesh(mesh) if mesh.texture_id == *texture => {
+                            Some(mesh.calc_bounds())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(tiles.len(), 4);
+                assert_eq!(tiles[0].max, tiles[3].min);
+                assert_eq!(tiles[1].left_bottom(), tiles[2].right_top());
+            }
+            frame(&mut app, &ctx, time + 0.1, vec![]);
+            frame(&mut app, &ctx, time + 0.2, vec![]);
+            frame(&mut app, &ctx, time + 0.6, vec![]);
+            let closed = frame(&mut app, &ctx, time + 1.0, vec![]);
+            assert_eq!(closed.pixels_per_point, f32::from(scale) / 100.0);
+            let height = painted_height(&closed);
+            assert_eq!(
+                height,
+                *original_height.get_or_insert(height),
+                "scale={scale} before {name}"
+            );
+            if current == Layout::default() {
+                let expected_width = if scale == 100 { 810 } else { 1216 };
+                assert!(
+                    matches!(cmd.try_recv(), Ok(Command::RdpResize { pane: p, width, height: y }) if p == pane && width == expected_width && y == height)
+                );
+            }
+            let extra = cmd.try_recv();
+            assert!(
+                extra.is_err(),
+                "scale={scale} before {name}, frame={w}x{h}, viewport height={height}: {extra:?}"
+            );
+            let menu = open_menu(&mut app, &ctx, time + 1.2, "Мониторы");
+            assert_eq!(painted_height(&menu), height);
+            if let Ok(unexpected) = cmd.try_recv() {
+                panic!("{scale} {name} opening menu: {unexpected:?}");
+            }
+            click_at(&mut app, &ctx, time + 1.3, label(&menu, name));
+            let received = cmd.try_recv().expect("menu selection");
+            let Command::RdpDisplay {
+                pane: target,
+                screen: id,
+                action: DisplayAction::Layout(selection),
+            } = received
+            else {
+                panic!("{name}: expected a screen-bound topology, got {received:?}");
+            };
+            assert_eq!(target, pane);
+            assert!(id == screen.id());
+            assert_eq!(selection.basis, expected);
+            use ptsr_model::rdp::LayoutEdit;
+            assert_eq!(
+                selection.edit,
+                match name {
+                    "1" => Some(LayoutEdit::Single),
+                    "#2 · 125%" => Some(LayoutEdit::Primary(2)),
+                    "Убрать верхнюю левую" => Some(LayoutEdit::Remove(1)),
+                    _ => None,
+                }
+            );
+            assert_eq!(screen.layout(), Some(current));
+            let after = frame(&mut app, &ctx, time + 1.4, vec![]);
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert_eq!(painted_height(&after), height);
+            assert!(cmd.try_recv().is_err());
+            current = selection.target();
+            time += 1.6;
+        }
+    }
+}
+
+#[test]
 fn rdp_dialog_anchors_do_not_move_on_hover_or_page_change() {
     use super::tests::{click_at_size, frame_at};
     for size in [egui::vec2(1280., 720.), egui::vec2(650., 420.)] {
@@ -1220,13 +1457,13 @@ fn rdp_profile_form_selects_default_port_and_saves_book_credentials_without_conn
         &mut app,
         &ctx,
         2.4,
-        label(&out, "Request two virtual monitors side by side"),
+        label(&out, "Request multiple virtual monitors"),
     );
     let out = frame(&mut app, &ctx, 2.5, vec![]);
-    assert!(has_text(
-        &out,
-        "Request: 2 × (1024 × 768), fixed desktop 2048 × 768"
-    ));
+    assert!(has_text(&out, "2 × 1  ·  1024 × 768 px"));
+    assert!(has_text(&out, "2048 × 768   Primary · DPI scale"));
+    assert!(has_text(&out, "#1 (0, 0)"));
+    assert!(has_text(&out, "#2 (1024, 0)"));
     click_at(&mut app, &ctx, 2.6, label(&out, "Save"));
     assert!(
         matches!(cmd.try_recv().unwrap(), Command::SaveProfile { draft, password: ptsr_model::PasswordChange::FromAccount(id) }
@@ -3967,4 +4204,107 @@ fn security_center_revokes_saved_permissions_in_both_languages() {
             )
         ));
     }
+}
+
+#[test]
+fn gateway_sign_in_route_is_not_an_inspected_certificate() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    let pin = format!("RD Gateway SHA256:{}", "ab".repeat(32));
+    tx.send(Event::GatewayTrust {
+        pane,
+        request: 41,
+        host: "RD Gateway edge.invalid:443 → node.invalid".into(),
+        port: 3389,
+        fingerprint: pin.clone(),
+        name_mismatch: None,
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let prompt = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&prompt, "Сертификат шлюза ещё не проверен"));
+    assert!(has_text(&prompt, "edge.invalid:443 → node.invalid:3389"));
+    assert!(!has_text(&prompt, "Доверие закрепляет"));
+    assert!(cmd.try_recv().is_err());
+    click_at(&mut app, &ctx, 0.3, label(&prompt, "Проверить шлюз"));
+    assert!(
+        matches!(cmd.try_recv().unwrap(), Command::AnswerGatewayTrust {
+        pane: p, request: 41, fingerprint, accept: true,
+    } if p == pane && fingerprint == pin)
+    );
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn gateway_sign_in_target_retains_warning_and_can_be_declined() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    let pin = format!("SHA256:{}", "ab".repeat(32));
+    tx.send(Event::GatewayTrust {
+        pane,
+        request: 43,
+        host: "node.invalid".into(),
+        port: 3389,
+        fingerprint: pin.clone(),
+        name_mismatch: Some(true),
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let prompt = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&prompt, "Проверка сертификата RDP"));
+    assert!(has_text(&prompt, "IP не указан в сертификате"));
+    assert!(has_text(&prompt, "node.invalid:3389"));
+    assert!(cmd.try_recv().is_err());
+    click_at(&mut app, &ctx, 0.3, label(&prompt, "Отмена"));
+    assert!(
+        matches!(cmd.try_recv().unwrap(), Command::AnswerGatewayTrust {
+        pane: p, request: 43, fingerprint, accept: false,
+    } if p == pane && fingerprint == pin)
+    );
+    assert!(cmd.try_recv().is_err());
+}
+
+#[test]
+fn gateway_sign_in_consent_is_separate_and_answers_explicitly() {
+    let (mut app, ctx, tx, cmd) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let pane = app.ws.active.unwrap();
+    cmd.try_recv().unwrap();
+    tx.send(Event::State {
+        pane,
+        stage: Stage::Connecting,
+        message: "RD Gateway: требуется отдельное подтверждение входа на шлюз…".into(),
+    })
+    .unwrap();
+    tx.send(Event::GatewayLogin {
+        pane,
+        request: 42,
+        host: "gw.invalid".into(),
+        port: 443,
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 0.1, vec![]);
+    let prompt = frame(&mut app, &ctx, 0.2, vec![]);
+    assert!(has_text(&prompt, "Авторизация на RD Gateway"));
+    assert!(has_text(&prompt, "gw.invalid:443"));
+    assert!(has_text(
+        &prompt,
+        "Имя и отпечаток шлюза подтверждены провайдером и сверены с маршрутом"
+    ));
+    assert!(!has_text(&prompt, "Одноразовый запрос пароля"));
+    assert!(cmd.try_recv().is_err());
+    click_at(&mut app, &ctx, 0.3, label(&prompt, "Войти на шлюз"));
+    assert!(matches!(
+        cmd.try_recv().unwrap(),
+        Command::AnswerGatewayLogin {
+            pane: p,
+            request: 42,
+            accept: true
+        } if p == pane
+    ));
+    assert!(cmd.try_recv().is_err());
 }

@@ -3,9 +3,11 @@ mod audin;
 mod auth;
 pub use auth::system_kerberos_available;
 pub mod clipboard;
+mod display;
 mod input;
 mod printer;
 pub use printer::PrintSink;
+pub mod peripheral;
 pub mod rdpdr;
 mod reader;
 pub use reader::ReaderSource;
@@ -28,7 +30,6 @@ pub enum Audio {
 }
 
 use std::fmt;
-use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 use ironrdp_connector::Sequence;
@@ -42,17 +43,19 @@ use ironrdp_pdu::rdp::capability_sets::InputFlags;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, image::DecodedImage};
 use ironrdp_svc::{SvcMessage, SvcProcessorMessages};
 use ptsr_model::SecretText;
-use ptsr_model::rdp::{Frame, Input, Screen};
+use ptsr_model::rdp::display::Layout;
+use ptsr_model::rdp::{Frame, Input, LayoutSelection, Screen};
 use rustls::{ClientConnection, StreamOwned};
 
 pub use clipboard::Cliprdr;
+pub use display::{DisplayEvent, LayoutRequest};
 pub use rdpdr::Rdpdr;
 pub use resize::{Resize, ResizeError};
 
 use crate::peer::Trusted;
 use wire::{ACTIVE_POLL, Poll, ReadError, Wire};
 
-type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+type TlsStream = StreamOwned<ClientConnection, crate::peer::Channel>;
 const ACTIVE_WRITE: Duration = Duration::from_millis(250);
 const REACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
 const REACTIVATION_STEPS: usize = 64;
@@ -74,6 +77,7 @@ pub enum Failure {
     /// SSPI did not actually confirm the package required by the chosen mode.
     Unconfirmed,
     Activation,
+    Display,
     Graphics,
     Input,
     Transport,
@@ -90,6 +94,7 @@ impl fmt::Display for Failure {
             Self::Cancelled => "RDP authentication cancelled",
             Self::Unconfirmed => "RDP authentication mechanism was not confirmed",
             Self::Activation => "RDP activation failed",
+            Self::Display => "RDP monitor layout not confirmed",
             Self::Graphics => "RDP graphics failed",
             Self::Input => "RDP input failed",
             Self::Transport => "RDP transport failed",
@@ -146,18 +151,56 @@ struct Finalized {
 
 pub struct Desktop {
     mechanism: crate::Protocol,
+    topology: display::Topology,
+    display_event: Option<DisplayEvent>,
     wire: Wire<TlsStream>,
     stage: ActiveStage,
     image: DecodedImage,
     input: input::Encoder,
+    pointer: input::PointerState,
     activation: ConnectionActivationFactory,
     io_channel: u16,
     user_channel: u16,
     /// MCS channel IDs of the static virtual channels this session negotiated.
-    /// Kept because a Data Indication for one of them must never be handed to the
-    /// activation sequence, which decodes no channel payload.
+    /// Kept because a Data Indication for one of them must never be handed to
+    /// the activation sequence, which decodes no channel payload.
     static_channels: Vec<u16>,
     closed: bool,
+}
+
+/// A frame sink for input writes. The real one is the TLS wire; tests give a
+/// simulator that can refuse a chosen write without a socket.
+trait FrameWriter {
+    fn send_frame(&mut self, data: &[u8]) -> bool;
+    fn fail(&mut self);
+}
+
+struct WireWriter<'a> {
+    wire: &'a mut Wire<TlsStream>,
+    closed: &'a mut bool,
+}
+
+impl FrameWriter for WireWriter<'_> {
+    fn send_frame(&mut self, data: &[u8]) -> bool {
+        self.wire.send(data).is_ok()
+    }
+
+    fn fail(&mut self) {
+        *self.closed = true;
+        self.wire.stream().sock.close();
+    }
+}
+
+/// Send input frames in order. A refused write closes the transport at once
+/// and never retries or continues with a later frame.
+fn write_frames(writer: &mut impl FrameWriter, frames: &[Vec<u8>]) -> Result<(), Failure> {
+    for data in frames {
+        if !writer.send_frame(data) {
+            writer.fail();
+            return Err(Failure::Transport);
+        }
+    }
+    Ok(())
 }
 
 impl Desktop {
@@ -261,9 +304,12 @@ impl Desktop {
         let (wire, ready, mechanism) =
             auth::connect(tls, username, secret, resolution, options, device, audio)?;
         let (width, height) = (ready.desktop_size.width, ready.desktop_size.height);
-        if !Frame::valid_size(width, height) {
-            return Err(Failure::Graphics);
-        }
+        let layout = if options.dual_monitor {
+            resolution.layout()
+        } else {
+            Layout::single(width, height)
+        };
+        display::accept_layout(layout, (width, height), ready.monitor_layout.as_ref())?;
         let activation = ready.activation_factory.clone();
         let (io_channel, user_channel) = (ready.io_channel_id, ready.user_channel_id);
         let static_channels: Vec<u16> = ready.static_channels.channel_ids().collect();
@@ -296,10 +342,13 @@ impl Desktop {
         .build();
         Ok(Self {
             mechanism,
+            topology: display::Topology::new(layout),
+            display_event: None,
             wire,
             stage,
             image: DecodedImage::new(PixelFormat::RgbA32, width, height),
             input,
+            pointer: input::PointerState::default(),
             activation,
             io_channel,
             user_channel,
@@ -310,6 +359,78 @@ impl Desktop {
 
     pub fn size(&self) -> (u16, u16) {
         (self.image.width(), self.image.height())
+    }
+
+    /// The confirmed topology currently authoritative for rendering and input.
+    pub fn layout(&self) -> Layout {
+        self.topology.confirmed.layout
+    }
+
+    pub fn pending_layout(&self) -> Option<Layout> {
+        self.topology.pending.map(|p| p.layout)
+    }
+
+    pub fn take_display_event(&mut self) -> Option<DisplayEvent> {
+        self.display_event.take()
+    }
+
+    pub fn cancel_pending_layout(&mut self) -> Option<Layout> {
+        self.topology.pending.take().map(|p| p.layout)
+    }
+
+    /// Send a complete monitor topology through Display Control. Local
+    /// validation, server capabilities and delivery are distinguished from the
+    /// later confirmation, which only a reactivation can produce.
+    pub fn request_layout(&mut self, layout: Layout) -> LayoutRequest {
+        self.request_selection(layout.into())
+    }
+
+    pub fn request_selection(&mut self, selection: LayoutSelection) -> LayoutRequest {
+        match self.topology.select(selection) {
+            Ok(projection) => self.send_projection(projection),
+            Err(error) => LayoutRequest::Refused(error),
+        }
+    }
+
+    fn send_projection(&mut self, projection: display::Projection) -> LayoutRequest {
+        let layout = projection.layout;
+        if self.closed {
+            return LayoutRequest::DeliveryError;
+        }
+        if self.topology.pending.is_some() {
+            return LayoutRequest::Refused(ptsr_model::rdp::display::LayoutError::NotConfirmed);
+        }
+        if let Err(error) = layout.validate() {
+            return LayoutRequest::Refused(error);
+        }
+        let Some(capabilities) = self.stage.display_control_capabilities() else {
+            return LayoutRequest::DeliveryError;
+        };
+        if let Err(error) = display::validate_request(layout, &capabilities) {
+            return LayoutRequest::Refused(error);
+        }
+        let encoded = match display::pdu_layout(layout)
+            .map_err(LayoutRequest::Refused)
+            .and_then(|pdu| match self.stage.encode_monitor_layout(&pdu) {
+                None => Err(LayoutRequest::DeliveryError),
+                Some(Err(_)) => Err(LayoutRequest::Refused(
+                    ptsr_model::rdp::display::LayoutError::BadPanel,
+                )),
+                Some(Ok(bytes)) => Ok(bytes),
+            }) {
+            Ok(bytes) => bytes,
+            Err(result) => return result,
+        };
+        if self.wire.send(&encoded).is_err() {
+            self.close();
+            return LayoutRequest::DeliveryError;
+        }
+        self.topology.pending = Some(projection);
+        LayoutRequest::Waiting
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     pub fn advance(&mut self, screen: &Screen) -> Result<Step, Failure> {
@@ -368,6 +489,7 @@ impl Desktop {
                 Err(ReadError::Io) => return Err(Failure::Transport),
             }
         };
+        let decoder_screen = screen.id();
         let outputs = self
             .stage
             .process(
@@ -395,15 +517,19 @@ impl Desktop {
                 // A Server Deactivate All asks for a Deactivation-Reactivation Sequence,
                 // not for the end of the session: answer it, drive the activation
                 // sequence again and keep the same socket.
-                ActiveStageOutput::DeactivateAll => self.reactivate()?,
+                ActiveStageOutput::DeactivateAll => {
+                    self.reactivate(screen)?;
+                    graphics = None;
+                }
                 ActiveStageOutput::ServerRedirection(_)
                 | ActiveStageOutput::MultitransportRequest(_) => return Err(Failure::Activation),
                 _ => (),
             }
         }
         if let Some(rect) = graphics
-            && publish(
+            && publish_for(
                 screen,
+                &decoder_screen,
                 self.size(),
                 self.image.data(),
                 [rect.left, rect.top, rect.right, rect.bottom],
@@ -424,7 +550,7 @@ impl Desktop {
     /// rdp_recv_deactivate_all only transitions state), and the FreeRDP server rejects a
     /// client Deactivate All outright ("Client sent unknown pduType 6",
     /// peer_recv_tpkt_pdu), so an answer PDU here would kill the reactivation.
-    fn reactivate(&mut self) -> Result<(), Failure> {
+    fn reactivate(&mut self, screen: &Screen) -> Result<(), Failure> {
         let deadline = Instant::now() + REACTIVATION_TIMEOUT;
         let mut sequence = self.activation.create();
         let mut output = WriteBuf::new();
@@ -468,6 +594,13 @@ impl Desktop {
                     pointer_software_rendering,
                     ..
                 } => {
+                    let reply = sequence.monitor_layout();
+                    let event = self.topology.finish(
+                        (desktop_size.width, desktop_size.height),
+                        reply.as_ref(),
+                        screen,
+                    )?;
+                    self.display_event = Some(event);
                     return self.rebuilt(Finalized {
                         width: desktop_size.width,
                         height: desktop_size.height,
@@ -513,11 +646,15 @@ impl Desktop {
         self.input.fast_path =
             input_flags.intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2);
         self.input.share_id = share_id;
-        if self.size() != (width, height) {
-            // A new size invalidates both the decoder buffer and the repeat detector.
-            self.image = DecodedImage::new(PixelFormat::RgbA32, width, height);
-        }
-        Ok(())
+        // Any activation boundary starts from a blank decoder even at the same
+        // dimensions: old pixels/regions must not be reused for the new screen.
+        self.image = DecodedImage::new(PixelFormat::RgbA32, width, height);
+        // Old UI commands are no longer admissible. Balance already sent
+        // presses on this same connection before publishing the replacement.
+        let releases = self
+            .pointer
+            .retire_layout(&self.input, self.topology.confirmed.layout)?;
+        self.write_input(&releases)
     }
 
     /// Текстовый канал буфера обмена, если он объявлен в этом сеансе.
@@ -623,38 +760,43 @@ impl Desktop {
     /// [`Resize::Sent`] means the request reached the socket; the frame itself proves the
     /// change.
     pub fn request_resize(&mut self, width: u16, height: u16) -> Resize {
-        let (width, height) = match resize::validate(width, height) {
-            Ok(size) => size,
+        let target = match self.topology.resize(width, height) {
+            Ok(layout) => layout,
             Err(error) => return Resize::Invalid(error),
         };
         if self.closed {
             return Resize::Unavailable;
         }
-        match self.stage.encode_resize(width, height, None, None) {
-            None => Resize::Unavailable,
-            Some(Err(_)) => Resize::Unavailable,
-            Some(Ok(data)) => match self.wire.send(&data) {
-                Ok(()) => Resize::Sent,
-                Err(_) => {
-                    self.close();
-                    Resize::Unavailable
-                }
-            },
+        match self.send_projection(target) {
+            LayoutRequest::Waiting => Resize::Sent,
+            LayoutRequest::Refused(error) => Resize::Invalid(map_layout_error(error)),
+            LayoutRequest::DeliveryError => Resize::Unavailable,
         }
     }
 
     pub fn input(&mut self, events: &[Input]) -> Result<(), Failure> {
+        self.input_from(None, events)
+    }
+
+    pub fn input_from(
+        &mut self,
+        source: Option<(u16, u16)>,
+        events: &[Input],
+    ) -> Result<(), Failure> {
         if self.closed {
             return Err(Failure::Transport);
         }
-        let frames = self.input.frames(self.size(), events)?;
-        for data in frames {
-            if self.wire.send(&data).is_err() {
-                self.close();
-                return Err(Failure::Transport);
-            }
-        }
-        Ok(())
+        let size = self.size();
+        let frames = self.pointer.frames(&self.input, source, size, events)?;
+        self.write_input(&frames)
+    }
+
+    fn write_input(&mut self, frames: &[Vec<u8>]) -> Result<(), Failure> {
+        let mut writer = WireWriter {
+            wire: &mut self.wire,
+            closed: &mut self.closed,
+        };
+        write_frames(&mut writer, frames)
     }
 
     fn close(&mut self) {
@@ -665,22 +807,97 @@ impl Desktop {
         if let Some(channel) = self.stage.get_svc_processor_mut::<sound::Sound>() {
             channel.finish();
         }
-        let _ = self.wire.stream().sock.shutdown(Shutdown::Both);
+        self.wire.stream().sock.close();
     }
 }
 
-fn publish(
+fn resize_target(current: Layout, width: u16, height: u16) -> Result<Layout, ResizeError> {
+    resize::validate(width, height)?;
+    current.resize_to(width, height).map_err(map_layout_error)
+}
+
+fn map_layout_error(error: ptsr_model::rdp::display::LayoutError) -> ResizeError {
+    use ptsr_model::rdp::display::LayoutError as E;
+    match error {
+        E::OddWidth => ResizeError::WidthOdd,
+        E::TooSmall => ResizeError::HeightTooSmall,
+        E::TooLarge | E::Frame => ResizeError::HeightTooLarge,
+        _ => ResizeError::WidthTooLarge,
+    }
+}
+
+#[cfg(test)]
+fn publish(screen: &Screen, size: (u16, u16), src: &[u8], area: [u16; 4]) -> Result<bool, Failure> {
+    publish_for(screen, &screen.id(), size, src, area)
+}
+
+fn publish_for(
     screen: &Screen,
+    expected: &ptsr_model::rdp::ScreenId,
     (w, h): (u16, u16),
     src: &[u8],
     area: [u16; 4],
 ) -> Result<bool, Failure> {
-    screen.paint(w, h, src, area).ok_or(Failure::Graphics)
+    // Screen::paint treats invalid damage as a full refresh. At the wire
+    // boundary reject out-of-canvas coordinates before that local fallback.
+    let [left, top, right, bottom] = area;
+    if left > right || top > bottom || right >= w || bottom >= h {
+        return Err(Failure::Graphics);
+    }
+    screen
+        .paint_for(expected, w, h, src, area)
+        .ok_or(Failure::Graphics)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_input_write_closes_at_once_and_never_sends_later_frames() {
+        struct Sim {
+            sent: Vec<Vec<u8>>,
+            calls: usize,
+            refuse: Option<usize>,
+            closed: bool,
+        }
+        impl FrameWriter for Sim {
+            fn send_frame(&mut self, data: &[u8]) -> bool {
+                self.calls += 1;
+                if self.refuse == Some(self.calls) {
+                    return false;
+                }
+                self.sent.push(data.to_vec());
+                true
+            }
+            fn fail(&mut self) {
+                self.closed = true;
+            }
+        }
+        let frames = vec![vec![1, 2], vec![3, 4], vec![5, 6]];
+        for refuse in [None, Some(1), Some(2), Some(3)] {
+            let mut sim = Sim {
+                sent: Vec::new(),
+                calls: 0,
+                refuse,
+                closed: false,
+            };
+            let result = write_frames(&mut sim, &frames);
+            match refuse {
+                None => {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(sim.sent, frames);
+                    assert!(!sim.closed);
+                }
+                Some(at) => {
+                    assert_eq!(result, Err(Failure::Transport));
+                    assert_eq!(sim.calls, at, "no write is attempted after the refusal");
+                    assert_eq!(sim.sent, frames[..at - 1].to_vec());
+                    assert!(sim.closed, "the failed write closes the transport");
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_different_rgb_replaces_the_single_slot_with_opaque_rgba() {

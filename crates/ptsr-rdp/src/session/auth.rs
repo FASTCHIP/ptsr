@@ -121,6 +121,9 @@ fn connector(
     {
         return Err(Failure::Credssp);
     }
+    if opts.dual_monitor && !super::display::supported(confirm) {
+        return Err(Failure::Display);
+    }
     connector.mark_security_upgrade_as_done();
     if !connector.should_perform_credssp() {
         return Err(Failure::Credssp);
@@ -636,32 +639,16 @@ fn configuration(
         Depth::Bpp32 => Some(32),
     };
     use ironrdp_pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
-    // Stay within Frame's width limit even if the single-screen preset was Full HD.
-    let (mut width, height) = if opts.dual_monitor {
-        ptsr_model::rdp::Resolution::Standard.size()
-    } else {
-        resolution.size()
-    };
+    let (width, height) = resolution.size();
     // GCC edges are inclusive. Never enumerate the host's displays.
-    let mut monitors = vec![Monitor {
+    let monitors = vec![Monitor {
         left: 0,
         top: 0,
         right: i32::from(width) - 1,
         bottom: i32::from(height) - 1,
         flags: MonitorFlags::PRIMARY,
     }];
-    if opts.dual_monitor {
-        let left = i32::from(width);
-        width *= 2;
-        monitors.push(Monitor {
-            left,
-            top: 0,
-            right: i32::from(width) - 1,
-            bottom: i32::from(height) - 1,
-            flags: MonitorFlags::empty(),
-        });
-    }
-    Config {
+    let mut config = Config {
         desktop_size: DesktopSize { width, height },
         // The connector gates this block on EXTENDED_CLIENT_DATA_SUPPORTED.
         monitor_layout: Some(ClientMonitorData { monitors }),
@@ -719,8 +706,15 @@ fn configuration(
         pointer_software_rendering: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
+    };
+    if opts.dual_monitor {
+        super::display::configure(&mut config, resolution.layout());
     }
+    config
 }
+
+#[cfg(test)]
+mod p7_display;
 
 #[cfg(test)]
 mod tests {

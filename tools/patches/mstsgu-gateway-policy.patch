@@ -1,0 +1,311 @@
+diff --git a/src/gateway_policy.rs b/src/gateway_policy.rs
+new file mode 100644
+--- /dev/null
++++ b/src/gateway_policy.rs
+@@ -0,0 +1,133 @@
++//! Strict one-attempt gateway transport. No failure-only validation callback.
++use core::net::SocketAddr;
++
++use super::packet_io::{self, GatewayEndpoint, GatewayStream};
++use super::{CertificateValidation, Error, GwClient, GwConnectTarget, GwConsentCallback, GwErrorKind};
++
++fn rejected() -> Error {
++    Error::new("gateway trust", GwErrorKind::GatewayIdentity)
++}
++
++/// Additional leaf constraint, never a replacement for strict TLS.
++pub struct GwPinPolicy {
++    expected: String,
++    fingerprint: fn(&[u8]) -> String,
++}
++
++impl GwPinPolicy {
++    /// `fingerprint` must return SHA256: followed by the hexadecimal leaf digest.
++    pub fn new(expected: &str, fingerprint: fn(&[u8]) -> String) -> Result<Self, Error> {
++        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
++            return Err(Error::new("gateway pin", GwErrorKind::InvalidCertificateValidation));
++        }
++        Ok(Self {
++            expected: expected.to_owned(),
++            fingerprint,
++        })
++    }
++
++    /// Only observe the leaf on a successful strict upgrade. A rejected leg
++    /// is dropped here; this cannot construct a verified gateway.
++    pub fn check_leg<S>(
++        &self,
++        strict: std::io::Result<S>,
++        observe: impl FnOnce(&S) -> Option<String>,
++    ) -> Result<(S, String), Error> {
++        let stream = strict.map_err(|_| rejected())?;
++        let observed = observe(&stream).ok_or_else(rejected)?;
++        let hex = observed.strip_prefix("SHA256:").ok_or_else(rejected)?;
++        if !self.expected.eq_ignore_ascii_case(hex) {
++            return Err(rejected());
++        }
++        Ok((stream, hex.to_owned()))
++    }
++
++    async fn open_leg(&self, gateway: &GatewayEndpoint) -> Result<(GatewayStream, SocketAddr, String), Error> {
++        // Do not bypass a configured proxy or inherit an unverified proxy upgrade.
++        if packet_io::proxy_from_environment(gateway)?.is_some() {
++            return Err(Error::new("pinned gateway proxy", GwErrorKind::UnsupportedFeature));
++        }
++        let (stream, local) = packet_io::open_gateway_tcp(gateway, None).await?;
++        let strict = ironrdp_tls::upgrade_with_certificate_validation(
++            stream,
++            &gateway.host,
++            CertificateValidation::Strict,
++        )
++        .await
++        .map(|(tls, _)| tls);
++        let (tls, hex) = self.check_leg(strict, |tls| {
++            let leaf = tls.get_ref().1.peer_certificates()?.first()?;
++            Some((self.fingerprint)(leaf.as_ref()))
++        })?;
++        Ok((Box::new(tls), local, hex))
++    }
++}
++
++/// Non-cloneable OUT stream held across the explicit sign-in decision.
++pub struct GwVerifiedGateway {
++    endpoint: String,
++    gateway: GatewayEndpoint,
++    policy: GwPinPolicy,
++    stream: GatewayStream,
++    local: SocketAddr,
++    observed: String,
++}
++
++impl GwVerifiedGateway {
++    pub fn leaf_hex(&self) -> &str {
++        &self.observed
++    }
++}
++
++impl GwClient {
++    /// Strict TLS and leaf check only. No target or sign-in data is supplied here.
++    pub async fn prepare_pinned(endpoint: &str, policy: GwPinPolicy) -> Result<GwVerifiedGateway, Error> {
++        let gateway = packet_io::parse_gateway_endpoint(endpoint)?;
++        let (stream, local, observed) = policy.open_leg(&gateway).await?;
++        Ok(GwVerifiedGateway {
++            endpoint: endpoint.to_owned(),
++            gateway,
++            policy,
++            stream,
++            local,
++            observed,
++        })
++    }
++
++    /// Consume the prepared OUT leg after approval. Dual HTTP needs an independent
++    /// verified IN leg. Reauthentication requires a new attempt and new consent.
++    pub async fn connect_pinned_with_consent(
++        verified: GwVerifiedGateway,
++        target: GwConnectTarget,
++        client_name: &str,
++        server_port: u16,
++        consent: &mut GwConsentCallback<'_>,
++    ) -> Result<(GwClient, SocketAddr, GwSignIn), Error> {
++        if verified.endpoint != target.gw_endpoint || server_port == 0 || target.server.is_empty() {
++            return Err(Error::new("gateway route", GwErrorKind::InvalidGwTarget));
++        }
++        let (transport, local) = packet_io::open_transport_with_out_stream(
++            verified.stream,
++            verified.local,
++            &verified.gateway.host,
++            &target,
++            || async { verified.policy.open_leg(&verified.gateway).await.map(|leg| leg.0) },
++        )
++        .await?;
++        let client =
++            Self::connect_ws_with_reauth(target, client_name, server_port, transport, None, Some(consent)).await?;
++        // HTTP success is gated in authenticated_rdg_request on each leg.
++        // Extended SSPI produces a client only after handshake and tunnel auth.
++        let proof = match client.session_authentication() {
++            super::GwSessionAuthentication::Http => GwSignIn::Http,
++            super::GwSessionAuthentication::NtlmSspi => GwSignIn::Extended,
++        };
++        Ok((client, local, proof))
++    }
++}
++
++/// Which separate sign-in completed on this approved, pinned attempt.
++pub enum GwSignIn {
++    Http,
++    Extended,
++}
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -15,8 +15,12 @@
+ #[doc(hidden)]
+ pub mod http_auth;
+ #[cfg(test)]
+ mod mock_rpch;
++#[cfg(feature = "rustls")]
++mod gateway_policy;
++#[cfg(feature = "rustls")]
++pub use gateway_policy::{GwPinPolicy, GwSignIn, GwVerifiedGateway};
+ mod packet_io;
+ mod proto;
+ #[doc(hidden)]
+ pub mod rpc;
+@@ -196,8 +200,10 @@
+     PacketEof,
+     UnsupportedFeature,
+     UnsupportedExtendedAuthentication(GwExtendedAuthentication),
+     ConsentDeclined,
++    GatewayIdentity,
++    SignInUnconfirmed,
+     Custom,
+     Encode,
+     Decode,
+ }
+@@ -234,8 +240,10 @@
+             GwErrorKind::UnsupportedExtendedAuthentication(method) => {
+                 return write!(f, "unsupported extended authentication method {method:?}");
+             }
+             GwErrorKind::ConsentDeclined => "gateway consent declined",
++            GwErrorKind::GatewayIdentity => "gateway TLS identity rejected",
++            GwErrorKind::SignInUnconfirmed => "separate gateway sign-in not confirmed",
+             GwErrorKind::Custom => "custom",
+             GwErrorKind::Encode => "encode",
+             GwErrorKind::Decode => "decode",
+         };
+@@ -427,9 +435,13 @@
+             target.clone(),
+             client_name,
+             server_port,
+             transport,
+-            network_transport_factory(target.clone(), certificate_validation, certificate_validation_callback),
++            Some(network_transport_factory(
++                target.clone(),
++                certificate_validation,
++                certificate_validation_callback,
++            )),
+             consent_callback,
+         )
+         .await
+         .map(|x| (x, client_addr))
+@@ -447,14 +459,14 @@
+             target,
+             client_name,
+             server_port,
+             transport,
+-            Box::new(|| {
++            Some(Box::new(|| {
+                 Box::pin(core::future::ready(Err(Error::new(
+                     "gateway reauthentication requires a network transport",
+                     GwErrorKind::UnsupportedFeature,
+                 ))))
+-            }),
++            })),
+             consent_callback,
+         )
+         .await
+     }
+@@ -463,9 +475,9 @@
+         target: GwConnectTarget,
+         client_name: &str,
+         server_port: u16,
+         transport: GatewayTransport,
+-        mut open_transport: TransportFactory,
++        mut open_transport: Option<TransportFactory>,
+         consent_callback: Option<&mut GwConsentCallback<'_>>,
+     ) -> Result<GwClient, Error> {
+         let mut gw = GwConn {
+             client_name: client_name.to_owned(),
+@@ -479,9 +491,9 @@
+             ConsentFallback::Reject
+         } else {
+             ConsentFallback::Accept
+         };
+-        gw.tunnel(None, consent_callback, ConsentFallback::Accept).await?;
++        gw.tunnel(None, consent_callback, reauthentication_consent_fallback).await?;
+         let policy = gw.tunnel_auth().await?;
+         gw.channel().await?;
+ 
+         let (in_tx, in_rx) = tokio::sync::mpsc::channel(4);
+@@ -545,8 +557,11 @@
+                                 let msg = ServiceMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
+                                 warn!("RD Gateway service message: {}", msg.message);
+                             },
+                             PktTy::ReauthMessage => {
++                                let Some(open_transport) = open_transport.as_mut() else {
++                                    return Err(Error::new("new gateway consent required", GwErrorKind::ConsentDeclined));
++                                };
+                                 let msg = ReauthMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
+                                 if reauthentication.is_some() {
+                                     return Err(Error::new("gateway reauthentication already pending", GwErrorKind::Connect));
+                                 }
+diff --git a/src/packet_io.rs b/src/packet_io.rs
+--- a/src/packet_io.rs
++++ b/src/packet_io.rs
+@@ -861,9 +861,9 @@
+         None => GatewayTlsUpgrade::CertificateValidation(certificate_validation),
+     }
+ }
+ 
+-async fn open_transport_with_out_stream<F, Fut>(
++pub(crate) async fn open_transport_with_out_stream<F, Fut>(
+     out_stream: GatewayStream,
+     client_addr: core::net::SocketAddr,
+     gw_host: &str,
+     target: &GwConnectTarget,
+@@ -1059,8 +1059,18 @@
+         _in_conn: in_conn,
+     })
+ }
+ 
++// Only a completed HTTP exchange or an explicitly negotiated extended
++// authentication can advance. The extended path still owes an SSPI handshake.
++fn require_gateway_login(mode: GwSessionAuthentication, http_complete: bool, extended_selected: bool) -> Result<(), Error> {
++    match mode {
++        GwSessionAuthentication::Http if http_complete && !extended_selected => Ok(()),
++        GwSessionAuthentication::NtlmSspi if extended_selected && !http_complete => Ok(()),
++        _ => Err(Error::new("gateway sign-in not established", GwErrorKind::SignInUnconfirmed)),
++    }
++}
++
+ async fn authenticated_rdg_request(
+     sender: &mut hyper::client::conn::http1::SendRequest<RdgBody>,
+     context: &RdgRequestContext<'_>,
+     spn: &str,
+@@ -1089,14 +1099,33 @@
+             .map_err(|e| custom_err!("send rdg authentication request", e))?;
+         cookies.capture(response.headers());
+ 
+         if response.status() != http::StatusCode::UNAUTHORIZED {
+-            if let Some(mut auth) = http_auth {
++            // HTTP status alone is not proof of gateway authentication. The
++            // extended mechanism completes later, in GwConn::handshake.
++            let complete = if let Some(mut auth) = http_auth {
+                 let challenges: Vec<String> = www_authenticate_values(response.headers())
+                     .into_iter()
+                     .map(str::to_owned)
+                     .collect();
+-                run_http_auth(move || auth.finish_www_authenticate(challenges.iter().map(String::as_str))).await?;
++                run_http_auth(move || {
++                    auth.finish_www_authenticate(challenges.iter().map(String::as_str))?;
++                    Ok(auth.is_complete())
++                })
++                .await?
++            } else {
++                false
++            };
++            if matches!(response.status(), http::StatusCode::OK | http::StatusCode::SWITCHING_PROTOCOLS) {
++                // No ambient login or cookies alone. Basic is only set after
++                // a challenge and sends the separately supplied identity on
++                // this request. A partial SSPI exchange cannot become success.
++                let evidence = if use_basic {
++                    true
++                } else {
++                    complete && authorization.as_deref().is_some_and(|value| !value.is_empty())
++                };
++                require_gateway_login(session_authentication, evidence, authorization.as_deref() == Some("SSPI_NTLM"))?;
+             }
+             return Ok(AuthenticatedRdgResponse {
+                 response,
+                 session_authentication,

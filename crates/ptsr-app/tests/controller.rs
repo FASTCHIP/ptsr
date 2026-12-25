@@ -780,6 +780,9 @@ fn closing_an_rdp_tab_interrupts_its_own_stalled_handshake() {
 mod interactive;
 #[path = "support/peer.rs"]
 mod peer;
+#[cfg(windows)]
+#[path = "support/ux_removal.rs"]
+mod ux_removal;
 fn open_ssh(a: &App, pane: u64, profile: &str) {
     a.send(Command::Connect {
         pane,

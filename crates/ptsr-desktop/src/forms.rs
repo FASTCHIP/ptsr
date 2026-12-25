@@ -419,6 +419,7 @@ pub(crate) struct ProfileForm {
     tags_text: String,
     original: Option<(String, u16, String, Protocol)>,
     original_gateway: Option<Box<ptsr_model::GatewayRef>>,
+    original_rd_gateway: Option<Box<ptsr_model::rdp::gateway::Gateway>>,
     mode: PasswordMode,
     account: Option<String>,
     password: Box<Secret>,
@@ -500,6 +501,7 @@ impl ProfileForm {
             export: Default::default(),
             import: Default::default(),
             original_gateway: draft.gateway.clone(),
+            original_rd_gateway: draft.rdp_options.rd_gateway.map(Box::new),
             port: draft.port.to_string(),
             tags_text,
             draft,
@@ -524,7 +526,11 @@ impl ProfileForm {
             self.draft.username = user;
         }
         if let Some(resolution) = params.resolution {
-            self.draft.resolution = resolution;
+            self.draft.resolution = if self.draft.rdp_options.dual_monitor {
+                self.draft.resolution.with_single(resolution)
+            } else {
+                resolution
+            };
         }
         let o = &mut self.draft.rdp_options;
         if let Some(depth) = params.depth {
@@ -808,7 +814,9 @@ impl ProfileForm {
                     || user != self.draft.username.trim()
                     || *proto != self.draft.protocol
             });
-        let binding_changed = binding_changed || self.draft.gateway != self.original_gateway;
+        let binding_changed = binding_changed
+            || self.draft.gateway != self.original_gateway
+            || self.draft.rdp_options.rd_gateway.as_ref() != self.original_rd_gateway.as_deref();
         let sharing_blocked = self.original.is_some()
             && binding_changed
             && self.draft.protocol == Protocol::Rdp
@@ -822,7 +830,18 @@ impl ProfileForm {
                 "The endpoint, gateway or username changed: the previous password will not be carried over.",
             ));
         }
+        let gateway_valid = self.rd_gateway_valid();
+        if !gateway_valid {
+            warning(
+                ui,
+                t(
+                    "RD Gateway: укажите адрес, SHA-256 и отдельное имя пользователя или отключите шлюз.",
+                    "RD Gateway: enter the endpoint, SHA-256 and a separate username, or disable the gateway.",
+                ),
+            );
+        }
         let valid = !sharing_blocked
+            && gateway_valid
             && !self.draft.name.trim().is_empty()
             && !self.draft.host.trim().is_empty()
             && port.is_some()
@@ -868,6 +887,15 @@ impl ProfileForm {
         } else {
             None
         }
+    }
+
+    fn rd_gateway_valid(&self) -> bool {
+        self.draft.rdp_options.rd_gateway.is_none_or(|route| {
+            self.draft.protocol == Protocol::Rdp
+                && route.is_complete()
+                && route.requires_login()
+                && !route.identity().is_empty()
+        })
     }
 
     /// The profile whose folder grant this form still has to ask about. Asked
@@ -1501,6 +1529,10 @@ pub(crate) enum Dialog {
         pane: ptsr_model::PaneId,
         selection: crate::print::Selection,
     },
+    Peripheral {
+        profile: ProfileMeta,
+        selected: Option<ptsr_model::rdp::peripheral::Descriptor>,
+    },
     SavePrint {
         pane: ptsr_model::PaneId,
         selection: crate::picker::Selection,
@@ -1511,12 +1543,11 @@ pub(crate) enum Dialog {
         pane: ptsr_model::PaneId,
         profile: ProfileMeta,
     },
-    DeleteRemote {
-        pane: u64,
-        dir: String,
-        name: String,
-        is_dir: bool,
+    RemoveSelection {
+        pane: ptsr_model::PaneId,
+        selection: ptsr_model::RemovalSelection,
     },
+
     /// Change the permissions of one entry the listing showed. `shown` is the
     /// whole mode from that row (type bits included) and `input` is the octal
     /// the person is typing; nothing is sent until the value parses.

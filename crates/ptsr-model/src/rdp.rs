@@ -1,8 +1,11 @@
 //! Graphical sessions have a separate input type and a one-slot, non-serializable screen.
 pub mod audio;
 pub mod clipboard;
+pub mod display;
 pub mod file;
+pub mod gateway;
 pub mod metrics;
+pub mod peripheral;
 pub mod rdpdr;
 pub mod reconnect;
 use std::sync::{Arc, Mutex, mpsc};
@@ -203,8 +206,10 @@ impl Nla {
 pub struct Options {
     /// Authentication package choice. Saved profiles from older builds load as ConfirmNtlm.
     pub nla: Nla,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rd_gateway: Option<gateway::Gateway>,
     pub strict_name: bool,
-    /// Request two fixed 1024 × 768 displays. The single-display resolution is retained.
+    /// Opt in to virtual monitors. Legacy profiles request a horizontal pair.
     pub dual_monitor: bool,
     /// Presets override the six manual effects only when previewed or requested.
     #[serde(skip_serializing_if = "LinkProfile::is_manual")]
@@ -272,6 +277,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             nla: Nla::default(),
+            rd_gateway: None,
             strict_name: false,
             dual_monitor: false,
             link: LinkProfile::Manual,
@@ -302,6 +308,7 @@ pub enum Resolution {
     HdPlus,
     #[serde(rename = "1920x1080")]
     FullHd,
+    Displays(display::Selection),
 }
 impl Resolution {
     pub const ALL: [Self; 5] = [
@@ -318,6 +325,7 @@ impl Resolution {
             Self::Sxga => (1280, 1024),
             Self::HdPlus => (1600, 900),
             Self::FullHd => (1920, 1080),
+            Self::Displays(_) => self.single().size(),
         }
     }
     pub fn label(self) -> String {
@@ -372,12 +380,115 @@ pub enum NlaPackage {
 
 /// Keep the latest complete desktop. The consumer drains accumulated damage,
 /// not a queue of intermediate screenshots. Coordinates are inclusive.
-#[derive(Default, Clone)]
-pub struct Screen(Arc<Mutex<Surface>>, Option<std::sync::Weak<NlaPackage>>);
+#[derive(Clone)]
+pub struct Screen(
+    Arc<Mutex<Surface>>,
+    u64,
+    Option<std::sync::Weak<NlaPackage>>,
+);
+
+impl Default for Screen {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(
+            Arc::new(Mutex::new(Surface::default())),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            None,
+        )
+    }
+}
+
+/// Identity of one attached screen. A monotonic generation lets a queued
+/// command remember the surface it was formed for without keeping that
+/// framebuffer alive, and without reusing an identity after free.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScreenId(u64, u64);
+
+pub enum DisplayAction {
+    Input(Vec<Input>),
+    Resize { width: u16, height: u16 },
+    Layout(LayoutSelection),
+}
+
+/// A live edit names panels, not the pixels of the frame where it was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutEdit {
+    /// Replace the grid, using the confirmed canvas at the time of dispatch.
+    Single,
+    Primary(u8),
+    Swap(u8, u8),
+    Remove(u8),
+}
+
+impl LayoutEdit {
+    pub fn apply(self, layout: display::Layout) -> Result<display::Layout, display::LayoutError> {
+        match self {
+            Self::Single => {
+                let (w, h) = layout.size();
+                Ok(display::Layout::single(w, h))
+            }
+            Self::Primary(id) => layout.with_primary(id),
+            Self::Swap(a, b) => layout.swap_identities(a, b),
+            Self::Remove(id) => layout.remove(id),
+        }
+    }
+}
+
+/// A selection and the viewport observed in the same frame are one decision.
+/// Rounded panel edges must not become the basis of a later pending resize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutSelection {
+    pub basis: display::Layout,
+    pub viewport: Option<(u16, u16)>,
+    pub edit: Option<LayoutEdit>,
+}
+
+impl LayoutSelection {
+    /// A one-panel selection is relative in size but names no old panel.
+    /// Like an absolute preset it retires the previous panel identities.
+    pub fn replaces_grid(self) -> bool {
+        matches!(self.edit, None | Some(LayoutEdit::Single))
+    }
+
+    pub fn relative(current: display::Layout, edit: LayoutEdit) -> Option<Self> {
+        Some(Self {
+            basis: edit.apply(current).ok()?,
+            viewport: None,
+            edit: Some(edit),
+        })
+    }
+
+    pub fn target(self) -> display::Layout {
+        self.viewport
+            .and_then(|(w, h)| self.basis.resize_to(w, h).ok())
+            .unwrap_or(self.basis)
+    }
+
+    pub fn command(self, pane: crate::PaneId, screen: ScreenId) -> crate::Command {
+        crate::Command::RdpDisplay {
+            pane,
+            screen,
+            action: DisplayAction::Layout(self),
+        }
+    }
+}
+
+impl From<display::Layout> for LayoutSelection {
+    fn from(basis: display::Layout) -> Self {
+        Self {
+            basis,
+            viewport: None,
+            edit: None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Surface {
     frame: Option<Frame>,
     dirty: Vec<Region>,
+    layout: Option<display::Layout>,
+    generation: u64,
 }
 
 type Region = [u16; 4];
@@ -445,12 +556,13 @@ impl Screen {
     /// Only the active session owns the strong package reference. A queued screen
     /// or a retained framebuffer must not keep a finished login's mechanism alive.
     pub fn activated(package: &Arc<NlaPackage>) -> Self {
-        Self(Default::default(), Some(Arc::downgrade(package)))
+        let Self(surface, id, _) = Self::default();
+        Self(surface, id, Some(Arc::downgrade(package)))
     }
 
     /// The mechanism confirmed for this screen's owner, if that owner is still alive.
     pub fn nla_package(&self) -> Option<NlaPackage> {
-        self.1
+        self.2
             .as_ref()
             .and_then(|package| package.upgrade())
             .map(|package| *package)
@@ -459,9 +571,76 @@ impl Screen {
     /// A scoped screen never becomes attachable again after its owner exited.
     /// An unscoped `Screen::default()` (legacy tests only) is not stale.
     pub fn activation_expired(&self) -> bool {
-        self.1
+        self.2
             .as_ref()
             .is_some_and(|package| package.upgrade().is_none())
+    }
+
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn id(&self) -> ScreenId {
+        let generation = self
+            .0
+            .lock()
+            .map(|slot| slot.generation)
+            .unwrap_or_default();
+        ScreenId(self.1, generation)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0
+            .lock()
+            .map(|slot| slot.generation)
+            .unwrap_or_default()
+    }
+
+    pub fn layout(&self) -> Option<display::Layout> {
+        self.0.lock().ok()?.layout
+    }
+
+    /// Install the confirmed topology and invalidate every old pixel. Any
+    /// reactivation calls this even when the new size equals the old one, so
+    /// old operations, textures and partial regions cannot cross the boundary.
+    pub fn replace_layout(&self, layout: display::Layout) -> Option<u64> {
+        let mut slot = self.0.lock().ok()?;
+        slot.layout = Some(layout);
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.frame = None;
+        slot.dirty.clear();
+        Some(slot.generation)
+    }
+
+    /// Map a canvas pixel to panel identity + panel-local pixel. Internal
+    /// holes return None; generation versions the contract for D1.
+    pub fn display_point(&self, canvas_x: u16, canvas_y: u16) -> Option<display::DisplayPoint> {
+        let slot = self.0.lock().ok()?;
+        let layout = slot.layout?;
+        let point = layout.at(canvas_x, canvas_y)?;
+        Some(display::DisplayPoint {
+            generation: slot.generation,
+            panel: point.panel,
+            x: point.x,
+            y: point.y,
+            canvas_x: point.canvas_x,
+            canvas_y: point.canvas_y,
+        })
+    }
+
+    /// Clamp a stale held pointer to a current confirmed panel, including when
+    /// a gap opened where the pointer used to be.
+    pub fn clamp_point(&self, canvas_x: u16, canvas_y: u16) -> Option<(u16, u16)> {
+        let slot = self.0.lock().ok()?;
+        if let Some(layout) = slot.layout {
+            let point = layout.clamp_to_panel(canvas_x, canvas_y)?;
+            return Some((point.canvas_x, point.canvas_y));
+        }
+        let frame = slot.frame.as_ref()?;
+        Some((
+            canvas_x.min(frame.width - 1),
+            canvas_y.min(frame.height - 1),
+        ))
     }
 
     /// Observe the latest decoder size without consuming pending damage.
@@ -478,6 +657,9 @@ impl Screen {
         let Ok(mut slot) = self.0.lock() else {
             return false;
         };
+        if slot.layout.is_some_and(|layout| layout.size() != (w, h)) {
+            return false;
+        }
         slot.frame = Some(Frame {
             width: w,
             height: h,
@@ -489,11 +671,28 @@ impl Screen {
     }
     /// Copy only changed decoder RGB, ignoring the unused high byte.
     pub fn paint(&self, w: u16, h: u16, src: &[u8], area: [u16; 4]) -> Option<bool> {
+        self.paint_for(&self.id(), w, h, src, area)
+    }
+
+    pub fn paint_for(
+        &self,
+        expected: &ScreenId,
+        w: u16,
+        h: u16,
+        src: &[u8],
+        area: [u16; 4],
+    ) -> Option<bool> {
         let stride = usize::from(w) * 4;
         if !Frame::valid_size(w, h) || src.len() != stride * usize::from(h) {
             return None;
         }
         let mut slot = self.0.lock().ok()?;
+        if expected.1 != slot.generation || expected.0 != self.1 {
+            return Some(false);
+        }
+        if slot.layout.is_some_and(|layout| layout.size() != (w, h)) {
+            return None;
+        }
         let full = [0, 0, w - 1, h - 1];
         let fresh = slot
             .frame
@@ -547,10 +746,17 @@ impl Screen {
     }
     /// Drain all pending regions from the same frame before releasing the lock.
     pub fn take_damage(&self, texture: Option<(u16, u16)>) -> Vec<Damage> {
+        self.take_damage_for(&self.id(), texture)
+    }
+
+    pub fn take_damage_for(&self, expected: &ScreenId, texture: Option<(u16, u16)>) -> Vec<Damage> {
         let Ok(mut slot) = self.0.lock() else {
             return Vec::new();
         };
-        let Surface { frame, dirty } = &mut *slot;
+        if expected.1 != slot.generation || expected.0 != self.1 {
+            return Vec::new();
+        }
+        let Surface { frame, dirty, .. } = &mut *slot;
         let Some(f) = frame.as_ref() else {
             return Vec::new();
         };
@@ -716,6 +922,92 @@ mod tests {
         assert_eq!(s.paint(3, 4, &src, [0, 0, 0, 0]), Some(true));
         assert_eq!(s.take_damage(size).pop().unwrap().2.rgba[44], 87);
     }
+    #[test]
+    fn p7_display_screen_generation_gap_seam_strip_and_partial_after_reset() {
+        use display::{Grid, Plan, Scale};
+        let quad = Plan::new(
+            Grid::Quad,
+            3,
+            [Scale::Native, Scale::Medium, Scale::Large, Scale::Double],
+        )
+        .unwrap()
+        .layout();
+        let screen = Screen::default();
+        let generation = screen.replace_layout(quad).unwrap();
+        let width = 2048u16;
+        let height = 1536u16;
+        let mut source = vec![0u8; usize::from(width) * usize::from(height) * 4];
+        for px in source.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        assert!(screen.update(width, height, &source));
+        let _ = screen.take_damage(Some((width, height)));
+        // A narrow strip crossing the central seam reaches both panels.
+        for y in 100..=103 {
+            for x in 1022..=1026 {
+                let index = (y * usize::from(width) + x) * 4;
+                source[index..index + 4].copy_from_slice(&[210, 30, 40, 255]);
+            }
+        }
+        assert_eq!(
+            screen.paint(width, height, &source, [1022, 100, 1026, 103]),
+            Some(true)
+        );
+        let damage = screen.take_damage(Some((width, height)));
+        assert_eq!(damage.len(), 1);
+        assert_eq!(damage[0].1, [1022, 100]);
+        assert_eq!((damage[0].2.width, damage[0].2.height), (5, 4));
+        assert_eq!(&damage[0].2.rgba[..4], &[210, 30, 40, 255]);
+        assert_eq!(&damage[0].2.rgba[8..12], &[210, 30, 40, 255]);
+        // Generation + panel + panel-local pixel are all part of the D1 point.
+        let left = screen.display_point(1023, 767).unwrap();
+        let right = screen.display_point(1024, 768).unwrap();
+        assert_eq!(left.generation, generation);
+        assert_eq!(left.panel, 1);
+        assert_eq!((left.x, left.y), (1023, 767));
+        assert_eq!(right.generation, generation);
+        assert_eq!(right.panel, 4);
+        assert_eq!((right.x, right.y), (0, 0));
+        assert_eq!((right.canvas_x, right.canvas_y), (1024, 768));
+
+        // Reactivation at the same dimensions rotates generation and clears old
+        // pixels; the next partial strip only paints from the fresh decoder.
+        assert_eq!(screen.replace_layout(quad), Some(generation + 1));
+        assert!(screen.take().is_none());
+        let mut fresh = vec![0u8; usize::from(width) * usize::from(height) * 4];
+        for px in fresh.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        for y in 900..=901 {
+            for x in 1023..=1024 {
+                let index = (y * usize::from(width) + x) * 4;
+                fresh[index..index + 4].copy_from_slice(&[9, 180, 70, 255]);
+            }
+        }
+        assert_eq!(
+            screen.paint(width, height, &fresh, [1023, 900, 1024, 901]),
+            Some(true)
+        );
+        let frame = screen.take().expect("fresh frame after reactivation");
+        let old = (100 * usize::from(width) + 1023) * 4;
+        assert_eq!(&frame.rgba[old..old + 4], &[0, 0, 0, 255], "old pixel gone");
+        let seam = (900 * usize::from(width) + 1024) * 4;
+        assert_eq!(&frame.rgba[seam..seam + 4], &[9, 180, 70, 255]);
+
+        // Removing the upper-left panel leaves an internal hole: points there
+        // are refused, clamping lands on a remaining panel, and the generation
+        // changes even though the bounding size is identical.
+        let removed = quad.remove(1).unwrap();
+        let next = screen.replace_layout(removed).unwrap();
+        assert!(next > generation + 1);
+        assert_eq!(screen.display_point(100, 100), None);
+        let clamped = screen.clamp_point(100, 100).unwrap();
+        assert!(screen.display_point(clamped.0, clamped.1).is_some());
+        let inside = screen.display_point(1500, 1000).unwrap();
+        assert_eq!(inside.generation, next);
+        assert_eq!(inside.panel, 4);
+    }
+
     #[test]
     fn only_latest_complete_frame_is_retained_and_no_debug_leak() {
         let s = Screen::default();

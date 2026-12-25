@@ -227,6 +227,7 @@ impl ProfileMeta {
     /// User consent binds the transport endpoint, not an editable display name.
     pub fn same_destination(&self, other: &Self) -> bool {
         self.gateway == other.gateway
+            && self.rdp_options.rd_gateway == other.rdp_options.rd_gateway
             && self.id == other.id
             && self.protocol == other.protocol
             && (self.protocol != Protocol::Rdp
@@ -429,6 +430,25 @@ pub struct Entry {
     /// the row showed, so a permission change is refused when it no longer
     /// matches. `None` means the listing carried no mode at all.
     pub mode: Option<u32>,
+}
+
+/// A complete SFTP row, including its containing directory in the visible tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovalTarget {
+    pub parent: String,
+    /// Request that populated this particular directory, not just the root.
+    /// An expanded branch can be reloaded without reloading its parent.
+    pub parent_listing: u64,
+    pub entry: Entry,
+}
+
+/// Separate from the non-recursive, single-entry Delete command. This is emitted
+/// only after confirming the enumerated targets and all contents of selected folders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovalSelection {
+    pub root: String,
+    pub listing: u64,
+    pub targets: Vec<RemovalTarget>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JumpStep {
@@ -717,6 +737,19 @@ pub enum Command {
         cols: u16,
         rows: u16,
     },
+    /// Refresh the catalog without granting access.
+    QueryPeripheralOffers {
+        request: u64,
+    },
+    /// One exact instance, one pane, one attempt.
+    ConnectPeripheralOnce {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        descriptor: rdp::peripheral::Descriptor,
+        permit: rdp::peripheral::Permit,
+    },
     /// Offer only the fixed virtual reader for this attempt. A request is not a receipt.
     ConnectReaderOnce {
         pane: PaneId,
@@ -794,6 +827,23 @@ pub enum Command {
     AnswerTrust {
         pane: PaneId,
         fingerprint: String,
+        accept: bool,
+    },
+    AnswerGatewayTrust {
+        pane: PaneId,
+        request: u64,
+        fingerprint: String,
+        accept: bool,
+    },
+    AnswerGatewayPassword {
+        pane: PaneId,
+        request: u64,
+        answer: SecretText,
+    },
+    /// Separate decision for the explicit RD Gateway sign-in step.
+    AnswerGatewayLogin {
+        pane: PaneId,
+        request: u64,
         accept: bool,
     },
     ReadSecurityOverview {
@@ -877,6 +927,17 @@ pub enum Command {
     /// Drop this pane's drive and prevent its return on automatic retries.
     StopRdpDrive {
         pane: PaneId,
+    },
+    /// The desktop binds operations to the screen it actually has attached.
+    RdpDisplay {
+        pane: PaneId,
+        screen: rdp::ScreenId,
+        action: rdp::DisplayAction,
+    },
+    /// Request a complete monitor topology through Display Control.
+    RdpLayout {
+        pane: PaneId,
+        layout: rdp::display::Layout,
     },
     RdpInput {
         pane: PaneId,
@@ -963,6 +1024,10 @@ pub enum Command {
     CancelTransfer {
         pane: PaneId,
         transfer: u64,
+    },
+    DeleteSelection {
+        pane: PaneId,
+        selection: RemovalSelection,
     },
     /// Delete one entry the user confirmed in a listing. `is_dir` is what the
     /// row showed; the transport refuses when the entry is no longer that type.
@@ -1184,6 +1249,10 @@ pub enum Event {
         pane: PaneId,
         access: Option<rdp::DriveAccess>,
     },
+    PeripheralOffers {
+        request: u64,
+        offers: rdp::peripheral::Offers,
+    },
     /// What the drive channel of one profile's session actually did. The store's
     /// grant says what would be redirected; this says whether the server
     /// confirmed it. `folder` is the grant the session itself used, so a verdict
@@ -1222,6 +1291,28 @@ pub enum Event {
         host: String,
         port: u16,
         fingerprint: String,
+    },
+    /// None means route consent with a configured pin, not a certificate check.
+    /// Some carries the inspected target's name mismatch flag.
+    GatewayTrust {
+        pane: PaneId,
+        request: u64,
+        host: String,
+        port: u16,
+        fingerprint: String,
+        name_mismatch: Option<bool>,
+    },
+    GatewayPassword {
+        pane: PaneId,
+        request: u64,
+        label: String,
+    },
+    /// Sign-in confirmation only after the provider has verified the gateway.
+    GatewayLogin {
+        pane: PaneId,
+        request: u64,
+        host: String,
+        port: u16,
     },
     Password {
         pane: PaneId,
@@ -1307,6 +1398,13 @@ pub enum Event {
         per_second: u64,
         /// Whole seconds left; `None` while the rate is unknown.
         eta_secs: Option<u64>,
+    },
+    /// One final outcome, including partial failure. Refresh only the matching view.
+    RemovalFinished {
+        pane: PaneId,
+        root: String,
+        listing: u64,
+        message: String,
     },
     /// One confirmed entry was removed; `dir` is the listing that showed it.
     Deleted {
@@ -1460,6 +1558,8 @@ impl fmt::Debug for Command {
             Self::ConnectChecked { .. } => "ConnectChecked",
             Self::ConnectPrintOnce { .. } => "ConnectPrintOnce",
             Self::ConnectRdpRestricted { .. } => "ConnectRdpRestricted",
+            Self::QueryPeripheralOffers { .. } => "QueryPeripheralOffers",
+            Self::ConnectPeripheralOnce { .. } => "ConnectPeripheralOnce",
             Self::ConnectReaderOnce { .. } => "ConnectReaderOnce",
             Self::ConnectToneOnce { .. } => "ConnectToneOnce",
             Self::ConnectDuplexOnce { .. } => "ConnectDuplexOnce",
@@ -1470,8 +1570,13 @@ impl fmt::Debug for Command {
             Self::AnswerInteractive { .. } => "AnswerInteractive",
             Self::AnswerJump { .. } => "AnswerJump",
             Self::AnswerTrust { .. } => "AnswerTrust",
+            Self::AnswerGatewayLogin { .. } => "AnswerGatewayLogin",
+            Self::AnswerGatewayPassword { .. } => "AnswerGatewayPassword",
+            Self::AnswerGatewayTrust { .. } => "AnswerGatewayTrust",
             Self::AnswerPassword { .. } => "AnswerPassword",
             Self::AnswerKeyFile { .. } => "AnswerKeyFile",
+            Self::RdpDisplay { .. } => "RdpDisplay",
+            Self::RdpLayout { .. } => "RdpLayout",
             Self::RdpInput { .. } => "RdpInput",
             Self::StopRdpText { .. } => "StopRdpText",
             Self::StopRdpDrive { .. } => "StopRdpDrive",
@@ -1496,6 +1601,7 @@ impl fmt::Debug for Command {
             Self::DownloadSelection { .. } => "DownloadSelection",
             Self::CancelTransfer { .. } => "CancelTransfer",
             Self::PauseTransfer { .. } => "PauseTransfer",
+            Self::DeleteSelection { .. } => "DeleteSelection",
             Self::Delete { .. } => "Delete",
             Self::Chmod { .. } => "Chmod",
             Self::CompareDirs { .. } => "CompareDirs",
@@ -1532,12 +1638,16 @@ impl fmt::Debug for Event {
             Self::State { .. } => "State",
             Self::Jump { .. } => "Jump",
             Self::Trust { .. } => "Trust",
+            Self::GatewayLogin { .. } => "GatewayLogin",
+            Self::GatewayPassword { .. } => "GatewayPassword",
+            Self::GatewayTrust { .. } => "GatewayTrust",
             Self::Password { .. } => "Password",
             Self::Interactive { .. } => "Interactive",
             Self::RdpScreen { .. } => "RdpScreen",
             Self::RdpMessage { .. } => "RdpMessage",
             Self::RdpMetrics { .. } => "RdpMetrics",
             Self::RdpTextAccess { .. } => "RdpTextAccess",
+            Self::PeripheralOffers { .. } => "PeripheralOffers",
             Self::RdpDriveAccess { .. } => "RdpDriveAccess",
             Self::RdpDrive { .. } => "RdpDrive",
             Self::Mux { .. } => "Mux",
@@ -1555,6 +1665,7 @@ impl fmt::Debug for Event {
             Self::DownloadTarget { .. } => "DownloadTarget",
             Self::TransferUpdate { .. } => "TransferUpdate",
             Self::TransferProgress { .. } => "TransferProgress",
+            Self::RemovalFinished { .. } => "RemovalFinished",
             Self::Deleted { .. } => "Deleted",
             Self::ModeChanged { .. } => "ModeChanged",
             Self::Compared { .. } => "Compared",

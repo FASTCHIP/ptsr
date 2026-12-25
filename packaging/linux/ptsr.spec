@@ -1,5 +1,5 @@
 Name:           ptsr
-Version:        0.1.0~alpha.3
+Version:        0.1.0~alpha.4
 Release:        1%{?dist}
 Summary:        PTSR — Personal Terminal for Sessions and Resources
 License:        MIT AND OFL-1.1
@@ -18,7 +18,7 @@ Requires:       libxkbcommon, libX11, libXcursor, libXi, libXrandr, libGL
 
 %description
 Native SSH/SFTP, terminal and RDP preview. Linux secure credential storage
-is not qualified: this preview does not fall back to plaintext credentials.
+requires an unlocked Secret Service collection. No plaintext fallback.
 
 %prep
 %setup -q -n ptsr-src -a 1 -a 2
@@ -46,3 +46,7 @@ target/release/ptsr --version
 %{_bindir}/ptsr
 %{_datadir}/applications/ptsr.desktop
 %{_datadir}/icons/hicolor/256x256/apps/ptsr.png
+
+%changelog
+* Fri Dec 25 2026 FASTCHIP - 0.1.0~alpha.4-1
+- Update RDP input, display and gateway support, protected profiles and SFTP selection.

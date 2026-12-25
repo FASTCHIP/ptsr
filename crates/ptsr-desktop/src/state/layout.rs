@@ -261,7 +261,7 @@ impl Workspace {
         }
         let content = match target.as_ref().map(|p| p.protocol) {
             Some(Protocol::Rdp) => {
-                let mut desktop = crate::rdp_view::Desktop::default();
+                let mut desktop = self.new_rdp_desktop();
                 desktop.no_drive_or_text = restricted;
                 Content::Desktop(Box::new(desktop))
             }

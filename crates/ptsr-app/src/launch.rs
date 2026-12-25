@@ -1,4 +1,4 @@
-use crate::{AudioDevices, start_with_audio_adapter};
+use crate::{AudioDevices, start_desktop_with_peripherals};
 use anyhow::{Result, anyhow, bail};
 use ptsr_model::Event;
 use std::{
@@ -534,7 +534,7 @@ fn desktop_with_factory(
         Action::Run(path) => {
             let (discovery, adapter) = factory.map(AudioDevices::deferred).unzip();
             let (tx, rx, backend) = match secure_dir(&path)
-                .and_then(|_| start_with_audio_adapter(&path, adapter))
+                .and_then(|_| start_desktop_with_peripherals(&path, adapter))
             {
                 Ok(v) => v,
                 Err(e) => {

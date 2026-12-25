@@ -14,6 +14,18 @@ impl Workspace {
                 }
             }
             Event::Interchange(result) => self.exchange.receive(result),
+            Event::PeripheralOffers { offers, .. } => {
+                let offers = offers.for_desktop();
+                for tab in &self.tabs {
+                    if let Content::Desktop(view) = &tab.content
+                        && let Some(device) = &view.device
+                        && !offers.offers(device.descriptor())
+                    {
+                        device.withdraw(offers.support(device.kind()).missing_refusal());
+                    }
+                }
+                self.peripheral_offers = offers;
+            }
             Event::Layout(text) => {
                 if !self.restored {
                     if !text.is_empty() && layout::decode(&text).is_none() {
@@ -225,6 +237,13 @@ impl Workspace {
                     if stage == Stage::Connecting
                         && let Content::Desktop(view) = &mut tab.content
                     {
+                        // Initial Connecting may reach this pane after the worker has
+                        // already opened its reader. Only retire an earlier login.
+                        if matches!(tab.stage, Stage::Connected | Stage::Authenticating)
+                            && let Some(device) = &view.device
+                        {
+                            device.finish();
+                        }
                         if tab.stage == Stage::Connected {
                             view.input_audio = None;
                             view.output_audio = None;
@@ -238,6 +257,12 @@ impl Workspace {
                     tab.stage = stage;
                     tab.message = message;
                     reached_connected = stage == Stage::Connected;
+                    if matches!(stage, Stage::Closed | Stage::Failed)
+                        && let Content::Desktop(view) = &tab.content
+                        && let Some(device) = &view.device
+                    {
+                        device.finish();
+                    }
                     if tab.ended() || tab.stage == Stage::Connected {
                         tab.clear_interactive_prompt();
                         self.challenges.retain(|c| c.pane() != pane);
@@ -302,6 +327,62 @@ impl Workspace {
                         host,
                         port,
                         fingerprint,
+                    });
+                }
+            }
+            Event::GatewayTrust {
+                pane,
+                request,
+                host,
+                port,
+                fingerprint,
+                name_mismatch,
+            } => {
+                if self.tab(pane).is_some_and(|tab| {
+                    tab.can_authenticate() && tab.protocol == Some(Protocol::Rdp)
+                }) && !self.challenges.iter().any(|c| c.pane() == pane)
+                {
+                    self.challenges.push_back(Challenge::GatewayTrust {
+                        pane,
+                        request,
+                        host,
+                        port,
+                        fingerprint,
+                        name_mismatch,
+                    });
+                }
+            }
+            Event::GatewayPassword {
+                pane,
+                request,
+                label,
+            } => {
+                if self.tab(pane).is_some_and(|tab| {
+                    tab.can_authenticate() && tab.protocol == Some(Protocol::Rdp)
+                }) && !self.challenges.iter().any(|c| c.pane() == pane)
+                {
+                    self.challenges.push_back(Challenge::GatewayPassword {
+                        pane,
+                        request,
+                        label,
+                    });
+                }
+            }
+            Event::GatewayLogin {
+                pane,
+                request,
+                host,
+                port,
+            } => {
+                if self.tab(pane).is_some_and(|tab| {
+                    tab.can_authenticate() && tab.protocol == Some(Protocol::Rdp)
+                }) && !self.challenges.iter().any(|c| c.pane() == pane)
+                {
+                    self.challenges.push_back(Challenge::GatewayLogin {
+                        pane,
+                        request,
+                        host,
+                        port,
                     });
                 }
             }
@@ -426,6 +507,7 @@ impl Workspace {
                     tab.sftp.deadline = None;
                     tab.sftp.address.clone_from(&path);
                     tab.sftp.path = path;
+                    tab.sftp.listing = Some(request);
                     tab.sftp.entries = entries;
                 }
             }
@@ -792,6 +874,28 @@ impl Workspace {
                             eta_secs,
                         },
                     );
+                }
+            }
+            Event::RemovalFinished {
+                pane,
+                root,
+                listing,
+                message,
+            } => {
+                let Some(tab) = self
+                    .tab_mut(pane)
+                    .filter(|tab| tab.connected_ssh() && tab.sftp.removing == Some(listing))
+                else {
+                    return;
+                };
+                tab.sftp.removing = None;
+                // A failed operation can still have removed children. A refresh
+                // must never navigate back from a more recent directory request.
+                if tab.sftp.path == root && tab.sftp.listing == Some(listing) {
+                    self.refresh_dir(pane, root);
+                }
+                if let Some(tab) = self.tab_mut(pane) {
+                    tab.sftp.message = message;
                 }
             }
             Event::Deleted { pane, dir, name } => {

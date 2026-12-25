@@ -1,5 +1,6 @@
 use super::*;
 use crate::{state::Split, tools::Tool};
+mod d4_display;
 impl PtsrApp {
     pub(super) fn open_find(&mut self) {
         if let Some(id) = self.ws.active
@@ -230,6 +231,8 @@ impl PtsrApp {
         let mut restrict_retry = false;
         let mut stop_text = false;
         let mut stop_drive = false;
+        let mut layout_request = None;
+        let mut monitor_menu_visible = false;
         let mut revoke_print = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("RDP · {}", stage_name(lang, tab.stage)));
@@ -309,6 +312,9 @@ impl PtsrApp {
                 }
                 crate::rdp_view::PrintControl::Revoke => revoke_print = true,
                 crate::rdp_view::PrintControl::None => {}
+            }
+            if let Some(control) = &desktop.device {
+                super::peripherals::status(ui, lang, pane, control, blocked);
             }
             if connected {
                 if let Some(requested) = desktop.reader_requested.upgrade() {
@@ -394,10 +400,10 @@ impl PtsrApp {
                     &mut desktop.shrink_only,
                     t("Без увеличения", "Don't upscale"),
                 );
-                ui.small(t(
-                    "Щёлкните изображение для ввода",
-                    "Click the image to send input",
-                ));
+                // The monitor toolbar also owns the input hint. Render it only once.
+                (layout_request, monitor_menu_visible) = d4_display::toolbar(
+                    ui, lang, pane, desktop.current_layout(), desktop.screen_id(), !blocked,
+                );
                 // A changing package label must not reflow consent or stop buttons.
                 ui.small(desktop.nla_label(lang));
             } else if matches!(tab.stage, Stage::Closed | Stage::Failed) {
@@ -451,7 +457,8 @@ impl PtsrApp {
         }
         let mut lost_resize = false;
         if connected {
-            let shown = desktop.show(ui, pane, lang, !blocked);
+            // The final popup click belongs to the toolbar even after egui closes it.
+            let shown = desktop.show(ui, pane, lang, !blocked && !monitor_menu_visible);
             if stop_text {
                 self.ws.send(Command::StopRdpText { pane });
             }
@@ -459,12 +466,17 @@ impl PtsrApp {
                 self.ws.send(Command::StopRdpDrive { pane });
             }
             self.ws.send_rdp(pane, shown.inputs);
-            if let Some((width, height)) = shown.resize {
+            if let Some(layout) = layout_request {
+                let target = d4_display::fit_request(layout, shown.resize);
+                lost_resize = !self.ws.send_rdp_layout(pane, target) && shown.resize.is_some();
+            } else if let Some((width, height)) = shown.resize {
                 // The size still has to be handed to the worker; do that after
                 // this borrow of the pane ends, because a pane without a live
                 // session keeps it and must forget the request instead.
                 lost_resize = !self.ws.send_rdp_resize(pane, width, height);
             }
+        } else if tab.stage == Stage::Connecting {
+            desktop.observe_active_wait(ui, !blocked && self.dialog.is_none());
         } else if restrict_retry {
             if let Some(profile) = self.ws.group(pane).and_then(|group| group.target.clone()) {
                 self.ws.focus(pane);

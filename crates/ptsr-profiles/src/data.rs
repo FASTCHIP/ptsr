@@ -307,8 +307,21 @@ impl SessionFields {
         }
         check_host(&self.host, self.port)?;
         check_username(&self.username, false)?;
+        if let Some(route) = self.rdp_options.rd_gateway
+            && (self.protocol != ProtocolKey::Rdp || !route.is_complete())
+        {
+            return Err(Error::InvalidInput("RD Gateway route"));
+        }
         // Reject instead of silently rewriting: a stored file is already normalized.
         check_tags(&self.tags)
+    }
+
+    pub fn same_destination(&self, other: &Self) -> bool {
+        self.protocol == other.protocol
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.rdp_options.rd_gateway == other.rdp_options.rd_gateway
     }
 
     pub fn matches(&self, protocol: Protocol, host: &str, port: u16, username: &str) -> bool {

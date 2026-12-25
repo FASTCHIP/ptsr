@@ -123,7 +123,10 @@ impl Tab {
 
     pub(super) fn reset_finished_desktop(&mut self) {
         if let Content::Desktop(view) = &mut self.content {
+            // Keep only the release barrier, never the old session's capture.
+            let holds = view.key_holds();
             view.reset_after_session();
+            view.suppress_foreign_holds(&holds);
         }
     }
 }

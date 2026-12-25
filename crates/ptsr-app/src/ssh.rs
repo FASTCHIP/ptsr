@@ -766,7 +766,7 @@ async fn file_operation(
         FileOp::ForgetText(_) => unreachable!("handled without network"),
         FileOp::List { request, path } => {
             let listing = channel
-                .read_dir(path)
+                .read_listing(path, *request)
                 .await
                 .map_err(|e| from_ssh(lane, e))?;
             let entries = listing
@@ -899,6 +899,36 @@ async fn file_operation(
                     lane.text("Получено", "Downloaded"),
                     lane.text("байт", "bytes")
                 ),
+            })
+        }
+        FileOp::DeleteSelection(selection) => {
+            let report = channel
+                .remove_selection(selection)
+                .await
+                .map_err(|e| from_ssh(lane, e))?;
+            let message = if let Some(path) = report.stopped_at {
+                format!(
+                    "{}: {}/{} · {}: {path}",
+                    lane.text(
+                        "Удаление остановлено. Подтверждено",
+                        "Deletion stopped. Confirmed"
+                    ),
+                    report.removed,
+                    report.planned,
+                    lane.text("Проверьте на сервере", "Verify on the server")
+                )
+            } else {
+                format!(
+                    "{}: {}",
+                    lane.text("Удалено объектов", "Items deleted"),
+                    report.removed
+                )
+            };
+            Ok(Event::RemovalFinished {
+                pane,
+                root: selection.root.clone(),
+                listing: selection.listing,
+                message,
             })
         }
         FileOp::Delete { dir, name, is_dir } => {
@@ -1767,7 +1797,7 @@ async fn terminal_loop(
                  lane.publish(Event::Mux{pane:lane.id,epoch,reply:ptsr_model::mux::Reply::Error(lane.text("Фоновый терминал занят","Background terminal busy"))}).await?;
              }
          },
-         None=>break,Some(Op::Rdp(_)|Op::RdpResize{..})=>bail!("Incorrect input type"),Some(Op::Input(bytes))=>for part in bytes.chunks(64*1024){tokio::select!{biased;_=cancelled(&mut stop)=>return Ok(None),out=pty.write(part)=>out.map_err(|e|from_ssh(lane,e))?}},
+         None=>break,Some(Op::Rdp(_)|Op::RdpResize{..}|Op::RdpLayout(_))=>bail!("Incorrect input type"),Some(Op::Input(bytes))=>for part in bytes.chunks(64*1024){tokio::select!{biased;_=cancelled(&mut stop)=>return Ok(None),out=pty.write(part)=>out.map_err(|e|from_ssh(lane,e))?}},
          Some(Op::Resize(size))=>{
              pty.resize(net_size(size)).await.map_err(|e|from_ssh(lane,e))?;
              input.size = size;

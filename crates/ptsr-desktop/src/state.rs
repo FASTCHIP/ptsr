@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) enum RdpOnce {
+    Peripheral(ptsr_model::rdp::peripheral::Descriptor),
     Audio {
         playback: bool,
         capture: bool,
@@ -90,7 +91,13 @@ pub(crate) struct Sftp {
     pub message: String,
     /// (directory, optional basename); no selection means upload to the root view.
     pub selection: Option<(String, Option<String>)>,
+    /// Absolute paths are local to this pane. A name alone is not a tree identity.
+    pub marked: std::collections::BTreeSet<String>,
+    pub anchor: Option<String>,
+    pub listing: Option<u64>,
+    pub removing: Option<u64>,
     pub branches: std::collections::BTreeMap<String, Vec<Entry>>,
+    pub branch_listings: std::collections::BTreeMap<String, u64>,
     pub branch_pending: Option<(u64, String, Instant)>,
     /// Result of the last comparison of the remote folder with the local one.
     /// It describes the folder it compared, so navigating away drops it.
@@ -538,6 +545,25 @@ pub(crate) enum Challenge {
         port: u16,
         fingerprint: String,
     },
+    GatewayTrust {
+        pane: PaneId,
+        request: u64,
+        host: String,
+        port: u16,
+        fingerprint: String,
+        name_mismatch: Option<bool>,
+    },
+    GatewayPassword {
+        pane: PaneId,
+        request: u64,
+        label: String,
+    },
+    GatewayLogin {
+        pane: PaneId,
+        request: u64,
+        host: String,
+        port: u16,
+    },
     Password {
         pane: PaneId,
         label: String,
@@ -546,9 +572,12 @@ pub(crate) enum Challenge {
 impl Challenge {
     pub fn pane(&self) -> PaneId {
         match self {
-            Self::Jump { pane, .. } | Self::Trust { pane, .. } | Self::Password { pane, .. } => {
-                *pane
-            }
+            Self::Jump { pane, .. }
+            | Self::Trust { pane, .. }
+            | Self::GatewayLogin { pane, .. }
+            | Self::GatewayPassword { pane, .. }
+            | Self::GatewayTrust { pane, .. }
+            | Self::Password { pane, .. } => *pane,
         }
     }
 }
@@ -587,12 +616,15 @@ pub(crate) struct Workspace {
     pub editors: Vec<crate::editor::Editor>,
     pub exchange: crate::exchange::Exchange,
     pub snapshot: Snapshot,
+    pub peripheral_offers: ptsr_model::rdp::peripheral::Offers,
     pub book_epoch: u64,
     pub ready: bool,
     pub offline: bool,
     pub tabs: Vec<Tab>,
     pub groups: Vec<Group>,
     pub active: Option<PaneId>,
+    // The next desktop may not exist when the previous one loses capture.
+    rdp_holds: crate::rdp_view::RdpKeyHolds,
     pub selected: Option<String>,
     /// Ordered multi-row selection for the sidebar (Ctrl/Shift click). `selected`
     /// stays the active row so every single-row action keeps working.
@@ -662,12 +694,14 @@ impl Workspace {
             editors: Vec::new(),
             exchange: crate::exchange::Exchange::default(),
             snapshot: Snapshot::default(),
+            peripheral_offers: ptsr_model::rdp::peripheral::Offers::default(),
             book_epoch: 0,
             ready: false,
             offline: false,
             tabs: vec![],
             groups: vec![],
             active: None,
+            rdp_holds: Default::default(),
             selected: None,
             selection: selection::Selection::default(),
             recent: vec![],
@@ -804,6 +838,9 @@ impl Workspace {
         let auth = match &command {
             Command::AnswerJump { pane, .. }
             | Command::AnswerTrust { pane, .. }
+            | Command::AnswerGatewayLogin { pane, .. }
+            | Command::AnswerGatewayPassword { pane, .. }
+            | Command::AnswerGatewayTrust { pane, .. }
             | Command::AnswerPassword { pane, .. }
             | Command::AnswerInteractive { pane, .. }
             | Command::AnswerKeyFile { pane, .. } => Some(*pane),
@@ -838,6 +875,7 @@ impl Workspace {
         } = &command
         {
             self.revoke_login_print(*pane);
+            self.revoke_peripheral_login(*pane);
             self.stop_rdp_login_audio(*pane);
             #[cfg(test)]
             if let Some(probe) = self.before_audio_cancel_send.take() {
@@ -856,7 +894,22 @@ impl Workspace {
         {
             view.cancel_delivery(text);
         }
-        match self.tx.send(command) {
+        // Bind both graphical operations to the window's screen, never to
+        // whichever screen the worker happens to have when the FIFO is read.
+        let sent = match &command {
+            Command::RdpInput { pane, .. }
+            | Command::RdpResize { pane, .. }
+            | Command::RdpDisplay { pane, .. }
+            | Command::RdpLayout { pane, .. } => {
+                let screen = self.tab(*pane).and_then(|tab| match &tab.content {
+                    Content::Desktop(view) => view.input_binding(),
+                    _ => None,
+                });
+                self.tx.send_attached(command, screen)
+            }
+            _ => self.tx.send(command),
+        };
+        match sent {
             Ok(()) => {
                 if let Some((pane, text)) = stop
                     && let Some(tab) = self.tab_mut(pane)
@@ -944,6 +997,7 @@ impl Workspace {
         false
     }
     fn cancel_consumed_answer(&mut self, pane: PaneId) {
+        self.revoke_peripheral_login(pane);
         // The dialog consumed its answer; the mailbox reserves capacity for Close.
         self.revoke_login_print(pane);
         self.stop_rdp_login_audio(pane);
@@ -1131,6 +1185,37 @@ impl Workspace {
     fn open_with_mode(&mut self, profile: Option<ProfileMeta>, login: SshLogin) {
         self.open_session(profile, login, None);
     }
+    pub fn confirm_peripheral_once(
+        &mut self,
+        target: ProfileMeta,
+        descriptor: ptsr_model::rdp::peripheral::Descriptor,
+    ) {
+        if !self.peripheral_offers.offers(&descriptor) {
+            self.notice = self
+                .snapshot
+                .settings
+                .language
+                .text(
+                    "Устройство недоступно. Подключение отменено.",
+                    "Device unavailable. Connection cancelled.",
+                )
+                .into();
+            return;
+        }
+        self.confirm_rdp_once(target, RdpOnce::Peripheral(descriptor));
+    }
+    pub fn refresh_peripheral_offers(&mut self) {
+        self.send(Command::QueryPeripheralOffers { request: 0 });
+    }
+    fn revoke_peripheral_login(&self, pane: PaneId) {
+        if let Some(tab) = self.tab(pane)
+            && tab.can_authenticate()
+            && let Content::Desktop(view) = &tab.content
+            && let Some(device) = &view.device
+        {
+            device.finish();
+        }
+    }
     pub fn confirm_rdp_once(&mut self, target: ProfileMeta, once: RdpOnce) {
         if self.offline || target.protocol != Protocol::Rdp || self.profile() != Some(&target) {
             self.notice = self
@@ -1181,11 +1266,68 @@ impl Workspace {
                     term.mouse.deactivate();
                 }
                 self.release_rdp(previous);
+                self.quarantine_rdp_keys(previous);
+            }
+            // Home or a terminal may have acquired a physical hold while
+            // this desktop was hidden. Do not synthesize a remote down.
+            if self.local_input_origin()
+                && let Some(id) = next
+                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                && let Content::Desktop(view) = &mut tab.content
+            {
+                view.suppress_foreign_holds(&self.rdp_holds);
             }
             self.active = next;
             self.layout_dirty = true;
         }
     }
+    // Include hidden desktops: focus may pass through a non-RDP tab first.
+    fn quarantine_rdp_keys(&mut self, pane: PaneId) {
+        let Some(Content::Desktop(source)) = self.tab(pane).map(|tab| &tab.content) else {
+            return;
+        };
+        self.rdp_holds = source.key_holds();
+        for tab in &mut self.tabs {
+            if tab.id != pane
+                && let Content::Desktop(view) = &mut tab.content
+            {
+                view.suppress_foreign_holds(&self.rdp_holds);
+            }
+        }
+    }
+    fn local_input_origin(&self) -> bool {
+        !matches!(
+            self.active_tab().map(|tab| &tab.content),
+            Some(Content::Desktop(_))
+        )
+    }
+    pub fn observe_inactive_rdp_releases(&mut self, ui: &eframe::egui::Ui) {
+        self.rdp_holds
+            .observe_releases(ui, self.local_input_origin());
+        for tab in &mut self.tabs {
+            let Content::Desktop(view) = &mut tab.content else {
+                continue;
+            };
+            if Some(tab.id) != self.active {
+                view.observe_rdp_releases(ui);
+            } else if matches!(
+                tab.stage,
+                Stage::Closed | Stage::Failed | Stage::Authenticating
+            ) {
+                // No live image owns a press here. Remember the release barrier
+                // on the source before tab selection or a manual retry can take
+                // its snapshot. Hidden desktops must never acquire a new hold.
+                view.observe_waiting_keys(ui, true);
+            }
+        }
+    }
+
+    fn new_rdp_desktop(&self) -> crate::rdp_view::Desktop {
+        let mut desktop = crate::rdp_view::Desktop::default();
+        desktop.suppress_foreign_holds(&self.rdp_holds);
+        desktop
+    }
+
     pub fn release_rdp(&mut self, pane: PaneId) {
         if let Some(tab) = self.tab_mut(pane)
             && let Content::Desktop(view) = &mut tab.content
@@ -1227,6 +1369,27 @@ impl Workspace {
             width,
             height,
         })
+    }
+    /// Ask a live session for a complete monitor topology through the same
+    /// screen-bound queue path as input.
+    pub fn send_rdp_layout(
+        &mut self,
+        pane: PaneId,
+        selection: ptsr_model::rdp::LayoutSelection,
+    ) -> bool {
+        let Some(screen) = self.tab(pane).and_then(|tab| {
+            if tab.protocol == Some(Protocol::Rdp)
+                && tab.stage == Stage::Connected
+                && let Content::Desktop(view) = &tab.content
+            {
+                view.screen_id()
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
+        self.send(selection.command(pane, screen))
     }
     pub fn reconnect_rdp(&mut self, pane: PaneId) {
         self.retry_rdp(pane, None);
@@ -1280,6 +1443,9 @@ impl Workspace {
         if view.print.is_some() {
             return;
         }
+        if let Some(device) = &view.device {
+            device.finish();
+        }
         // Manual retries may tighten the pane policy, never relax it.
         let mode = (approved.is_some() || view.no_drive_or_text).then_some(RdpOnce::NoDriveOrText);
         let Some(replacement) = self.queue_tab(Some(&profile), SshLogin::Standard, mode) else {
@@ -1290,6 +1456,12 @@ impl Workspace {
         let fresh = replacement.id;
         self.set_active(Some(fresh));
         let previous = std::mem::replace(&mut self.tabs[index], replacement);
+        // The replacement wasn't in tabs during set_active's quarantine.
+        if let (Content::Desktop(old), Content::Desktop(new)) =
+            (&previous.content, &mut self.tabs[index].content)
+        {
+            new.suppress_foreign_holds(&old.key_holds());
+        }
         self.retire_tab(previous);
         self.track_session(fresh, &profile);
         let group = &mut self.groups[group_index];
@@ -1333,6 +1505,7 @@ impl Workspace {
     }
     pub fn cancel_rdp_login(&mut self, pane: PaneId) {
         self.revoke_login_print(pane);
+        self.revoke_peripheral_login(pane);
         if let Some(tab) = self
             .tab_mut(pane)
             .filter(|tab| tab.protocol == Some(Protocol::Rdp) && tab.can_authenticate())
@@ -1377,7 +1550,9 @@ impl Workspace {
         let mut audio_choice = None;
         let mut tone = None;
         let mut reader_requested = std::sync::Weak::new();
-        let no_drive_or_text = matches!(once, Some(RdpOnce::NoDriveOrText));
+        let mut device = None;
+        let no_drive_or_text =
+            matches!(once, Some(RdpOnce::NoDriveOrText | RdpOnce::Peripheral(_)));
         let command = if let Some(once) = once {
             let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
             match once {
@@ -1405,6 +1580,18 @@ impl Workspace {
                     cols,
                     rows,
                 },
+                RdpOnce::Peripheral(descriptor) => {
+                    let (control, permit) = descriptor.allow_once();
+                    device = Some(control);
+                    Command::ConnectPeripheralOnce {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        descriptor,
+                        permit,
+                    }
+                }
                 RdpOnce::Reader => {
                     let requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     reader_requested = std::sync::Arc::downgrade(&requested);
@@ -1483,7 +1670,7 @@ impl Workspace {
             protocol: profile.map(|p| p.protocol),
             message: String::new(),
             content: if profile.is_some_and(|p| p.protocol == Protocol::Rdp) {
-                let mut desktop = crate::rdp_view::Desktop::default();
+                let mut desktop = self.new_rdp_desktop();
                 desktop.print = print;
                 desktop.sound = sound;
                 desktop.output_audio = output;
@@ -1492,6 +1679,7 @@ impl Workspace {
                 desktop.tone = tone;
                 desktop.no_drive_or_text = no_drive_or_text;
                 desktop.reader_requested = reader_requested;
+                desktop.device = device;
                 Content::Desktop(Box::new(desktop))
             } else {
                 Content::Terminal(Box::new(crate::vt::Terminal::new(
@@ -1547,6 +1735,9 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == pane) else {
             return;
         };
+        if self.active == Some(pane) {
+            self.quarantine_rdp_keys(pane);
+        }
         let tab = self.tabs.remove(index);
         self.retire_tab(tab);
         let mut fallback = None;

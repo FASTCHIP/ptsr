@@ -8,6 +8,7 @@ mod mux;
 #[cfg(test)]
 mod mux_tests;
 mod pane_ui;
+mod peripherals;
 #[cfg(test)]
 mod print_tests;
 pub mod rdp_delivery;
@@ -62,6 +63,19 @@ impl CommandSink {
     pub(crate) fn send(&self, command: Command) -> Result<(), SubmitError> {
         match self {
             Self::Controller(tx) => tx.send(command),
+            Self::Standalone(tx) => tx.send(command).map_err(|_| SubmitError::Disconnected),
+        }
+    }
+
+    /// Graphical input from the window carries the screen it was formed for;
+    /// a standalone test sink has no controller generation to bind.
+    pub(crate) fn send_attached(
+        &self,
+        command: Command,
+        screen: Option<ptsr_model::command_queue::DisplayBinding>,
+    ) -> Result<(), SubmitError> {
+        match self {
+            Self::Controller(tx) => tx.send_framed(command, screen),
             Self::Standalone(tx) => tx.send(command).map_err(|_| SubmitError::Disconnected),
         }
     }
@@ -322,7 +336,18 @@ impl PtsrApp {
     /// Render a frame into an egui root UI (also usable by renderer-independent tests).
     pub fn show(&mut self, ui: &mut Ui) {
         self.ws.poll();
+        // Check withdrawal on background panes too, even without reader requests.
+        for tab in &self.ws.tabs {
+            if let crate::state::Content::Desktop(view) = &tab.content
+                && let Some(control) = &view.device
+            {
+                control.snapshot();
+            }
+        }
         self.poll_audio_devices(ui.ctx());
+        // Hidden and finished panes won't run rdp_area. A focused key-up can still
+        // retire a hold from their previous capture, never send a command.
+        self.ws.observe_inactive_rdp_releases(ui);
         // A discarded layout may have painted a tab that this pass hides.
         if ui.ctx().current_pass_index() > 0 {
             let frame = ui.ctx().cumulative_frame_nr();
@@ -379,8 +404,12 @@ impl PtsrApp {
         ui.ctx().set_style_of(theme, style.clone());
         ui.set_style(style);
         if self.lock_screen(ui, lang) {
+            let active = self.ws.active;
             for tab in &mut self.ws.tabs {
                 if let crate::state::Content::Desktop(view) = &mut tab.content {
+                    if Some(tab.id) == active {
+                        view.observe_blocked_keys(ui);
+                    }
                     view.delivery = None;
                 }
             }
@@ -545,6 +574,9 @@ impl PtsrApp {
             content.set_clip_rect(work.intersect(ui.clip_rect()));
             self.tabs(&mut content, &settings, p);
             if self.ws.active != previous {
+                // The old owner won't paint. Retire this frame's physical ups
+                // after the switch copied its holds, without sending a second up.
+                self.ws.observe_inactive_rdp_releases(ui);
                 self.focus_terminal = true;
                 self.sync_files();
                 ui.ctx().request_repaint();
@@ -843,12 +875,23 @@ impl PtsrApp {
                     }
                 });
         });
+        // A direct command even at 650x420 / 150%: keep the icon and the
+        // accessible name when a long caption would hide the session tools.
+        let room = ui.available_width();
+        let label_accounts = if compact {
+            room >= 445.
+        } else if wide {
+            room >= 990.
+        } else {
+            room >= 685.
+        };
         if ui
             .add_enabled(can_edit, Icon::New.button(t("Новая сессия", "New session")))
             .clicked()
         {
             self.new_profile();
         }
+        self.accounts_button(ui, lang, can_edit, false, label_accounts);
         if !wide {
             self.settings_button(ui, lang, can_edit);
         }
@@ -882,6 +925,29 @@ impl PtsrApp {
                 self.settings_button(ui, lang, can_edit);
                 self.security_button(ui, lang, can_edit, false);
             });
+        }
+    }
+    fn accounts_button(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        can_edit: bool,
+        menu: bool,
+        caption: bool,
+    ) {
+        let title = lang.text("Учётные записи", "Accounts");
+        let button = ui.add_enabled(
+            can_edit,
+            Icon::Accounts.button(if caption { title } else { "" }),
+        );
+        ui.ctx()
+            .accesskit_node_builder(button.id, |node| node.set_label(title));
+        if button.on_hover_text(title).clicked() {
+            if menu {
+                ui.close();
+            }
+            self.account_query.clear();
+            self.dialog = Some(Dialog::Accounts);
         }
     }
     fn settings_button(&mut self, ui: &mut Ui, lang: Language, can_edit: bool) {
@@ -967,17 +1033,7 @@ impl PtsrApp {
                 ui.close();
                 self.ws.exchange.open(crate::exchange::Direction::Export);
             }
-            if ui
-                .add_enabled(
-                    can_edit,
-                    Icon::Accounts.button(t("Учётные записи", "Accounts")),
-                )
-                .clicked()
-            {
-                ui.close();
-                self.account_query.clear();
-                self.dialog = Some(Dialog::Accounts);
-            }
+            self.accounts_button(ui, lang, can_edit, true, true);
         });
         if compact {
             Self::submenu(ui, t("Сеанс", "Session"), |ui| {
@@ -1114,6 +1170,22 @@ impl PtsrApp {
                 selected: [self.audio_scan.is_none().then_some(0); 2],
                 playback: false,
                 capture: false,
+            });
+        }
+        if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    !self.ws.offline,
+                    raised(t("RDP: периферия…", "RDP: peripherals…")),
+                )
+                .clicked()
+        {
+            ui.close();
+            let profile = target.clone();
+            self.ws.refresh_peripheral_offers();
+            self.dialog = Some(Dialog::Peripheral {
+                profile,
+                selected: None,
             });
         }
         if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
@@ -1944,6 +2016,8 @@ mod contrast_tests;
 mod icon_tests;
 #[cfg(test)]
 mod nla_tests;
+#[cfg(test)]
+mod p7_display;
 #[cfg(test)]
 mod rdp_pins_tests;
 #[cfg(test)]

@@ -4,6 +4,9 @@ use eframe::egui::{Color32, FullOutput, Pos2, RawInput, Rect, Shape};
 use ptsr_model::{EditorEncoding, Entry, Snapshot};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+#[path = "ux_checks.rs"]
+mod ux_checks;
+
 pub(super) fn fixture() -> (PtsrApp, Sender<Event>, Receiver<Command>) {
     let (tx, command_rx) = channel();
     let (event_tx, rx) = channel();
@@ -3606,6 +3609,7 @@ fn drop126_rows(app: &mut PtsrApp, pane: PaneId) {
     tree.entries = vec![row("box", true), row("cover.bin", false)];
     tree.branches
         .insert("/test/box".into(), vec![row("child.bin", false)]);
+    tree.branch_listings.insert("/test/box".into(), 318);
     tree.selection = Some(("/test/box".into(), None));
 }
 #[test]
@@ -4041,19 +4045,30 @@ fn sftp_delete_asks_for_confirmation_and_cancel_sends_no_command() {
     secondary_click_at(&mut app, &ctx, 0.35, row);
     let menu = frame(&mut app, &ctx, 0.38, vec![]);
     click_at(&mut app, &ctx, 0.4, label(&menu, "Удалить…"));
-    let Some(Dialog::DeleteRemote {
+    let Some(Dialog::RemoveSelection {
         pane: dialog_pane,
-        dir,
-        name,
-        is_dir,
+        selection,
     }) = app.dialog.as_ref()
     else {
         panic!("delete button must open the confirmation")
     };
     assert_eq!(
-        (*dialog_pane, dir.as_str(), name.as_str(), *is_dir),
-        (pane, "/srv", "readme.txt", false)
+        (*dialog_pane, selection.listing, selection.root.as_str()),
+        (pane, request, "/srv")
     );
+    let [target] = selection.targets.as_slice() else {
+        panic!("expected one file")
+    };
+    assert_eq!(
+        (
+            target.parent.as_str(),
+            target.entry.name.as_str(),
+            target.entry.is_dir,
+            target.entry.size
+        ),
+        ("/srv", "readme.txt", false, Some(3))
+    );
+    let expected = selection.clone();
     // The button only asks: nothing may leave the client before confirmation.
     while let Ok(command) = commands.try_recv() {
         assert!(
@@ -4089,19 +4104,27 @@ fn sftp_delete_asks_for_confirmation_and_cancel_sends_no_command() {
             modifiers: egui::Modifiers::NONE,
         }],
     );
-    assert!(matches!(app.dialog, Some(Dialog::DeleteRemote { .. })));
+    assert!(
+        matches!(&app.dialog, Some(Dialog::RemoveSelection { pane: p, selection }) if *p == pane && *selection == expected)
+    );
     let asked = frame(&mut app, &ctx, 0.9, vec![]);
     let delete = label(&asked, "Удалить");
     click_at(&mut app, &ctx, 1.0, delete);
     let mut deletes = vec![];
     while let Ok(command) = commands.try_recv() {
         match command {
-            Command::Delete {
-                pane,
-                dir,
-                name,
-                is_dir,
-            } => deletes.push((pane, dir, name, is_dir)),
+            Command::DeleteSelection { pane, selection } => {
+                assert_eq!(selection, expected);
+                let [target] = selection.targets.as_slice() else {
+                    panic!("expected one file")
+                };
+                deletes.push((
+                    pane,
+                    target.parent.clone(),
+                    target.entry.name.clone(),
+                    target.entry.is_dir,
+                ));
+            }
             Command::Resize { .. } => {}
             other => panic!("unexpected command {other:?}"),
         }
@@ -4118,11 +4141,22 @@ fn sftp_delete_confirmation_is_disabled_without_a_live_session() {
     let (mut app, _events, commands) = fixture();
     let ctx = egui::Context::default();
     frame(&mut app, &ctx, 0.0, vec![]);
-    app.dialog = Some(Dialog::DeleteRemote {
+    app.dialog = Some(Dialog::RemoveSelection {
         pane: 7,
-        dir: "/srv".into(),
-        name: "readme.txt".into(),
-        is_dir: false,
+        selection: ptsr_model::RemovalSelection {
+            root: "/srv".into(),
+            listing: 9,
+            targets: vec![ptsr_model::RemovalTarget {
+                parent: "/srv".into(),
+                parent_listing: 9,
+                entry: Entry {
+                    name: "readme.txt".into(),
+                    size: Some(3),
+                    mode: None,
+                    is_dir: false,
+                },
+            }],
+        },
     });
     frame(&mut app, &ctx, 0.1, vec![]);
     let shown = frame(&mut app, &ctx, 0.15, vec![]);
@@ -5556,6 +5590,7 @@ fn pending_branch_left_only_cancels_its_own_row() {
     tree.entries = vec![folder("a")];
     tree.branches
         .insert("/test/a".into(), vec![folder("b"), folder("bb")]);
+    tree.branch_listings.insert("/test/a".into(), 318);
     let listing = frame(&mut app, &ctx, 0.1, vec![]);
     click_at(&mut app, &ctx, 0.2, label(&listing, "▱ b"));
     frame(&mut app, &ctx, 0.3, plain_key(Key::ArrowRight));
@@ -5608,6 +5643,8 @@ fn left_on_folded_remote_folder_selects_parent_without_listing() {
     tree.entries = vec![folder("a")];
     tree.branches.insert("/test/a".into(), vec![folder("b")]);
     tree.branches.insert("/test/a/b".into(), vec![folder("c")]);
+    tree.branch_listings.insert("/test/a".into(), 318);
+    tree.branch_listings.insert("/test/a/b".into(), 319);
     let listing = frame(&mut app, &ctx, 0.1, vec![]);
     click_at(&mut app, &ctx, 0.2, label(&listing, "▱ b"));
     assert_eq!(
@@ -5617,6 +5654,8 @@ fn left_on_folded_remote_folder_selects_parent_without_listing() {
     left_press(&mut app, &ctx, 0.3);
     let tree = &app.ws.tab(pane).unwrap().sftp;
     assert!(!tree.branches.contains_key("/test/a/b"));
+    assert!(!tree.branch_listings.contains_key("/test/a/b"));
+    assert_eq!(tree.branch_listings.get("/test/a"), Some(&318));
     assert!(tree.branches.contains_key("/test/a"));
     left_press(&mut app, &ctx, 0.4);
     let tree = &app.ws.tab(pane).unwrap().sftp;
@@ -5624,6 +5663,7 @@ fn left_on_folded_remote_folder_selects_parent_without_listing() {
     assert!(tree.branches.contains_key("/test/a"));
     left_press(&mut app, &ctx, 0.5);
     assert!(app.ws.tab(pane).unwrap().sftp.branches.is_empty());
+    assert!(app.ws.tab(pane).unwrap().sftp.branch_listings.is_empty());
     assert!(
         !commands
             .try_iter()
@@ -7626,6 +7666,7 @@ fn sftp_size_column_menu_uses_the_nested_row_not_the_selected_twin() {
         file.clone(),
     ];
     tree.branches.insert("/test/sub".into(), vec![file]);
+    tree.branch_listings.insert("/test/sub".into(), 318);
     tree.selection = Some(("/test".into(), Some("same.txt".into())));
     let view = frame(&mut app, &ctx, 0.1, vec![]);
     let mut sizes: Vec<_> = inspect(&view)
@@ -7650,7 +7691,7 @@ fn sftp_size_column_menu_uses_the_nested_row_not_the_selected_twin() {
     click_at(&mut app, &ctx, 0.7, label(&ask, "Удалить"));
     let sent: Vec<_> = commands.try_iter().collect();
     assert!(
-        matches!(sent.as_slice(), [Command::Delete {pane:p,dir,name,is_dir:false}] if *p==pane && dir=="/test/sub" && name=="same.txt")
+        matches!(sent.as_slice(), [Command::DeleteSelection {pane:p,selection}] if *p==pane && selection.root=="/test" && Some(selection.listing)==app.ws.tab(pane).unwrap().sftp.listing && matches!(selection.targets.as_slice(), [row] if row.parent=="/test/sub" && row.parent_listing==318 && row.entry.name=="same.txt" && !row.entry.is_dir && row.entry.size==Some(5)))
     );
 }
 

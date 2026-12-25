@@ -6,7 +6,7 @@ use crate::{
 
 // A resize or a Snapshot can move a control between press and release.
 // Use the actual release, not a later movement in the same frame.
-fn security_clicked(button: &egui::Response) -> bool {
+pub(super) fn security_clicked(button: &egui::Response) -> bool {
     if !button.clicked_by(egui::PointerButton::Primary) {
         return button.clicked(); // Keyboard or accessibility action.
     }
@@ -130,6 +130,7 @@ impl PtsrApp {
             Dialog::Accounts => "account-book-manager",
             Dialog::WindowLock(_) => "window-lock-settings",
             Dialog::ChoosePrinter { .. } => "print-queue-picker",
+            Dialog::Peripheral { .. } => "rdp-peripheral-consent",
             _ => "ptsr-dialog",
         };
         let result = egui::Modal::new(egui::Id::new(modal_id)).show(ctx, |ui| {
@@ -394,6 +395,19 @@ impl PtsrApp {
                     if ui.button(t("Подключиться без доступа", "Connect without sharing")).clicked() {
                         DialogAction::ConnectOnce
                     } else { DialogAction::Stay }
+                }
+                Dialog::Peripheral { profile, selected } => {
+                    if super::peripherals::consent(
+                        ui,
+                        lang,
+                        profile,
+                        &self.ws.peripheral_offers,
+                        selected,
+                    ) {
+                        DialogAction::ConnectOnce
+                    } else {
+                        DialogAction::Stay
+                    }
                 }
                 Dialog::ReaderOnce(profile) => {
                     ui.heading(t("Проверка считывателя RDP", "RDP reader check"));
@@ -666,48 +680,46 @@ impl PtsrApp {
                         DialogAction::Stay
                     }
                 }
-                Dialog::DeleteRemote {
-                    pane,
-                    dir,
-                    name,
-                    is_dir,
-                } => {
-                    ui.heading(if *is_dir {
-                        t("Удалить пустую папку?", "Delete the empty folder?")
+                Dialog::RemoveSelection { pane, selection } => {
+                    let connected = self.ws.tab(*pane).filter(|tab| tab.connected_ssh());
+                    let live = self.ws.active == Some(*pane)
+                        && connected.is_some_and(|tab| tab.sftp.selection_live(selection));
+                    let folders = selection.targets.iter().filter(|target| target.entry.is_dir).count();
+                    ui.set_max_width((ctx.content_rect().width() - 48.).clamp(350., 490.));
+                    let single_file = selection.targets.len() == 1 && folders == 0;
+                    if single_file {
+                        ui.heading(t("Удалить файл с сервера?", "Delete the file on the server?"));
                     } else {
-                        t("Удалить файл с сервера?", "Delete the file on the server?")
+                        ui.heading(t("Удаление с сервера", "Delete from server"));
+                        ui.label(format!("{}: {} · {}: {}",t("Выбрано", "Selected"),selection.targets.len(),t("Папок", "Folders"),folders));
+                    }
+                    ScrollArea::vertical().id_salt(("remove-rows", *pane, selection.listing)).min_scrolled_height(28.).max_height((ctx.content_rect().height()-190.).clamp(28.,215.)).show(ui, |ui| {
+                        for target in &selection.targets {
+                            let full = super::sidebar::remote_join(&target.parent, &target.entry.name);
+                            let path = if target.entry.is_dir {format!("{full}/")} else {full};
+                            ui.add(egui::Label::new(RichText::new(path).monospace()).wrap());
+                        }
                     });
-                    ui.label(
-                        RichText::new(super::sidebar::remote_join(dir, name)).monospace(),
-                    );
-                    ui.small(t(
-                        "Удаляется один выбранный объект. Папка — только если она пуста; вложенные файлы не затрагиваются.",
-                        "Only the selected entry is deleted. A folder only when it is empty; nested files are untouched.",
-                    ));
-                    warning(
-                        ui,
-                        t(
-                            "Восстановить удалённое в PTSR нельзя.",
-                            "PTSR cannot restore a deleted entry.",
-                        ),
-                    );
-                    let live = self.ws.tab(*pane).is_some_and(Tab::connected_ssh);
-                    if !live {
+                    let action = if single_file {
+                        warning(ui, t("Восстановить удалённое в PTSR нельзя.", "PTSR cannot restore a deleted entry."));
+                        t("Удалить", "Delete")
+                    } else if folders > 0 {
+                        warning(ui, t("Папки и всё их содержимое будут удалены безвозвратно. Ссылки удаляются без перехода по ним.", "Folders and all their contents will be permanently deleted. Links are removed, not followed."));
+                        t("Удалить с содержимым", "Delete with contents")
+                    } else {
+                        warning(ui, t("Файлы будут удалены безвозвратно.", "Files will be permanently deleted."));
+                        t("Удалить выбранное", "Delete selected")
+                    };
+                    if connected.is_none() {
                         warning(ui, t("Сессия больше не подключена.", "The session is no longer connected."));
                     }
-                    if ui
-                        .add_enabled(live, Button::new(t("Удалить", "Delete")))
-                        .clicked()
-                    {
-                        DialogAction::Send(Command::Delete {
-                            pane: *pane,
-                            dir: dir.clone(),
-                            name: name.clone(),
-                            is_dir: *is_dir,
-                        })
-                    } else {
-                        DialogAction::Stay
+                    if !live {
+                        warning(ui, t("Список или сеанс изменился. Выберите объекты заново.", "Listing or session changed. Select again."));
                     }
+                    let confirm = ui.add_enabled(live, Button::new(action));
+                    if live && security_clicked(&confirm) {
+                        DialogAction::Send(Command::DeleteSelection {pane: *pane,selection: selection.clone()})
+                    } else {DialogAction::Stay}
                 }
                 Dialog::Mode {
                     pane,
@@ -1011,14 +1023,14 @@ impl PtsrApp {
                 ui.button(dismiss)
             };
             // A centered modal may start a resize frame with the old height.
-            if matches!(dialog, Dialog::Security(_))
+            if matches!(dialog, Dialog::Security(_) | Dialog::Peripheral { .. })
                 && ctx.current_pass_index() == 0
                 && !ctx.content_rect().contains_rect(dismiss.rect)
                 && ui.min_rect().height() <= ctx.content_rect().height()
             {
-                ctx.request_discard("recenter security overview");
+                ctx.request_discard("recenter consent dialog");
             }
-            let close = if matches!(dialog, Dialog::Security(_)) {
+            let close = if matches!(dialog, Dialog::Security(_) | Dialog::Peripheral { .. }) {
                 security_clicked(&dismiss)
             } else {
                 dismiss.clicked()
@@ -1059,6 +1071,17 @@ impl PtsrApp {
                     form.confirm = None;
                 }
                 self.dialog = Some(dialog);
+            }
+            DialogAction::Send(Command::DeleteSelection { pane, selection }) => {
+                let listing = selection.listing;
+                if self.ws.send(Command::DeleteSelection { pane, selection }) {
+                    if let Some(tab) = self.ws.tab_mut(pane) {
+                        tab.sftp.removing = Some(listing);
+                        tab.sftp.message = t("Удаление…", "Deleting…").into();
+                    }
+                } else {
+                    self.dialog = Some(dialog);
+                }
             }
             DialogAction::Send(command) => {
                 let accounts = matches!(
@@ -1182,6 +1205,10 @@ impl PtsrApp {
                 Dialog::RdpRestricted(target) => self
                     .ws
                     .confirm_rdp_once(target, crate::state::RdpOnce::NoDriveOrText),
+                Dialog::Peripheral {
+                    profile,
+                    selected: Some(descriptor),
+                } => self.ws.confirm_peripheral_once(profile, descriptor),
                 Dialog::ReaderOnce(target) => self
                     .ws
                     .confirm_rdp_once(target, crate::state::RdpOnce::Reader),
@@ -2575,12 +2602,24 @@ impl PtsrApp {
             self.challenge_pane = Some(pane);
         }
         let settings = &self.ws.snapshot.settings;
-        if settings.time_login_prompts && matches!(challenge, Challenge::Password { .. }) {
+        if settings.time_login_prompts
+            && matches!(
+                challenge,
+                Challenge::Password { .. } | Challenge::GatewayPassword { .. }
+            )
+        {
             self.challenge_secret
                 .expire_idle(ctx, settings.draft_idle_minutes);
         }
         let t = |a, b| lang.text(a, b);
-        let response = egui::Modal::new(egui::Id::new(("connection-challenge",pane))).show(ctx, |ui| {
+        let modal_id = egui::Id::new(("connection-challenge", pane));
+        let modal_id = match challenge {
+            Challenge::GatewayTrust { request, .. }
+            | Challenge::GatewayLogin { request, .. }
+            | Challenge::GatewayPassword { request, .. } => modal_id.with(*request),
+            _ => modal_id,
+        };
+        let response = egui::Modal::new(modal_id).show(ctx, |ui| {
             ui.set_min_width(350.0);
             ui.small(format!("{title} · #{pane}"));
             let mut key_changed = false;
@@ -2597,7 +2636,18 @@ impl PtsrApp {
                     ui.label(format!("{}: {gateway}",t("Шлюз","Gateway")));ui.label(format!("{}: {target}",t("Назначение","Target")));
                     if let Some(fp)=fingerprint {ui.label(RichText::new(fp).monospace());ui.label(t("Сверьте отпечаток с администратором.","Verify the fingerprint with your administrator."));} else {ui.label(t("Соединение с конечным сервером ещё не открыто.","No connection to the target has been opened yet."));} true
                 }
-                Challenge::Trust { host, port, fingerprint,name_mismatch, .. } => {
+                Challenge::GatewayTrust { host, port, fingerprint, name_mismatch: None, .. } => {
+                    ui.heading(t("Маршрут через RD Gateway", "RD Gateway route"));
+                    ui.label(format!("{host}:{port}"));
+                    ui.label(RichText::new(fingerprint).monospace());
+                    ui.label(t(
+                        "Это отпечаток из профиля. Сертификат шлюза ещё не проверен. Разрешить проверку шлюза для этой попытки? Вход и доверие к цели подтверждаются отдельно.",
+                        "This is the configured pin. The gateway certificate has not been verified yet. Allow verification for this attempt? Sign-in and target trust are separate decisions.",
+                    ));
+                    true
+                }
+                Challenge::GatewayTrust { host, port, fingerprint, name_mismatch: Some(name_mismatch), .. }
+                | Challenge::Trust { host, port, fingerprint,name_mismatch, .. } => {
                     ui.heading(if rdp { t("Проверка сертификата RDP", "Verify RDP certificate") }
                         else { t("Проверка ключа сервера", "Verify server host key") });
                     ui.label(format!("{host}:{port}"));
@@ -2609,7 +2659,24 @@ impl PtsrApp {
                     ) } else { t("Сверьте отпечаток с администратором. Подтверждение ключа не выполняет вход.", "Verify the fingerprint with your administrator. Trusting it does not sign you in.") });
                     true
                 }
-                Challenge::Password { label, .. } => {
+                Challenge::GatewayLogin { host, port, .. } => {
+                    ui.heading(t("Авторизация на RD Gateway", "RD Gateway sign-in"));
+                    ui.label(format!("{host}:{port}"));
+                    ui.label(t(
+                        "Имя и отпечаток шлюза подтверждены провайдером и сверены с маршрутом. Разрешить вход на шлюз для этой попытки? Канал к цели ещё не открыт.",
+                        "The provider verified the gateway identity and the pin matches the route. Allow gateway sign-in for this attempt? The target channel is not open yet.",
+                    ));
+                    ui.label(t(
+                        "Учётные данные цели на этом шаге не запрашиваются и не передаются.",
+                        "Target credentials are not requested or sent at this step.",
+                    ));
+                    ui.label(t(
+                        "Только для входа на шлюз: согласование может использовать NTLM или Basic внутри проверенного TLS. Политика входа на целевой сервер не меняется.",
+                        "Gateway sign-in only: negotiation may use NTLM or Basic inside verified TLS. The target server sign-in policy is unchanged.",
+                    ));
+                    true
+                }
+                Challenge::GatewayPassword { label, .. } | Challenge::Password { label, .. } => {
                     ui.heading(t("Одноразовый запрос пароля", "One-time password prompt"));
                     ui.label(label);
                     if self.challenge_secret.needs_reentry() {
@@ -2642,6 +2709,8 @@ impl PtsrApp {
                     ui.button(match challenge {
                         Challenge::Jump { step:ptsr_model::JumpStep::ContinueToGateway, .. } => t("Продолжить ко второму шлюзу", "Connect to second gateway"),
                         Challenge::Jump { step:ptsr_model::JumpStep::Continue, .. } => t("Продолжить к серверу", "Continue to target"),
+                        Challenge::GatewayLogin { .. } => t("Войти на шлюз", "Sign in to gateway"),
+                        Challenge::GatewayTrust { name_mismatch: None, .. } => t("Проверить шлюз", "Verify gateway"),
                         _ => t("Доверять", "Trust"),
                     }).clicked()
                 } else {
@@ -2688,6 +2757,33 @@ impl PtsrApp {
                         pane,
                         fingerprint,
                         accept: accept && !cancel,
+                    });
+                }
+                Challenge::GatewayTrust {
+                    request,
+                    fingerprint,
+                    ..
+                } => {
+                    self.ws.send(Command::AnswerGatewayTrust {
+                        pane,
+                        request,
+                        fingerprint,
+                        accept: accept && !cancel,
+                    });
+                }
+                Challenge::GatewayLogin { request, .. } => {
+                    self.ws.send(Command::AnswerGatewayLogin {
+                        pane,
+                        request,
+                        accept: accept && !cancel,
+                    });
+                }
+                Challenge::GatewayPassword { .. } if cancel => self.ws.cancel_rdp_login(pane),
+                Challenge::GatewayPassword { request, .. } => {
+                    self.ws.send(Command::AnswerGatewayPassword {
+                        pane,
+                        request,
+                        answer: self.challenge_secret.take(),
                     });
                 }
                 Challenge::Password { .. } if cancel && rdp => self.ws.cancel_rdp_login(pane),

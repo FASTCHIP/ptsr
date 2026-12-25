@@ -36,7 +36,10 @@ def import_table(exe):
     assert result and 'kernel32.dll' in result;return sorted(result)
 
 def pkg_rows(args):
-    cmd=[sys.executable,str(args.runner),'cargo','tree','--offline','--locked','-p','ptsr-app','--target','x86_64-pc-windows-msvc','--edges','normal,build','--prefix','none','--format','{p}'];v=subprocess.run(cmd,cwd=ROOT,capture_output=True,encoding='utf-8',errors='replace',timeout=120,check=True);rows=set()
+    cmd=[sys.executable,str(args.runner),'cargo','tree','--offline','--locked','-p','ptsr-app','--target','x86_64-pc-windows-msvc','--edges','normal,build','--prefix','none','--format','{p}']
+    if args.system_audio:
+        cmd.extend(['--features', 'ptsr-app/system-audio'])
+    v=subprocess.run(cmd,cwd=ROOT,capture_output=True,encoding='utf-8',errors='replace',timeout=120,check=True);rows=set()
     for line in v.stdout.splitlines():
         m=re.match(r'^(\S+) v(\S+)',line);assert m,repr(line);n,ver=m.groups()
         if not n.startswith('ptsr-'):rows.add((n,ver))
@@ -416,6 +419,8 @@ def main():
     if not __debug__:raise SystemExit('Refusing to package with Python assertions disabled')
     parser=argparse.ArgumentParser();
     for name in ['exe','runner','cargo-home','rust-sysroot','cache','verified-ui','dest']:parser.add_argument('--'+name,type=Path,required=True)
+    parser.add_argument('--system-audio', action='store_true',
+                        help='Include the system-audio dependency graph for a build made with --features system-audio')
     parser.add_argument('--rdp-ui',type=Path);parser.add_argument('--terminal-ui',type=Path);parser.add_argument('--ssh-layout-ui',type=Path)
     parser.add_argument('--appearance-ui',type=Path);parser.add_argument('--interactive-ui',type=Path)
     a=parser.parse_args();assert sys.platform=='win32' and not a.dest.exists() and a.dest.suffix=='.zip';a.dest.parent.mkdir(parents=True,exist_ok=True)

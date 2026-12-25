@@ -18,6 +18,8 @@ use tokio::{
 };
 
 mod compare;
+mod deletion;
+pub use deletion::RemovalReport;
 mod editor;
 mod encoding;
 mod history;
@@ -387,6 +389,7 @@ enum Job {
     ),
     Download(String, PathBuf, String, TransferGate, Reply<u64>),
     DownloadFolder(String, PathBuf, TreeLimits, TransferGate, Reply<u64>),
+    RemoveSelection(deletion::Confirmed, Reply<RemovalReport>),
     Remove(String, String, bool, Reply<()>),
     Chmod(String, String, u32, u32, Reply<u32>),
     /// Create one remote directory, never an existing one.
@@ -405,6 +408,7 @@ enum Job {
 pub struct TransferSession {
     jobs: mpsc::Sender<Job>,
     max_file_bytes: u64,
+    listings: deletion::Listings,
     editor_scope: std::sync::Arc<()>,
 }
 impl TransferSession {
@@ -491,6 +495,12 @@ impl TransferSession {
                             let _ = reply.send(result);
                         }
                     }
+                    Job::RemoveSelection(confirmed, reply) => {
+                        if !reply.is_closed() {
+                            let result = sftp.remove_confirmed(confirmed, &reply).await;
+                            let _ = reply.send(result);
+                        }
+                    }
                     Job::Remove(dir, name, is_dir, reply) => {
                         if !reply.is_closed() {
                             let result = sftp.remove(&dir, &name, is_dir).await;
@@ -534,6 +544,7 @@ impl TransferSession {
         Ok(Self {
             jobs,
             max_file_bytes: limits.max_file_bytes.min(MAX_FILE_BYTES),
+            listings: deletion::Listings::default(),
             editor_scope: std::sync::Arc::new(()),
         })
     }

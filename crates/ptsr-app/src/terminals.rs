@@ -106,7 +106,7 @@ fn local_native(lane: Lane, size: TerminalSize, mut ops: mpsc::Receiver<Op>) -> 
                             bail!("Terminal input disconnected")
                         }
                     },
-                    Ok(Op::Rdp(_) | Op::RdpResize { .. } | Op::Mux(..)) => {
+                    Ok(Op::Rdp(_) | Op::RdpResize { .. } | Op::RdpLayout(_) | Op::Mux(..)) => {
                         bail!("Incorrect input type")
                     }
                     Ok(Op::Resize(s)) => pty.resize(s)?,
@@ -145,7 +145,7 @@ pub(crate) async fn telnet(
     let mut stop = lane.stop.clone();
     let mut tel = tokio::select! {biased;_=cancelled(&mut stop)=>return Ok(String::new()),v=TelnetSession::connect(&p.host,p.port,size)=>v?};
     lane.connected().await?;
-    let exit:Result<()>=async{loop{tokio::select!{biased;_=cancelled(&mut stop)=>break,cmd=ops.recv()=>match cmd{None=>break,Some(Op::Rdp(_)|Op::RdpResize{..}|Op::Mux(..))=>bail!("Incorrect input type"),Some(Op::Input(b))=>tel.input(b).await?,Some(Op::Resize(s))=>tel.resize(s).await?,Some(Op::File(op))=>lane.publish(op.error(lane.id,lane.text("Telnet не поддерживает SFTP","Telnet does not provide SFTP"))).await?},event=tel.recv()=>match event{Some(TelnetEvent::Data(bytes))=>lane.publish(Event::Bytes{pane:lane.id,bytes}).await?,Some(TelnetEvent::Error(_))=>bail!(lane.text("Соединение Telnet прервано","Telnet connection failed")),None|Some(TelnetEvent::Closed)=>break}}}Ok(())}.await;
+    let exit:Result<()>=async{loop{tokio::select!{biased;_=cancelled(&mut stop)=>break,cmd=ops.recv()=>match cmd{None=>break,Some(Op::Rdp(_)|Op::RdpResize{..}|Op::RdpLayout(_)|Op::Mux(..))=>bail!("Incorrect input type"),Some(Op::Input(b))=>tel.input(b).await?,Some(Op::Resize(s))=>tel.resize(s).await?,Some(Op::File(op))=>lane.publish(op.error(lane.id,lane.text("Telnet не поддерживает SFTP","Telnet does not provide SFTP"))).await?},event=tel.recv()=>match event{Some(TelnetEvent::Data(bytes))=>lane.publish(Event::Bytes{pane:lane.id,bytes}).await?,Some(TelnetEvent::Error(_))=>bail!(lane.text("Соединение Telnet прервано","Telnet connection failed")),None|Some(TelnetEvent::Closed)=>break}}}Ok(())}.await;
     lane.ready.store(false, Ordering::Release);
     tel.close().await;
     exit?;

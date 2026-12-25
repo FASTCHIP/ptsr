@@ -126,6 +126,7 @@ pub(crate) enum FileOp {
     /// and it must still arrive while another transfer is running.
     Cancel(u64),
     Pause(u64, bool),
+    DeleteSelection(ptsr_model::RemovalSelection),
     Delete {
         dir: String,
         name: String,
@@ -187,6 +188,12 @@ impl FileOp {
                 doc: *doc,
                 reply: ptsr_model::EditorReply::Failed(message),
             },
+            Self::DeleteSelection(selection) => Event::RemovalFinished {
+                pane,
+                root: selection.root.clone(),
+                listing: selection.listing,
+                message,
+            },
             Self::List { request, .. } => Event::DirectoryError {
                 pane,
                 request: *request,
@@ -216,25 +223,76 @@ impl FileOp {
         }
     }
 }
+#[derive(Default)]
+pub(crate) struct RdpBatch {
+    pub events: Vec<ptsr_model::rdp::Input>,
+    pub source: Option<(u16, u16)>,
+}
+
 pub(crate) enum Op {
     Mux(u64, ptsr_model::mux::Request),
-    Rdp(Vec<ptsr_model::rdp::Input>),
+    Rdp((ptsr_model::rdp::ScreenId, RdpBatch)),
     /// Ask the Display Control channel to switch the remote desktop size.
     RdpResize {
+        screen: ptsr_model::rdp::ScreenId,
         width: u16,
         height: u16,
     },
+    /// Ask the Display Control channel for a complete monitor topology.
+    RdpLayout(
+        (
+            ptsr_model::rdp::ScreenId,
+            Box<ptsr_model::rdp::LayoutSelection>,
+        ),
+    ),
     Input(Vec<u8>),
     Resize(TerminalSize),
     File(FileOp),
 }
+
+impl Op {
+    #[cfg(test)]
+    pub(crate) fn display(
+        screen: ptsr_model::rdp::ScreenId,
+        action: ptsr_model::rdp::DisplayAction,
+    ) -> Self {
+        Self::display_from(screen, action, None)
+    }
+    pub(crate) fn display_from(
+        screen: ptsr_model::rdp::ScreenId,
+        action: ptsr_model::rdp::DisplayAction,
+        source: Option<(u16, u16)>,
+    ) -> Self {
+        use ptsr_model::rdp::DisplayAction;
+        match action {
+            DisplayAction::Input(events) => Self::Rdp((screen, RdpBatch { events, source })),
+            DisplayAction::Resize { width, height } => Self::RdpResize {
+                screen,
+                width,
+                height,
+            },
+            DisplayAction::Layout(selection) => Self::RdpLayout((screen, Box::new(selection))),
+        }
+    }
+}
+
 pub(crate) enum Reply {
     Jump(ptsr_model::JumpStep, Option<String>, bool),
     Trust {
         fingerprint: String,
         accept: bool,
     },
+    GatewayLogin {
+        request: u64,
+        accept: bool,
+    },
+    GatewayTrust {
+        request: u64,
+        fingerprint: String,
+        accept: bool,
+    },
     Password(SecretText),
+    GatewayPassword(u64, SecretText),
     KeyFile {
         path: PathBuf,
         saved: Option<Box<ptsr_model::keys::KeyEntry>>,
@@ -249,6 +307,9 @@ pub(crate) enum Reply {
 pub(crate) enum Expected {
     Jump(ptsr_model::JumpStep, Option<String>),
     Trust(String),
+    GatewayLogin(u64),
+    GatewayPassword(u64),
+    GatewayTrust(u64, String),
     Credential,
     PasswordOnly,
     Interactive {
@@ -264,6 +325,16 @@ impl Expected {
             (Self::PasswordOnly, Reply::Password(_)) => true,
             (Self::Credential, Reply::Password(_) | Reply::KeyFile { .. }) => true,
             (Self::Trust(want), Reply::Trust { fingerprint, .. }) => fingerprint == want,
+            (Self::GatewayLogin(id), Reply::GatewayLogin { request, .. }) => id == request,
+            (Self::GatewayPassword(id), Reply::GatewayPassword(request, _)) => id == request,
+            (
+                Self::GatewayTrust(id, fp),
+                Reply::GatewayTrust {
+                    request,
+                    fingerprint,
+                    ..
+                },
+            ) => id == request && fp == fingerprint,
             (
                 Self::Interactive { pane, round, count },
                 Reply::Interactive {

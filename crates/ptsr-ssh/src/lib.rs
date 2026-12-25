@@ -7,8 +7,8 @@ pub use metrics::{Disk, HostInfo, Memory, Sample};
 pub use socks5::{serve_client as serve_socks5_client, serve_socks5};
 pub use transfer::{
     Block, CompareClash, CompareRow, CompareSide, CompareVerdict, Directory, Encoding, Entry,
-    History, MergeError, OccupiedNames, Progress, ProgressTracker, RefuseReason, Resume,
-    SourceState, Speed, SyncLimits, SyncPlan, TextSnapshot, TransferGate, TransferLimits,
+    History, MergeError, OccupiedNames, Progress, ProgressTracker, RefuseReason, RemovalReport,
+    Resume, SourceState, Speed, SyncLimits, SyncPlan, TextSnapshot, TransferGate, TransferLimits,
     TransferSample, TransferSession, TreeItem, TreeKind, TreeLimits, TreeRefuse, TreeReport,
     TreeScanError, TreeStep, compare_dirs, describe_mode, parse_mode, plan_resume, plan_sync,
     plan_tree, scan_tree, text_blocks, text_conflicts, validate_basename,

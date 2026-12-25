@@ -50,6 +50,14 @@
       "LICENSE-MIT": {
         "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
       }
+    },
+    "5ea5b359f3c1e6367237a51e9856d3d620989bba": {
+      "LICENSE-APACHE": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      }
     }
   },
   "DoumanAsh/clipboard-win": {
@@ -188,6 +196,16 @@
     "907c732562c5732aad6c140dba958eafddc41ba0": {
       "LICENSE.txt": {
         "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      }
+    }
+  },
+  "rustaudio/sample": {
+    "97c3bb9b2363c0b46ac1633858bf1054fd02a980": {
+      "LICENSE-APACHE": {
+        "git_blob": "74c4f492b303bec6da5ec6af182865f664a4c4c0"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "b35b54912ac435a64227b09c9347475caefa1cbd"
       }
     }
   }

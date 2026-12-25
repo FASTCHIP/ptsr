@@ -22,7 +22,6 @@ impl PtsrApp {
     pub(in crate::app) fn sftp(&mut self, ui: &mut Ui, lang: Language) {
         let t = |a, b| lang.text(a, b);
         ui.add_space(4.0);
-        ui.strong("SFTP");
         let Some(pane) = self
             .ws
             .active
@@ -38,6 +37,13 @@ impl PtsrApp {
             return;
         };
         let remote = &mut tab.sftp;
+        let delete_marked = ui.horizontal(|ui| {
+            ui.strong("SFTP");
+            let count = remote.marked.len();
+            let title = format!("{} ({count})", t("Удалить", "Delete"));
+            let button = ui.add_enabled(count > 0 && remote.listing_ready() && remote.removing.is_none(), Button::new(title).truncate());
+            button.on_hover_text(t("Ctrl — выбрать по одному, Shift — диапазон. Delete — удалить после подтверждения.", "Ctrl toggles a row, Shift selects a range. Delete asks for confirmation.")).clicked()
+        }).inner;
         let mut pull: Option<(String, String, std::path::PathBuf)> = None;
         let mut request = None;
         let address_rect = ui
@@ -94,12 +100,16 @@ impl PtsrApp {
         let mut pause = None;
         let mut list = Listing {
             pane,
+            action: delete_marked.then_some(FileAction::Delete(None)),
             ..Default::default()
         };
         let mut compare = None;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(enable_transfer, raised(t("↑ Загрузить", "↑ Upload")))
+                .add_enabled(
+                    enable_transfer && remote.marked.len() < 2,
+                    raised(t("↑ Загрузить", "↑ Upload")),
+                )
                 .clicked()
             {
                 let dir = remote
@@ -779,18 +789,40 @@ impl PtsrApp {
                     .is_none_or(crate::explorer::Export::replaceable)
         });
         match list.action {
-            Some(FileAction::Select(dir, name)) => remote.selection = Some((dir, name)),
+            Some(FileAction::Select(path, mods)) => mark_row(remote, &list.nav, path, mods),
             Some(FileAction::Open(dir)) => request = Some(dir),
             Some(FileAction::Edit(path)) => self.ws.open_editor(pane, path),
             Some(FileAction::Toggle(dir, name)) => self.ws.toggle_branch(pane, dir, name),
-            Some(FileAction::Delete(dir, name, is_dir)) => {
-                self.dialog = Some(Dialog::DeleteRemote {
-                    pane,
-                    dir,
-                    name,
-                    is_dir,
-                })
+            Some(FileAction::Delete(clicked))
+                if request.is_none() && remote.listing_ready() && remote.removing.is_none() =>
+            {
+                let single;
+                let paths = match clicked {
+                    Some(path) if !remote.marked.contains(&path) => {
+                        single = std::collections::BTreeSet::from([path]);
+                        &single
+                    }
+                    _ => &remote.marked,
+                };
+                let targets = remote.visible_targets(paths);
+                if targets.len() != paths.len() || targets.is_empty() {
+                    remote.message = t(
+                        "Выберите файлы или папки заново.",
+                        "Select files or folders again.",
+                    )
+                    .into();
+                } else if let Some(listing) = remote.listing {
+                    // A single file needs the very same listing and row checks as
+                    // a folder or a group, including after the command is queued.
+                    let selection = ptsr_model::RemovalSelection {
+                        root: remote.path.clone(),
+                        listing,
+                        targets,
+                    };
+                    self.dialog = Some(Dialog::RemoveSelection { pane, selection });
+                }
             }
+            Some(FileAction::Delete(_)) => {}
             Some(FileAction::Mode(dir, name, shown)) => {
                 self.dialog = Some(Dialog::Mode {
                     pane,
@@ -1068,6 +1100,81 @@ enum FileRow {
     Dir { parent: String, name: String },
     File { dir: String, name: String },
 }
+impl FileRow {
+    fn full_path(&self) -> String {
+        match self {
+            Self::File { dir, name } | Self::Dir { parent: dir, name } => remote_join(dir, name),
+        }
+    }
+}
+
+fn mark_row(
+    tree: &mut crate::state::Sftp,
+    nav: &[(egui::Id, Rect, FileRow)],
+    path: String,
+    mods: crate::state::ClickMods,
+) {
+    // Use this frame's complete flattened order, including expanded children.
+    if mods.extend
+        && let Some(anchor) = &tree.anchor
+    {
+        let mut range = Vec::new();
+        let mut inside = false;
+        for (_, _, row) in nav {
+            let current = row.full_path();
+            let endpoint = current == path || &current == anchor;
+            if inside || endpoint {
+                range.push(current);
+            }
+            if endpoint {
+                if inside || *anchor == path {
+                    if !mods.toggle {
+                        tree.marked.clear();
+                    }
+                    tree.marked.extend(range);
+                    tree.sync_single();
+                    return;
+                }
+                inside = true;
+            }
+        }
+    }
+    if !mods.toggle {
+        tree.marked.clear();
+    }
+    if mods.toggle && tree.marked.remove(&path) {
+        if tree.anchor.as_ref() == Some(&path) {
+            tree.anchor = tree.marked.last().cloned();
+        }
+    } else {
+        tree.marked.insert(path.clone());
+        tree.anchor = Some(path);
+    }
+    tree.sync_single();
+}
+
+fn pointer_mods(ui: &Ui) -> crate::state::ClickMods {
+    ui.input(|input| {
+        let mods = input
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(input.modifiers);
+        crate::state::ClickMods {
+            toggle: mods.ctrl || mods.command,
+            extend: mods.shift,
+        }
+    })
+}
 /// Keyboard movement inside the SFTP listing: arrows select the neighbouring
 /// row, Right/Left expand or collapse a folder (or step to its parent), Enter
 /// opens a folder or the text editor. No key, no command.
@@ -1125,11 +1232,7 @@ fn file_keys(
         let (id, rect, row) = &nav[target];
         ui.scroll_to_rect(*rect, Some(Align::Center));
         keep(ui, *id);
-        tree.selection = Some(match row {
-            FileRow::Dir { parent, name } => (remote_join(parent, name), None),
-            FileRow::File { dir, name } => (dir.clone(), Some(name.clone())),
-        });
-        return None;
+        return Some(FileAction::Select(row.full_path(), Default::default()));
     }
     if !fresh_plain_key(ui, Key::Enter) {
         return None;
@@ -1152,10 +1255,10 @@ fn file_parent(nav: &[(egui::Id, Rect, FileRow)], item: &FileRow) -> Option<usiz
 }
 enum FileAction {
     Toggle(String, String),
-    Select(String, Option<String>),
+    Select(String, crate::state::ClickMods),
     Open(String),
     Edit(String),
-    Delete(String, String, bool),
+    Delete(Option<String>),
     /// Open the permission dialog for one row: `shown` is the mode that row
     /// carried, so the transport can refuse when the server moved on.
     Mode(String, String, u32),
@@ -1234,7 +1337,7 @@ fn file_rows(
                         list.action = Some(FileAction::Toggle(parent.into(), e.name.clone()));
                     }
                 }
-                let selected = tree.selection.as_ref().is_some_and(|(d, n)| {
+                let selected = tree.marked.contains(&child) || tree.selection.as_ref().is_some_and(|(d, n)| {
                     if e.is_dir {
                         n.is_none() && d == &child
                     } else {
@@ -1294,7 +1397,7 @@ fn file_rows(
                         }
                     },
                 ));
-                let remove = || FileAction::Delete(parent.into(), e.name.clone(), e.is_dir);
+                let remove = || FileAction::Delete(Some(child.clone()));
                 r.context_menu(|ui| {
                     if ui
                         .button(if e.is_dir {
@@ -1333,20 +1436,21 @@ fn file_rows(
                     }
                 });
                 if row_key(ui, &r, Key::Delete) {
-                    list.action = Some(remove());
-                } else if r.double_clicked() {
-                    list.action = Some(if e.is_dir {
-                        FileAction::Open(child.clone())
-                    } else {
-                        FileAction::Edit(child.clone())
-                    });
+                    if !tree.marked.is_empty() {
+                        list.action = Some(FileAction::Delete(None));
+                    }
                 } else if r.clicked() {
-                    r.request_focus();
-                    list.action = Some(if e.is_dir {
-                        FileAction::Select(child.clone(), None)
+                    let mods = pointer_mods(ui);
+                    if r.double_clicked() && !mods.extend && !mods.toggle {
+                        list.action = Some(if e.is_dir {
+                            FileAction::Open(child.clone())
+                        } else {
+                            FileAction::Edit(child.clone())
+                        });
                     } else {
-                        FileAction::Select(parent.into(), Some(e.name.clone()))
-                    });
+                        r.request_focus();
+                        list.action = Some(FileAction::Select(child.clone(), mods));
+                    }
                 }
                 // Delete is available via the row menu and keyboard, with confirmation.
             })
