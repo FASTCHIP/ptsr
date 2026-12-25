@@ -1753,21 +1753,25 @@ impl PtsrApp {
         let mut drives = BTreeMap::new();
         let mut text = BTreeMap::new();
         let (mut writable, mut read_only, mut files) = (0, 0, 0);
+        let (mut unknown_drive, mut no_drive) = (0, 0);
         let (mut to_remote, mut to_local, mut waiting) = (0usize, 0usize, 0usize);
+        let mut unknown_text = 0;
         for tab in &self.ws.tabs {
             if tab.stage == Stage::Connected
                 && let Content::Desktop(view) = &tab.content
             {
-                if let Some((policy, ready)) = view.text_access()
-                    && policy.advertised()
-                {
-                    text.insert(tab.id, (policy, ready));
-                    if ready {
-                        to_remote += usize::from(policy.to_remote);
-                        to_local += usize::from(policy.to_local);
-                    } else {
-                        waiting += 1;
+                match view.text_access() {
+                    None => unknown_text += 1,
+                    Some((policy, ready)) if policy.advertised() => {
+                        text.insert(tab.id, (policy, ready));
+                        if ready {
+                            to_remote += usize::from(policy.to_remote);
+                            to_local += usize::from(policy.to_local);
+                        } else {
+                            waiting += 1;
+                        }
                     }
+                    Some(_) => {}
                 }
                 if let Some(access) = view.drive_access() {
                     drives.insert(tab.id, access);
@@ -1776,13 +1780,29 @@ impl PtsrApp {
                         DriveAccess::ReadOnlyFolder => read_only += 1,
                         DriveAccess::SingleFile => files += 1,
                     }
+                } else if self.ws.drive.confirmed_absent(tab.id, view.screen_id()) {
+                    no_drive += 1;
+                } else {
+                    unknown_drive += 1;
                 }
             }
         }
         ui.strong(lang.text(
-            "Открытые панели RDP с диском P:",
-            "Open RDP panes with drive P:",
+            "Подтверждённый доступ к P: в панелях RDP",
+            "Confirmed drive P: access in RDP panes",
         ));
+        if unknown_drive != 0 || no_drive != 0 {
+            ui.horizontal_wrapped(|ui| {
+                if unknown_drive != 0 {
+                    let label = lang.text("Нет данных о P:", "P: status unknown:");
+                    ui.small(format!("{label} {unknown_drive}"));
+                }
+                if no_drive != 0 {
+                    let label = lang.text("Без доступа к P:", "No P: access:");
+                    ui.small(format!("{label} {no_drive}"));
+                }
+            });
+        }
         ui.label(format!(
             "{} {writable} · {} {read_only} · {} {files}",
             lang.text("Папка с записью:", "Writable folder:"),
@@ -1793,6 +1813,15 @@ impl PtsrApp {
             "Обмен текстом в открытых панелях RDP",
             "Text sharing in open RDP panes",
         ));
+        if unknown_text != 0 {
+            ui.small(format!(
+                "{} {unknown_text}",
+                lang.text(
+                    "Панелей без данных об обмене:",
+                    "Panes without sharing status:"
+                )
+            ));
+        }
         ui.label(format!(
             "{} {to_remote} · {} {to_local} · {} {waiting}",
             lang.text("На сервер:", "To server:"),
@@ -1990,7 +2019,7 @@ impl PtsrApp {
                     ),
                 );
             }
-            let confirm = ui.add_enabled(!*stale, Button::new(action)).clicked();
+            let confirm = security_clicked(&ui.add_enabled(!*stale, Button::new(action)));
             if ui.button(t("Отмена", "Cancel")).clicked() {
                 *stop = LiveStop::Idle;
             } else if confirm && !*stale {
@@ -2167,12 +2196,10 @@ impl PtsrApp {
                             "Отключить оба направления во всех этих профилях?",
                             "Disable both directions in all these profiles?",
                         ));
-                        let confirm = ui
-                            .add_enabled(
-                                !*stale,
-                                Button::new(t("Подтвердить отключение", "Confirm disabling")),
-                            )
-                            .clicked();
+                        let confirm = security_clicked(&ui.add_enabled(
+                            !*stale,
+                            Button::new(t("Подтвердить отключение", "Confirm disabling")),
+                        ));
                         if ui.button(t("Отмена", "Cancel")).clicked() {
                             *confirming = None;
                         } else if confirm {
@@ -2226,9 +2253,8 @@ impl PtsrApp {
                         "Открытые сеансы сохранят доступ до переподключения.",
                         "Open sessions keep access until reconnect.",
                     ));
-                    let confirm = ui
-                        .button(t("Подтвердить отзыв", "Confirm revocation"))
-                        .clicked();
+                    let confirm =
+                        security_clicked(&ui.button(t("Подтвердить отзыв", "Confirm revocation")));
                     if ui.button(t("Отмена", "Cancel")).clicked() {
                         *confirming = None;
                     } else if confirm {

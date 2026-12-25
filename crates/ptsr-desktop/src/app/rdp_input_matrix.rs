@@ -17,6 +17,102 @@ fn scroll(x: u16, y: u16) -> [Input; 2] {
     })
 }
 
+#[test]
+fn d1_focus_edge_drag_and_layout_repeat() {
+    for stage in [Stage::Failed, Stage::Closed, Stage::Connected] {
+        let (mut p, a, b) = pair();
+        let pos = p.pos();
+        p.check(
+            &a,
+            NONE,
+            vec![
+                mouse(pos, PointerButton::Middle, true),
+                down(Key::A, NONE),
+                wheel(NONE),
+            ],
+            &[middle(true, 96, 54), scan(0x1e, true)],
+        );
+        let releases = [scan(0x1e, false), middle(false, 63, 47)];
+        let expected: &[Input] = if stage == Stage::Connected {
+            assert!(a.1.update(64, 48, &vec![0; 64 * 48 * 4]));
+            &releases
+        } else {
+            p.state(&a, stage);
+            &[]
+        };
+        p.check(
+            &a,
+            NONE,
+            vec![
+                key(Key::W, Key::S, true, NONE),
+                up(Key::A, NONE),
+                E::WindowFocused(false),
+                key(Key::Z, Key::D, true, NONE),
+            ],
+            expected,
+        );
+        let fresh = if stage == Stage::Failed {
+            p.app.ws.reconnect_rdp(a.0);
+            Some(p.open())
+        } else {
+            p.switch(&a, &b, &[]);
+            None
+        };
+        let t = fresh.as_ref().unwrap_or(&b);
+        assert_ne!(t.0, a.0);
+        p.check(
+            t,
+            NONE,
+            vec![
+                E::WindowFocused(true),
+                mouse(pos, PointerButton::Middle, false),
+            ],
+            &[],
+        );
+        p.capture(t, NONE);
+        p.check(t, NONE, vec![wheel(NONE)], &[]);
+        p.check(t, NONE, vec![wheel(NONE)], &scroll(96, 54));
+        p.check(t, NONE, tap(Key::A, NONE), &[]);
+        p.check(t, NONE, tap(Key::S, NONE), &[]);
+        p.check(t, NONE, tap(Key::D, NONE), &scans(0x20));
+        p.check(t, NONE, tap(Key::S, NONE), &scans(0x1f));
+        p.check(t, NONE, tap(Key::A, NONE), &scans(0x1e));
+        clean(&a, &b);
+        assert_eq!(t.2.take_dropped(), 0);
+    }
+}
+
+#[test]
+fn d1_focus_edge_local_and_modal_holds() {
+    for home in [true, false] {
+        let (mut p, a, b) = pair();
+        if home {
+            p.app.ws.set_active(None);
+        } else {
+            p.app.dialog = Some(Dialog::About);
+        }
+        p.check(
+            &a,
+            NONE,
+            vec![
+                down(RIGHT, SHIFT),
+                key(Key::W, Key::S, true, SHIFT),
+                E::WindowFocused(false),
+            ],
+            &[],
+        );
+        p.app.dialog = None;
+        p.switch(&a, &b, &[]);
+        p.check(&b, SHIFT, vec![E::WindowFocused(true)], &[]);
+        p.capture(&b, SHIFT);
+        p.check(&b, SHIFT, tap(Key::S, SHIFT), &[]);
+        p.check(&b, SHIFT, tap(LEFT, SHIFT), &scans(0x2a));
+        p.check(&b, NONE, vec![up(RIGHT, NONE)], &[]);
+        p.check(&b, NONE, tap(Key::S, NONE), &scans(0x1f));
+        clean(&a, &b);
+    }
+}
+
 #[derive(PartialEq)]
 enum Route {
     Live,

@@ -175,9 +175,20 @@ pub(crate) enum DriveOutcome {
 #[derive(Default)]
 pub(crate) struct RdpDrive {
     by_profile: std::collections::BTreeMap<String, (PathBuf, DriveOutcome)>,
+    // Desktop stores positive access only. Keep explicit negative reports
+    // separate from profile grants, without retaining screens or their data.
+    pub(super) absent: std::collections::BTreeMap<ptsr_model::PaneId, ptsr_model::rdp::ScreenId>,
 }
 
 impl RdpDrive {
+    pub(crate) fn confirmed_absent(
+        &self,
+        pane: ptsr_model::PaneId,
+        screen: Option<ptsr_model::rdp::ScreenId>,
+    ) -> bool {
+        screen.is_some_and(|id| self.absent.get(&pane) == Some(&id))
+    }
+
     /// Record one outcome for `profile`, replacing any older one: a reconnect
     /// starts a new session, and only its own answer describes it.
     pub(crate) fn record(&mut self, profile: String, folder: PathBuf, state: Option<String>) {

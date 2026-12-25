@@ -486,6 +486,79 @@ mod tests {
     }
 
     #[test]
+    fn d4_display_height_only_keeps_odd_panel_offset() {
+        let original = Layout::new(&[
+            Panel {
+                id: 1,
+                left: 0,
+                top: 0,
+                right: 199,
+                bottom: 199,
+                primary: true,
+                scale: 125,
+            },
+            Panel {
+                id: 2,
+                left: -101,
+                top: 200,
+                right: 498,
+                bottom: 399,
+                primary: false,
+                scale: 150,
+            },
+        ])
+        .unwrap();
+        let edited = original
+            .with_primary(2)
+            .unwrap()
+            .with_scale(2, Scale::Double)
+            .unwrap();
+        let screen = Screen::default();
+        screen.replace_layout(original).unwrap();
+        let mut state = Topology::new(original);
+        state.pending = Some(state.select(edited.into()).unwrap());
+        state
+            .finish((600, 400), Some(&reply(edited)), &screen)
+            .unwrap();
+        let next = state.resize(600, 600).unwrap();
+        let bytes = encode_pdu(next.layout).unwrap();
+        let DisplayControlPdu::MonitorLayout(pdu) =
+            ironrdp_core::decode::<DisplayControlPdu>(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        let entries = pdu.monitors();
+        assert_eq!(entries[0].position(), Some((101, -300)));
+        assert_eq!(entries[0].dimensions(), (200, 300));
+        assert_eq!(entries[0].desktop_scale_factor(), Some(125));
+        assert!(entries[1].is_primary());
+        assert_eq!(entries[1].desktop_scale_factor(), Some(200));
+
+        state.pending = Some(next);
+        assert!(matches!(
+            state.finish((600, 400), Some(&reply(edited)), &screen),
+            Ok(DisplayEvent::Refused { .. })
+        ));
+        assert_eq!(screen.layout(), Some(edited));
+        assert_eq!(screen.display_point(100, 199), None);
+        assert_eq!(screen.display_point(100, 200).unwrap().panel, 2);
+        state.pending = Some(state.resize(600, 600).unwrap());
+        let words = [2i32, 0, 0, 599, 299, 1, 101, -300, 300, -1, 0];
+        let bytes: Vec<_> = words.into_iter().flat_map(i32::to_le_bytes).collect();
+        let answer = ironrdp_core::decode::<MonitorLayoutPdu>(&bytes).unwrap();
+        assert!(matches!(
+            state.finish((600, 600), Some(&answer), &screen),
+            Ok(DisplayEvent::Confirmed { .. })
+        ));
+        assert_eq!(screen.display_point(100, 299), None);
+        assert_eq!(screen.display_point(101, 299).unwrap().x, 0);
+        assert_eq!(screen.display_point(300, 299).unwrap().x, 199);
+        assert_eq!(screen.display_point(301, 299), None);
+        assert_eq!(screen.display_point(301, 300).unwrap().panel, 2);
+        assert_eq!(screen.layout().unwrap().primary().unwrap().scale, 200);
+    }
+
+    #[test]
     fn d4_display_custom_geometry_and_dpi_blocks_preserve_missing_quadrant() {
         use ironrdp_core::{decode, encode_vec};
         let three = quad().remove(1).unwrap().with_primary(2).unwrap();

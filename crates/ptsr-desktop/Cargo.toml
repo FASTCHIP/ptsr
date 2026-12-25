@@ -25,3 +25,4 @@ tempfile = "=3.27.0"
 
 [target.'cfg(windows)'.dependencies]
 virtual-file-transfer = "=0.1.0"
+winapi-util = "=0.1.11"

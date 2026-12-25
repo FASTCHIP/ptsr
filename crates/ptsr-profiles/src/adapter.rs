@@ -194,7 +194,10 @@ pub fn preview_import_file(path: &Path, format: ImportFormat) -> Result<ImportPr
         ImportFormat::NativeJson => {
             native_preview(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
         }
-        ImportFormat::LocalProtected => protected::preview(&bytes),
+        ImportFormat::LocalProtected => {
+            let json = open_protected(&bytes)?;
+            native_preview(&json).map_err(|_| Error::InvalidProtectedCopy)
+        }
         ImportFormat::MobaBookmarks => moba(&text_file(&bytes, true)?),
         ImportFormat::PuttyReg => putty(&text_file(&bytes, false)?),
     }
@@ -225,8 +228,7 @@ mod protected {
     const MAGIC: &[u8; 8] = b"PTSRLOC1";
     const BINDING: &[u8] = b"PTSR.LocalMetadata.v1";
 
-    pub(super) fn encode(data: &MetadataExport) -> Result<Vec<u8>> {
-        let json = Zeroizing::new(crate::storage::encode_bounded(data)?);
+    pub(super) fn encode(json: Zeroizing<Vec<u8>>) -> Result<Vec<u8>> {
         let blob =
             encrypt_data(&json, Scope::User, Some(BINDING)).map_err(|_| Error::VaultUnavailable)?;
         if blob.is_empty() || blob.len() > MAX_FILE as usize - 12 {
@@ -239,7 +241,7 @@ mod protected {
         Ok(bytes)
     }
 
-    pub(super) fn preview(bytes: &[u8]) -> Result<ImportPreview> {
+    pub(super) fn open(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let (size, blob) = bytes
             .strip_prefix(MAGIC)
             .and_then(|rest| rest.split_first_chunk::<4>())
@@ -254,7 +256,7 @@ mod protected {
         if json.len() as u64 > MAX_FILE {
             return Err(Error::Limit);
         }
-        native_preview(&json)
+        Ok(json)
     }
 }
 
@@ -264,12 +266,20 @@ mod protected;
 #[cfg(not(any(windows, target_os = "linux")))]
 mod protected {
     use super::*;
-    pub(super) fn encode(_: &MetadataExport) -> Result<Vec<u8>> {
+    pub(super) fn encode(_: Zeroizing<Vec<u8>>) -> Result<Vec<u8>> {
         Err(Error::VaultUnavailable)
     }
-    pub(super) fn preview(_: &[u8]) -> Result<ImportPreview> {
+    pub(super) fn open(_: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         Err(Error::VaultUnavailable)
     }
+}
+
+fn open_protected(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    #[cfg(test)]
+    if let Some(open) = recovery_tests::OPEN.get() {
+        return open(bytes);
+    }
+    protected::open(bytes)
 }
 
 impl Store {
@@ -350,7 +360,17 @@ impl Store {
         selected_path(path)?;
         let root = path.parent().ok_or(Error::InvalidInput("export path"))?;
         let file = path.file_name().ok_or(Error::InvalidInput("export path"))?;
-        let bytes = protected::encode(&self.export_metadata()?)?;
+        let data = self.export_metadata()?;
+        data.validate_source()?;
+        let json = Zeroizing::new(crate::storage::encode_bounded(&data)?);
+        let encode = protected::encode;
+        #[cfg(test)]
+        let encode = recovery_tests::ENCODE.get().unwrap_or(encode);
+        let bytes = encode(json.clone())?;
+        // Reopen independently: the vault may have become unavailable since sealing.
+        if open_protected(&bytes)? != json {
+            return Err(Error::InvalidProtectedCopy);
+        }
         crate::storage::replace_bytes(root, file, &bytes, false)
     }
 
@@ -643,6 +663,9 @@ fn putty(text: &str) -> Result<ImportPreview> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod nla_tests {

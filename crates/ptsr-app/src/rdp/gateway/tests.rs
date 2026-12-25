@@ -1441,13 +1441,20 @@ async fn direct_profile_keeps_direct_retry_and_never_needs_gateway_backend() {
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(backend.0.lock().unwrap().stages.is_empty());
-    let lost = || cut(&lane, Failure::Transport);
-    assert!(matches!(attempt_end(&lane, None, lost()), End::Lost(_)));
+    let lost = |pane: &Lane| cut(pane, Failure::Transport);
+    assert!(matches!(
+        attempt_end(&lane, None, lost(&lane)),
+        End::Lost(_)
+    ));
     let route = route("gw.invalid:443", "be");
-    let End::Stop(reason) = attempt_end(&lane, Some(route), lost()) else {
+    let End::Stop(reason) = attempt_end(&lane, Some(route), lost(&lane)) else {
         panic!("routed loss must not retry");
     };
     assert!(reason.to_string().contains("Automatic retry is disabled"));
+    // Localized policy check only, not evidence of a stream disconnect.
+    let (ru, _halt_ru, _rx_ru) = fixture(Language::Ru);
+    let end = attempt_end(&ru, Some(route), lost(&ru));
+    assert!(matches!(end, End::Stop(reason) if reason.to_string().contains("вручную")));
     assert!(matches!(
         attempt_end(&lane, Some(route), End::Closed),
         End::Closed

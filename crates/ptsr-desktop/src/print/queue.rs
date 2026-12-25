@@ -1,9 +1,7 @@
 //! Local print-queue model for one closed PRN1 job.
 //!
-//! The client never enumerates the operating-system spooler, never opens a
-//! socket and never talks to a physical device. The host supplies a
-//! [`QueueBackend`] (the stock app uses explicitly configured virtual PRN
-//! printers; tests use in-memory targets). A queue may be probed
+//! The host supplies a [`QueueBackend`] for virtual PRN printers and, on
+//! Windows, supported local system queues. A queue may be probed
 //! without receiving a document, accepts at most one bounded job for one
 //! explicit user confirmation, and reports a receipt. Only a receipt naming
 //! this queue and job proves acceptance; acceptance is not proof of printing.
@@ -244,6 +242,14 @@ pub(crate) trait PrintQueue: Send + Sync {
         false
     }
 
+    fn text_only(&self) -> bool {
+        false
+    }
+
+    fn supports(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+
     /// Only the exact output confirmed by this receiver, never a predicted path.
     fn output_name(&self, _job: JobId) -> Option<&str> {
         None
@@ -310,8 +316,7 @@ impl Catalog {
     }
 }
 
-/// Host-provided source of local queues. The client performs no discovery of
-/// its own and never touches the OS spooler.
+/// Called in a worker only when the user asks for the queue chooser.
 pub(crate) trait QueueBackend: Send + Sync {
     fn catalog(&self) -> Catalog;
 }

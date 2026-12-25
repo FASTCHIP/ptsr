@@ -560,7 +560,8 @@ class ReleaseSelection(unittest.TestCase):
         self.assertEqual(self.calls, ['terminal_evidence', 'rdp_evidence', 'appearance_evidence', 'interactive_evidence'])
 
     def test_desktop_preview_keeps_all_window_requirements(self):
-        for revision in ('desktop-preview.4', 'desktop-preview.4-dev'):
+        for revision in ('desktop-preview.4', 'desktop-preview.4-dev',
+                         'desktop-preview.5', 'desktop-preview.5-dev'):
             with self.subTest(revision=revision):
                 with self.assertRaises(AssertionError):
                     PACK.release_evidence(revision, self.args(), 'a' * 64)

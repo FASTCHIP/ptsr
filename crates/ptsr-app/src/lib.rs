@@ -72,6 +72,7 @@ pub use ptsr_rdp::session::system_audio::Start as AudioStart;
 pub use ptsr_rdp::session::{PcmBlock, PcmSink, PcmSource, PrintSink, ReaderSource, SourceState};
 
 enum LoginGrant {
+    FileClip(ptsr_model::rdp::clipboard::files::FileLink),
     Audio(Audio),
     Printer(Box<dyn PrintSink>),
     Reader(Box<dyn ReaderSource>),
@@ -612,8 +613,10 @@ fn drive_with_peripherals(
     app: &mut Controller,
     peripherals: &PeripheralSetup,
 ) -> Result<()> {
+    let mut prepared = None;
     loop {
         let (next, binding) = commands.recv_framed();
+        let prior = prepared.take();
         let closing = match &next {
             Delivery::Shutdown => break,
             Delivery::Close { pane, .. } => Some(*pane),
@@ -635,12 +638,23 @@ fn drive_with_peripherals(
             } => app.close(pane, input_rejected),
             Delivery::Command(command) => {
                 let opening = command_queue::opening(&command);
-                let result = app.command_at(
-                    &Dispatch::new(&rt, &commands),
-                    command,
-                    binding,
-                    peripherals,
-                );
+                let dispatch = Dispatch::new(&rt, &commands);
+                let result = match command {
+                    Command::PrepareFileClip { pane, target, link } => {
+                        prepared = Some((pane, target, link));
+                        Ok(())
+                    }
+                    Command::ConnectChecked {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                    } if prior.is_some() => {
+                        let request = rdp::clipboard_login::bind(prior, pane, target);
+                        app.opening(&dispatch, pane, request, cols, rows)
+                    }
+                    other => app.command_at(&dispatch, other, binding, peripherals),
+                };
                 if let Some(pane) = opening
                     && !app.panes.contains_key(&pane)
                 {
@@ -864,44 +878,19 @@ impl Controller {
         });
         let worker_stops = stops.clone();
         let task = dispatch.runtime.spawn(async move {
-            let end = match meta {
-                Some(p) if p.protocol == Protocol::Rdp => {
-                    rdp::run(&lane, store, p, ops, pcm, grant, worker_stops).await
+            let worker = async {
+                match meta {
+                    Some(p) if p.protocol == Protocol::Rdp => {
+                        rdp::run(&lane, store, p, ops, pcm, grant, worker_stops).await
+                    }
+                    Some(p) if p.protocol == Protocol::Ssh => {
+                        ssh::run(&lane, store, p, login, size, ops).await
+                    }
+                    Some(p) => terminals::telnet(&lane, p, size, ops).await,
+                    None => terminals::local(&lane, size, ops).await,
                 }
-                Some(p) if p.protocol == Protocol::Ssh => {
-                    ssh::run(&lane, store, p, login, size, ops).await
-                }
-                Some(p) => terminals::telnet(&lane, p, size, ops).await,
-                None => terminals::local(&lane, size, ops).await,
             };
-            lane.ready.store(false, Ordering::Release);
-            if let Ok(mut g) = lane.gate.lock() {
-                g.take();
-            }
-            // Exactly once per completed transport, including an explicit close
-            // or application shutdown. Never wait for the UI while holding Store.
-            if let (Some((book, profile)), Some(start)) = (history, lane.connected_at.get()) {
-                let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let saved = tokio::task::spawn_blocking(move || -> Result<()> {
-                    guard(&book)?.record_session(&profile, ms)?;
-                    Ok(())
-                })
-                .await;
-                if !matches!(saved, Ok(Ok(()))) {
-                    let _ = lane.bus.0.try_send(Event::Notice(lane.text(
-                        "Не удалось сохранить длительность сеанса.",
-                        "Could not save session duration.",
-                    )));
-                }
-            }
-            let (stage, message) = match end {
-                Ok(m) => (Stage::Closed, m),
-                Err(_) if *lane.stop.borrow() => (Stage::Closed, lane.text("Закрыто", "Closed")),
-                Err(e) => (Stage::Failed, e.to_string()),
-            };
-            if !*lane.stop.borrow() {
-                let _ = lane.publish(lane.state(stage, message)).await;
-            }
+            Self::supervise(&lane, history, worker).await;
         });
         self.panes.insert(
             id,
@@ -917,6 +906,41 @@ impl Controller {
             },
         );
         Ok(())
+    }
+    async fn supervise(
+        lane: &Lane,
+        history: Option<(SharedStore, String)>,
+        worker: impl Future<Output = Result<String>> + Send,
+    ) {
+        let end = worker.await;
+        lane.ready.store(false, Ordering::Release);
+        if let Ok(mut g) = lane.gate.lock() {
+            g.take();
+        }
+        // Exactly once per completed transport, including an explicit close
+        // or application shutdown. Never wait for the UI while holding Store.
+        if let (Some((book, profile)), Some(start)) = (history, lane.connected_at.get()) {
+            let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let saved = tokio::task::spawn_blocking(move || -> Result<()> {
+                guard(&book)?.record_session(&profile, ms)?;
+                Ok(())
+            })
+            .await;
+            if !matches!(saved, Ok(Ok(()))) {
+                let _ = lane.bus.0.try_send(Event::Notice(lane.text(
+                    "Не удалось сохранить длительность сеанса.",
+                    "Could not save session duration.",
+                )));
+            }
+        }
+        let (stage, message) = match end {
+            Ok(m) => (Stage::Closed, m),
+            Err(_) if *lane.stop.borrow() => (Stage::Closed, lane.text("Закрыто", "Closed")),
+            Err(e) => (Stage::Failed, e.to_string()),
+        };
+        if !*lane.stop.borrow() {
+            let _ = lane.publish(lane.state(stage, message)).await;
+        }
     }
     fn opening(
         &mut self,
@@ -969,6 +993,7 @@ impl Controller {
             None => c,
         };
         match c {
+            Command::PrepareFileClip { .. } => bail!("File clip requires queued admission"),
             Command::SaveKeys(text) => {
                 let (result, record) = {
                     let mut store = guard(&self.store)?;

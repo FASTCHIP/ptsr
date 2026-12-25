@@ -669,6 +669,11 @@ impl Layout {
         let primary_canvas_left = primary.left - min_left;
         let primary_canvas_top = primary.top - min_top;
         let edge_x = |x: i32| -> i32 {
+            // Only widths must be even. A height-only resize must not move
+            // staggered panels whose canvas offsets are odd.
+            if width == old_w {
+                return x;
+            }
             // Canvas coordinates already include the translation. Round a
             // shared edge once in two-pixel units, not each panel's width.
             let numerator = i64::from(x) * i64::from(width / 2);

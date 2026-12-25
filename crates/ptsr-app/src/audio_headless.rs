@@ -8,7 +8,7 @@ use ptsr_model::{Language, Settings, Snapshot};
 use ptsr_rdp::session::system_audio::{Direction, Port, SessionAudio, Start};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
 use std::time::{Duration, Instant};
 
@@ -85,6 +85,15 @@ impl Drop for Stream {
     }
 }
 
+// Dropped after Stream but before the owner's Activity. Hold this interval
+// open only when a test needs to inspect the exact Stopping state.
+struct ExitGate(Arc<AtomicBool>);
+impl Drop for ExitGate {
+    fn drop(&mut self) {
+        wait(|| !self.0.load(SeqCst));
+    }
+}
+
 /// Synthetic device factory. `refuse`: 0 none, 1 playback, 2 capture.
 #[derive(Clone)]
 struct Rig {
@@ -92,6 +101,7 @@ struct Rig {
     calls: Arc<AtomicUsize>,
     opened: Arc<AtomicUsize>,
     released: Arc<AtomicUsize>,
+    hold_exit: Arc<AtomicBool>,
     ports: Arc<Mutex<Vec<Arc<Port>>>>,
 }
 
@@ -102,6 +112,7 @@ impl Rig {
             calls: Arc::default(),
             opened: Arc::default(),
             released: Arc::default(),
+            hold_exit: Arc::default(),
             ports: Arc::default(),
         }
     }
@@ -119,9 +130,10 @@ impl Rig {
             rig.ports.lock().unwrap().push(port.clone());
             let opened = rig.opened.clone();
             let released = rig.released.clone();
+            let gate = ExitGate(rig.hold_exit.clone());
             port.spawn_owner(move |_| {
                 opened.fetch_add(1, SeqCst);
-                Some(Stream(released))
+                Some((Stream(released), gate))
             })
             .is_some()
         })
@@ -190,6 +202,38 @@ fn open_duplex_frames(audio: &mut SessionAudio, rig: &Rig, frames: u32) {
     );
     assert!(audio.pull_capture().is_empty());
     wait(|| rig.opened() == 2);
+}
+
+#[test]
+fn d3_stop_observed_before_and_after_owner_exit() {
+    // A direct adapter has no outstanding owner activity between callbacks.
+    let (tx, direct) = std::sync::mpsc::sync_channel(1);
+    let start: Start = Arc::new(move |port| tx.try_send(port).is_ok());
+    let (mut a, _, first) = admitted(1, false, true, start).unwrap();
+    let rig = Rig::new(0);
+    let (mut b, _, second) = admitted(2, false, true, rig.start()).unwrap();
+    let (first, second) = (first.unwrap(), second.unwrap());
+    for peer in [&mut a, &mut b] {
+        peer.capture(&[1, 2, 0, 0, 0]);
+        peer.capture(&mic_formats());
+        peer.capture(&mic_open(2));
+        assert!(peer.pull_capture().is_empty());
+    }
+    let one = direct.try_recv().unwrap();
+    let two = rig.port(Direction::Capture);
+    assert!(one.record(&[0.5; 2]) && two.record(&[-1.0; 2]));
+    first.stop();
+    let immediate = first.state();
+    assert!(!one.record(&[0.5; 2]) && a.pull_capture().is_empty());
+    assert_eq!(b.pull_capture()[1], [48, 11, 6, 0, 128, 0, 128]);
+    rig.hold_exit.store(true, SeqCst);
+    second.stop();
+    wait(|| rig.released() == 1);
+    let after_drop = second.state();
+    rig.hold_exit.store(false, SeqCst);
+    assert!(!two.record(&[0.5; 2]) && b.pull_capture().is_empty());
+    wait(|| second.state() == State::Stopped);
+    assert_eq!((immediate, after_drop), (State::Stopped, State::Stopping));
 }
 
 #[test]
@@ -262,10 +306,13 @@ fn headless_two_panes_cancel_b_duplex_a_and_reoffer_handlers() {
 
     // The active capture direction can still be stopped explicitly; its owner
     // stream is released without a manual join.
+    rig.hold_exit.store(true, SeqCst);
     mic.stop();
     assert_eq!(mic.state(), State::Stopping);
+    assert!(!capture.active());
+    rig.hold_exit.store(false, SeqCst);
     assert!(a.pull_capture().is_empty());
-    wait(|| rig.released() == 2);
+    wait(|| rig.released() == 2 && mic.state() == State::Stopped);
     assert_eq!(mic.state(), State::Stopped);
     assert!(!capture.active());
     assert_eq!(capture.buffered(), 0);
@@ -338,7 +385,7 @@ fn headless_queue_saturation_progress_and_device_refusal_each_direction() {
     assert_eq!(mic.state(), State::Streaming);
     assert_eq!(rig.calls(), 2);
     mic.stop();
-    wait(|| rig.released() == 1);
+    wait(|| rig.released() == 1 && mic.state() == State::Stopped);
     assert_eq!(mic.state(), State::Stopped);
 
     // Refuse capture only: playback still opens and streams.
@@ -362,7 +409,7 @@ fn headless_queue_saturation_progress_and_device_refusal_each_direction() {
     assert_eq!(out.state(), State::Streaming);
     assert_eq!(rig.calls(), 2);
     out.stop();
-    wait(|| rig.released() == 1);
+    wait(|| rig.released() == 1 && out.state() == State::Stopped);
     assert_eq!(out.state(), State::Stopped);
 }
 
@@ -377,10 +424,12 @@ fn headless_stop_during_empty_disconnect_repeat_and_exit_are_counted() {
     assert!(a.pull_capture().is_empty()); // empty poll, capture opened
     wait(|| rig.opened() == 1);
     let old_mic = rig.port(Direction::Capture);
+    rig.hold_exit.store(true, SeqCst);
     mic.stop();
     assert_eq!(mic.state(), State::Stopping);
+    rig.hold_exit.store(false, SeqCst);
     assert!(a.pull_capture().is_empty());
-    wait(|| rig.released() == 1);
+    wait(|| rig.released() == 1 && mic.state() == State::Stopped);
     assert_eq!(mic.state(), State::Stopped);
     assert!(!old_mic.active());
     assert_eq!(old_mic.buffered(), 0);
@@ -393,12 +442,16 @@ fn headless_stop_during_empty_disconnect_repeat_and_exit_are_counted() {
     let old_mic = rig.port(Direction::Capture);
     assert!(old_mic.record(&[0.5; 8]));
     assert_eq!(a.pull_capture().len(), 2);
+    rig.hold_exit.store(true, SeqCst);
     a.finish();
     assert_eq!(
         (out.state(), mic.state()),
         (State::Stopping, State::Stopping)
     );
-    wait(|| rig.released() == 2);
+    rig.hold_exit.store(false, SeqCst);
+    wait(|| {
+        rig.released() == 2 && out.state() == State::Finished && mic.state() == State::Finished
+    });
     assert_eq!(
         (out.state(), mic.state()),
         (State::Finished, State::Finished)
@@ -1059,7 +1112,13 @@ fn headless_native_view_shows_handler_driven_statuses_and_ui_stop() {
 
     // Server CLOSE is shown as a refusal after the owner thread releases.
     assert!(audio.sound(&[1, 0, 0, 0]).is_empty());
-    wait(|| rig.released() == 1);
+    wait(|| {
+        rig.released() == 1
+            && has_text(
+                &tick(&mut app, &ctx, &mut time, vec![]),
+                "Playback: server refused",
+            )
+    });
     let shown = tick(&mut app, &ctx, &mut time, vec![]);
     assert!(has_text(&shown, "Playback: server refused"));
     assert!(!has_text(&shown, "Stop playback"));
@@ -1132,7 +1191,13 @@ fn headless_native_view_shows_handler_driven_statuses_and_ui_stop() {
         vec![egui::Event::PointerMoved(pos)],
     );
     tick(&mut app2, &ctx2, &mut t2, click(pos));
-    wait(|| rig.released() == 1);
+    wait(|| {
+        rig.released() == 1
+            && has_text(
+                &tick(&mut app2, &ctx2, &mut t2, vec![]),
+                "Microphone: stopped",
+            )
+    });
     let shown = tick(&mut app2, &ctx2, &mut t2, vec![]);
     assert!(has_text(&shown, "Microphone: stopped"));
     assert!(!has_text(&shown, "Stop microphone"));

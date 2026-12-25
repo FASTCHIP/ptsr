@@ -131,9 +131,18 @@ class SourceArchive(unittest.TestCase):
                     if reader is None:
                         self.fail(name)
                     self.assertEqual(reader.read(), src.read_bytes(), name)
-            for path in ('Cargo.lock', 'PREVIEW_BUILD', 'crates/ptsr-app/build.rs',
+            for path in ('Cargo.toml', 'Cargo.lock', 'PREVIEW_BUILD', 'LICENSE',
+                         'crates/ptsr-app/Cargo.toml', 'crates/ptsr-model/Cargo.toml',
+                         'crates/ptsr-app/build.rs', 'crates/ptsr-desktop/assets/ptsr.png',
                          'packaging/linux/ptsr.desktop', 'crates/ptsr-desktop/assets/fonts/LICENSE-OFL-1.1.txt'):
                 self.assertIn('ptsr-src/' + path, names)
+                self.assertEqual(tar.extractfile('ptsr-src/' + path).read(), (ROOT / path).read_bytes(), path)
+            spec = (ROOT / 'packaging/linux/ptsr.spec').read_text(encoding='utf8')
+            rpm = next(line.split()[1] for line in spec.splitlines() if line.startswith('Version:'))
+            self.assertEqual(rpm.replace('~', '-'), self.manifest['workspace']['package']['version'])
+            app = tomllib.loads(tar.extractfile('ptsr-src/crates/ptsr-app/Cargo.toml').read().decode('utf8'))
+            self.assertEqual([b['path'] for b in app['bin'] if b['name'] == 'ptsr'], ['src/main.rs'])
+            self.assertIn('ptsr-src/crates/ptsr-app/src/main.rs', names)
             self.assertFalse(any(set(n.split('/')) & {'target', 'qa', 'vendor', 'notices', 'tests'} for n in names))
         self.cli('--check', self.archive)
         second = self.tmp / 'second.tar.gz'
@@ -155,6 +164,26 @@ class SourceArchive(unittest.TestCase):
                 dest.write_bytes((ROOT / path).read_bytes())
         self.cli('--check', self.archive, tool=tool)
         return copy, tool
+
+    def test_cli_identity_inputs(self):
+        copy, tool = self.copy_checkout()
+        model = Path('crates/ptsr-model/Cargo.toml')
+        original = (copy / model).read_bytes()
+        stale = original.replace(b'\nversion.workspace = true', b'\nversion = "0.0.1"')
+        self.assertNotEqual(stale, original)
+        for path, data, error in [(model, stale, 'CLI version mismatch'),
+                                  (Path('PREVIEW_BUILD'), b' \r\n', 'invalid PREVIEW_BUILD')]:
+            with self.subTest(path=path):
+                dest = copy / path
+                output = self.tmp / (path.name + '.tar.gz')
+                try:
+                    dest.write_bytes(data)
+                    self.cli(output, error=error, tool=tool)
+                    self.assertFalse(output.exists())
+                    self.cli('--check', self.archive, error=error, tool=tool)
+                finally:
+                    dest.write_bytes((ROOT / path).read_bytes())
+        self.cli('--check', self.archive, tool=tool)
 
     def test_launcher_agrees_with_rpm(self):
         copy, tool = self.copy_checkout()

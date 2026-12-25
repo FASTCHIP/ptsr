@@ -168,9 +168,13 @@ pub fn run_with_queues(
     queue_root: Option<std::path::PathBuf>,
 ) -> eframe::Result<()> {
     run_audio_view(command_tx, event_rx, journal_dir, move |app| {
-        if let Some(root) = queue_root {
-            app.print_backend = Some(Arc::new(crate::print::DirectoryBackend::new(root)));
-        }
+        let directories = queue_root.map(|root| {
+            Arc::new(crate::print::DirectoryBackend::new(root))
+                as Arc<dyn crate::print::QueueBackend>
+        });
+        #[cfg(windows)]
+        let directories = Some(crate::print::system::stock(directories));
+        app.print_backend = directories;
         if let Some(discover) = discover {
             app.configure_audio_discovery(discover);
         }
@@ -208,6 +212,7 @@ fn run_audio_view(
 /// An independent view with no transport or persistent UI storage of its own.
 pub struct PtsrApp {
     ws: Workspace,
+    file_consent: rdp_delivery::file_clip::Consent,
     print_backend: Option<Arc<dyn crate::print::QueueBackend>>,
     audio_devices: Option<ptsr_model::rdp::audio::DeviceList>,
     audio_scan: Option<AudioScan>,
@@ -259,6 +264,7 @@ impl PtsrApp {
         ws.set_journal_dir(journal_dir);
         Self {
             ws,
+            file_consent: Default::default(),
             print_backend: None,
             audio_devices: None,
             audio_scan: None,
@@ -404,6 +410,8 @@ impl PtsrApp {
         ui.ctx().set_style_of(theme, style.clone());
         ui.set_style(style);
         if self.lock_screen(ui, lang) {
+            self.ws.file_panels.clear();
+            self.file_consent = Default::default();
             let active = self.ws.active;
             for tab in &mut self.ws.tabs {
                 if let crate::state::Content::Desktop(view) = &mut tab.content {
@@ -487,6 +495,9 @@ impl PtsrApp {
             self.narrow = narrow;
             self.sync_files();
             self.top(ui, lang, p);
+            if !blocked {
+                self.file_clip_bar(ui, lang);
+            }
             let (body, _) = ui.allocate_exact_size(
                 Vec2::new(
                     ui.available_width(),
@@ -1039,9 +1050,12 @@ impl PtsrApp {
             Self::submenu(ui, t("Сеанс", "Session"), |ui| {
                 self.session_buttons(ui, lang, false, true)
             });
+            // Keep the command rows contiguous without shrinking their hit targets.
+            ui.spacing_mut().item_spacing.y = 0.;
         }
         ui.separator();
         self.connection_menu(ui, lang);
+        self.file_clip_menu(ui, lang);
         ui.separator();
         self.management_menu(ui, lang, can_edit);
         if !wide {

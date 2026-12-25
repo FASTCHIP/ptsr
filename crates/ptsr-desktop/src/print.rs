@@ -1,9 +1,8 @@
 //! Queue choice and one-shot delivery of a collected PRN1 print job.
 //!
 //! The bytes arrive through the RDP printer channel and live only in this
-//! pane's memory. Nothing here discovers printers, queries the OS spooler,
-//! opens a network connection or writes a file by itself: the host supplies a
-//! [`QueueBackend`], and the stock backend offers local virtual PRN printers.
+//! pane's memory. On explicit choice the stock [`QueueBackend`] offers
+//! virtual PRN printers and, on Windows, local system queues.
 //! Delivery happens only after the person chooses one offered queue,
 //! checks it without sending a document, and explicitly allows one submission.
 //!
@@ -15,6 +14,10 @@
 
 mod queue;
 pub(crate) mod spool;
+#[cfg(any(windows, test))]
+pub(crate) mod system;
+#[cfg(test)]
+mod system_tests;
 #[cfg(test)]
 mod tests;
 
@@ -23,7 +26,7 @@ use ptsr_model::Language;
 use std::{
     sync::Arc,
     sync::mpsc::{Receiver, TryRecvError, sync_channel},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -64,12 +67,18 @@ pub(crate) enum SelectionFailure {
     NotConfirmed,
     /// The local submission could not be started at all.
     NotStarted,
+    UnsupportedText,
 }
 
 impl SelectionFailure {
     pub(crate) fn message(self, lang: Language) -> String {
         let t = |a, b| lang.text(a, b);
         match self {
+            Self::UnsupportedText => t(
+                "Нужен текст UTF-8 (ASCII и русские буквы) без команд, до 8 страниц по 48 строк, до 72 знаков в строке. Задание осталось в памяти.",
+                "Plain UTF-8 text (ASCII and Russian letters) without commands required. Up to 8 pages of 48 lines, 72 characters per line. Job kept in memory.",
+            )
+            .to_owned(),
             Self::Probe(QueueRefusal::Unavailable) => t(
                 "Очередь недоступна или не принимает такие задания. Ничего не отправлено; задание осталось в памяти.",
                 "Queue unavailable or incompatible. Nothing was sent; the job is still in memory.",
@@ -175,8 +184,8 @@ impl Selection {
         ui.heading(t("Выбор очереди печати", "Choose print queue"));
         ui.label(format!("PRN1 · {size} {}", t("байт", "bytes")));
         ui.label(t(
-            "Данные сервера не проверены. Отправка необратима; подтверждение очереди не доказывает печать. Клиент не опрашивает системный спулер: очереди предоставляет хост.",
-            "Server data is untrusted. Submission cannot be undone; queue acceptance does not prove printing. The client does not query the system spooler: queues are offered by the host.",
+            "Данные сервера не проверены. Отправка необратима; подтверждение очереди не доказывает печать.",
+            "Server data is untrusted. Submission cannot be undone; queue acceptance does not prove printing.",
         ));
 
         if let Some(rx) = self.loading.take() {
@@ -264,6 +273,11 @@ impl Selection {
             return false;
         }
         if self.catalog.queues().is_empty() {
+            #[cfg(windows)]
+            ui.small(t(
+                "Windows: только локальные USB с драйверами HP LaserJet, HP Universal Printing PCL 6 или Microsoft IPP Class Driver.",
+                "Windows: local USB only, with HP LaserJet, HP Universal Printing PCL 6 or Microsoft IPP Class Driver.",
+            ));
             ui.label(t(
                 "Нет доступных очередей. Задание можно только сохранить в файл.",
                 "No queues are available. The job can only be saved to a file.",
@@ -300,6 +314,11 @@ impl Selection {
                         ui.small(t(
                             "Виртуальный принтер: очередь в памяти, не ранее чем через 5 с — новый файл .prn в указанной папке. Не системная печать. Не закрывайте приложение до завершения.",
                             "Virtual printer: in-memory queue, then a new .prn file in this folder after at least 5 s. No system printing. Keep the application open until completion.",
+                        ));
+                    } else if queue.text_only() {
+                        ui.small(t(
+                            "Windows USB · Системная печать UTF-8 (ASCII и русские буквы): до 8 страниц по 48 строк, до 72 знаков в строке, LF/CRLF, возможен конечный FF. Не RAW.",
+                            "Windows USB · System printing of UTF-8 (ASCII and Russian letters): up to 8 pages of 48 lines, 72 characters per line, LF/CRLF, optional final FF. Not RAW.",
                         ));
                     } else if queue.synthetic() {
                         ui.small(t(
@@ -499,6 +518,10 @@ impl Selection {
             });
             return Err(bytes);
         }
+        if !checked.queue.supports(&bytes) {
+            self.failure = Some(SelectionFailure::UnsupportedText);
+            return Err(bytes);
+        }
         match Delivery::start(checked.queue, bytes) {
             Ok(delivery) => Ok(delivery),
             Err(bytes) => {
@@ -551,8 +574,23 @@ struct PendingSubmit {
 struct AcceptedJob {
     id: JobId,
     state: JobState,
+    status_lost: bool,
+    resolve_by: Option<Instant>,
     cancel: Option<Receiver<CancelEvent>>,
     cancel_outcome: Option<CancelOutcome>,
+}
+
+impl AcceptedJob {
+    // Allow the other operation to finish (2 s status delay + 20 s service
+    // budget and scheduling margin). Pending replies never renew this window.
+    fn await_counterpart(&mut self) {
+        let deadline = self
+            .resolve_by
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(25));
+        if Instant::now() >= *deadline {
+            self.state = JobState::Unknown;
+        }
+    }
 }
 
 /// One submission of the job to one chosen queue. The job is never replayed:
@@ -661,6 +699,8 @@ impl Delivery {
                     self.job = Some(AcceptedJob {
                         id: job,
                         state: JobState::Pending,
+                        status_lost: false,
+                        resolve_by: None,
                         cancel: pending.cancelling,
                         cancel_outcome: None,
                     });
@@ -690,40 +730,46 @@ impl Delivery {
             };
             if let Some(event) = outcome {
                 job.cancel = None;
-                let valid = event
-                    .as_ref()
-                    .is_some_and(|e| e.queue == self.id && e.job == job.id);
-                if valid {
-                    let outcome = event.expect("checked").outcome;
-                    match outcome {
-                        CancelOutcome::Cancelled => {
+                match event {
+                    Some(e) if e.queue == self.id && e.job == job.id => {
+                        job.cancel_outcome = Some(e.outcome);
+                        if e.outcome == CancelOutcome::Cancelled {
                             job.state = JobState::Cancelled;
-                            job.cancel_outcome = Some(outcome);
-                        }
-                        CancelOutcome::TooLate => job.cancel_outcome = Some(outcome),
-                        CancelOutcome::Unknown => {
-                            job.state = JobState::Unknown;
-                            job.cancel_outcome = Some(outcome);
                         }
                     }
+                    None => job.cancel_outcome = Some(CancelOutcome::Unknown),
+                    Some(_) => {} // Not our job.
                 }
-                // A report about another job is ignored; status polling stays.
             }
         }
-        if job.state == JobState::Pending
-            && let Some(queue) = &self.queue
-            && let Some(event) = queue.status(job.id)
-            && event.queue == self.id
-            && event.job == job.id
-        {
-            match event.state {
-                JobState::Completed
-                | JobState::Failed
-                | JobState::Cancelled
-                | JobState::Unknown => {
-                    job.state = event.state;
+        if job.state != JobState::Pending {
+            return;
+        }
+        // Unknown describes only its own operation. A missing status may
+        // still be explained by cancellation, and vice versa.
+        if !job.status_lost {
+            let status = self
+                .queue
+                .as_ref()
+                .and_then(|queue| queue.status(job.id))
+                .filter(|e| e.queue == self.id && e.job == job.id);
+            match status.map(|e| e.state) {
+                Some(JobState::Unknown) => job.status_lost = true,
+                Some(JobState::Pending) if job.cancel_outcome == Some(CancelOutcome::Unknown) => {
+                    job.await_counterpart();
                 }
-                JobState::Pending => {}
+                Some(state) => job.state = state,
+                None if job.cancel_outcome == Some(CancelOutcome::Unknown) => {
+                    job.state = JobState::Unknown;
+                }
+                None => {}
+            }
+        }
+        if job.status_lost {
+            if job.cancel.is_some() {
+                job.await_counterpart();
+            } else {
+                job.state = JobState::Unknown;
             }
         }
     }
@@ -759,19 +805,13 @@ impl Delivery {
         let Some(job) = self.job.as_mut() else {
             return;
         };
-        if job.state != JobState::Pending
-            || job.cancel.is_some()
-            || job.cancel_outcome == Some(CancelOutcome::TooLate)
-        {
+        if job.state != JobState::Pending || job.cancel.is_some() || job.cancel_outcome.is_some() {
             return;
         }
         let id = job.id;
         match worker("ptsr-print-cancel", move || queue.cancel(id)) {
             Some(rx) => job.cancel = Some(rx),
-            None => {
-                job.state = JobState::Unknown;
-                job.cancel_outcome = Some(CancelOutcome::Unknown);
-            }
+            None => job.cancel_outcome = Some(CancelOutcome::Unknown),
         }
     }
 
@@ -893,6 +933,13 @@ impl Delivery {
                             Language::En => format!("Cancelling job #{id} in the queue…"),
                         });
                     });
+                    return self.leave_waiting(ui, lang, blocked);
+                }
+                if cancel_outcome == Some(CancelOutcome::Unknown) {
+                    ui.small(t(
+                        "Отмена не подтверждена. Ожидание статуса задания…",
+                        "Cancellation unconfirmed. Waiting for job status…",
+                    ));
                     return self.leave_waiting(ui, lang, blocked);
                 }
                 if cancel_outcome == Some(CancelOutcome::TooLate) {

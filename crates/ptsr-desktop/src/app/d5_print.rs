@@ -126,6 +126,55 @@ fn compact_click(h: &mut Harness, name: &str, scroll: bool) {
 }
 
 #[test]
+fn d5_system_print_consent_ru_en() {
+    for lang in [Language::Ru, Language::En] {
+        let mut h = Harness::new(lang);
+        let (tx, calls) = sync_channel(4);
+        let key = "Lab\tUSB002\tHP LaserJet";
+        let service = move |request: String| {
+            if request == "list\n" {
+                return Some(key.to_owned());
+            }
+            if request == format!("probe\t{key}\n") {
+                return Some(format!("ready\t{key}"));
+            }
+            tx.try_send(request).unwrap();
+            None
+        };
+        h.app.print_backend = Some(crate::print::system::combined(None, Arc::new(service)));
+        let (pane, job, _stage) = h.open();
+        let text = "Ёж\r\n".repeat(49);
+        job.try_send(text.as_bytes().to_vec()).unwrap();
+        drop(job);
+        let t = |a, b| lang.text(a, b);
+        h.wait(t("Выбрать принтер…", "Choose printer…"));
+        h.click(t("Выбрать принтер…", "Choose printer…"));
+        h.wait(t("Системная печать UTF-8", "System printing of UTF-8"));
+        h.click("Lab · win:USB002:HP LaserJet:Lab");
+        h.click(t(
+            "Проверить без отправки задания",
+            "Check without sending job",
+        ));
+        h.wait(t("Очередь готова", "Queue ready"));
+        let send = t("Отправить один раз", "Send once");
+        h.click(send);
+        assert!(calls.try_recv().is_err());
+        assert!(matches!(print_of(&h.app, pane), Some(PrintJob::Ready(_))));
+        h.click(t(
+            "Разрешаю отправку в эту очередь",
+            "I allow sending to this queue",
+        ));
+        h.click(send);
+        h.wait(t("Доставка не подтверждена", "Delivery unconfirmed"));
+        assert_eq!(
+            calls.try_recv().unwrap(),
+            format!("send\t{key}\t{}\n{text}", text.len())
+        );
+        assert!(calls.try_recv().is_err());
+    }
+}
+
+#[test]
 fn d5_compact_long_catalog_cancel_then_deliver_only_to_last_queue() {
     let mut h = Harness::new(Language::En);
     let outputs: Vec<_> = (1..=64)

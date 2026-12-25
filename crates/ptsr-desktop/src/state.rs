@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) enum RdpOnce {
+    FileClip(ptsr_model::rdp::clipboard::files::FilePolicy),
     Peripheral(ptsr_model::rdp::peripheral::Descriptor),
     Audio {
         playback: bool,
@@ -661,6 +662,7 @@ pub(crate) struct Workspace {
     pub drive: RdpDrive,
     /// Open connections that are still timing, keyed by pane.
     sessions: HashMap<PaneId, SessionStart>,
+    pub file_panels: HashMap<PaneId, crate::rdp_delivery::file_clip::Panel>,
     pub notice: String,
     pub challenges: VecDeque<Challenge>,
     pub geometry: (u16, u16),
@@ -719,6 +721,7 @@ impl Workspace {
             share: RdpShare::default(),
             drive: RdpDrive::default(),
             sessions: HashMap::new(),
+            file_panels: HashMap::new(),
             notice: String::new(),
             challenges: VecDeque::new(),
             geometry: (80, 24),
@@ -1257,6 +1260,9 @@ impl Workspace {
     pub fn set_active(&mut self, next: Option<PaneId>) {
         if self.active != next {
             if let Some(previous) = self.active {
+                if let Some(panel) = self.file_panels.get_mut(&previous) {
+                    panel.cancel_local();
+                }
                 if let Some(tab) = self.tab_mut(previous)
                     && let Content::Desktop(view) = &mut tab.content
                 {
@@ -1550,12 +1556,30 @@ impl Workspace {
         let mut audio_choice = None;
         let mut tone = None;
         let mut reader_requested = std::sync::Weak::new();
+        let mut file_panel = None;
         let mut device = None;
         let no_drive_or_text =
             matches!(once, Some(RdpOnce::NoDriveOrText | RdpOnce::Peripheral(_)));
         let command = if let Some(once) = once {
             let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
             match once {
+                RdpOnce::FileClip(policy) => {
+                    let (panel, link) = ptsr_model::rdp::clipboard::files::file_pair(policy)?;
+                    if !self.send(Command::PrepareFileClip {
+                        pane,
+                        target: target.clone(),
+                        link,
+                    }) {
+                        return None;
+                    }
+                    file_panel = Some(panel);
+                    Command::ConnectChecked {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                    }
+                }
                 RdpOnce::Audio {
                     playback,
                     capture,
@@ -1663,6 +1687,9 @@ impl Workspace {
         if !self.send(command) {
             return None;
         }
+        if let Some(panel) = file_panel {
+            self.file_panels.insert(pane, panel.into());
+        }
         Some(Tab {
             id: pane,
             stage: Stage::Connecting,
@@ -1704,6 +1731,7 @@ impl Workspace {
     }
     // A disconnected tab can outlive the session and even its successor.
     fn finish_session(&mut self, pane: PaneId) {
+        self.file_panels.remove(&pane);
         if let Some(session) = self.sessions.remove(&pane)
             && let Some(since) = session.since
         {

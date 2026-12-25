@@ -242,8 +242,20 @@ impl PtsrApp {
                 return false;
             }
             timer.locked_at = Some(frame);
-            if matches!(self.dialog, Some(Dialog::WindowLock(_))) {
-                self.dialog = None;
+            // Consent must not cross a lock boundary. Leave pending reads,
+            // submitted saves and delivery failures intact.
+            match &mut self.dialog {
+                Some(Dialog::WindowLock(_)) => self.dialog = None,
+                Some(Dialog::Security(form)) => {
+                    if matches!(form.stop, crate::forms::LiveStop::Confirm { .. }) {
+                        form.stop = crate::forms::LiveStop::Idle;
+                    }
+                    form.refresh_held = false;
+                }
+                _ => {}
+            }
+            if let crate::state::SecurityState::Ready { confirming, .. } = &mut self.ws.security {
+                *confirming = None;
             }
             self.challenge_secret = Secret::default();
             self.shown_interactive = None;

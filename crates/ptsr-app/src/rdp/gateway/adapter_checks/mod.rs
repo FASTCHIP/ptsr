@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::oneshot;
 
+#[cfg(feature = "desktop")]
+mod active;
 mod pinned;
 
 struct Memory<const INPUT: bool = false> {
@@ -178,6 +180,57 @@ async fn mstsgu_policy_or_banner_stops_before_first_rdp_byte() {
         assert_eq!(direct.load(Ordering::SeqCst), 0);
         no_more_prompts(&mut rx, &mut vec![]);
     }
+}
+
+#[tokio::test]
+async fn d8_peer_eof_ends_target_inspection_without_fallback() {
+    let (lane, _halt, mut rx) = fixture(Language::En);
+    let (driver, mut remote) = pair();
+    let stages = driver.stages.clone();
+    let direct = Arc::new(AtomicUsize::new(0));
+    let store = FakeStore::new(Some(selected()), None);
+    let task = client(
+        lane.clone(),
+        store.clone(),
+        mstsgu::adapter(driver),
+        Some(selected()),
+        direct.clone(),
+    );
+    sign_in(&lane, &mut rx, &stages, None).await;
+    let mut request = [0; 19];
+    timeout(Duration::from_secs(2), remote.read_exact(&mut request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&request[..6], &[3, 0, 0, 19, 14, 0xe0]);
+    let mut checking = false;
+    for event in rx.try_iter() {
+        let Event::State {
+            pane,
+            stage: Stage::Connecting,
+            message,
+        } = event
+        else {
+            panic!("unexpected event before EOF")
+        };
+        assert_eq!(pane, lane.id);
+        checking |= message.contains("Checking target TLS");
+    }
+    assert!(checking);
+    assert!(!task.is_finished());
+
+    // Half-close only the independent peer. No cancellation or injected error.
+    remote.shutdown().await.unwrap();
+    let err = finish(task).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Fault>(),
+        Some(&Fault::Inspect(InspectFault::Channel("I/O")))
+    );
+    assert!(err.to_string().contains("NLA did not start"));
+    closed(&mut remote).await;
+    assert_eq!(direct.load(Ordering::SeqCst), 0);
+    assert_eq!(store.remembered(), 0);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 }
 
 #[tokio::test]

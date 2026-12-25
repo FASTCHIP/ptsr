@@ -2,6 +2,206 @@ use super::*;
 use crate::rdp_delivery::{Direction::*, Inbox, Receipt, Sample};
 use ptsr_model::rdp::{DriveAccess::*, clipboard::Policy};
 
+#[test]
+fn file_clip_ui_checked_login_selection_confirmation_and_revocation() {
+    use ptsr_model::rdp::clipboard::files::*;
+    let (mut app, ctx, tx, commands) = fixture_rdp();
+    app.ws.pick("rdp");
+    select(&mut app, &ctx, 0.4, "PTSR  ▾");
+    frame(&mut app, &ctx, 0.5, vec![]);
+    select(&mut app, &ctx, 0.8, "Файл RDP…");
+    let out = frame(&mut app, &ctx, 1.0, vec![]);
+    assert!(!has_text(&out, "Подключить разово"));
+    select(&mut app, &ctx, 1.3, "Разрешить предложение файла");
+    select(&mut app, &ctx, 1.6, "Разрешить приём файла");
+    select(&mut app, &ctx, 1.9, "Подключить разово");
+    let pane = app.ws.active.unwrap();
+    let mut link = commands
+        .try_iter()
+        .find_map(|c| match c {
+            Command::PrepareFileClip { pane: p, link, .. } if p == pane => Some(link),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::ConnectChecked { pane: p, .. }) if p == pane)
+    );
+    connect(&tx, pane);
+    let mut view = FileView {
+        generation: Generation::default(),
+        policy: link.policy(),
+        state: FileState::Idle,
+    };
+    assert!(view.policy.send && view.policy.receive);
+    link.publish(Some(view.clone()), None);
+    let item = MemoryFile {
+        name: "data.bin".into(),
+        bytes: vec![0, 255, 1],
+    };
+    assert!(app.attach_rdp_file(pane, item));
+    assert!(app.take_rdp_attachment(pane).is_none());
+    select(&mut app, &ctx, 2.3, "Выбрать вложение");
+    assert!(link.decision(false).is_none());
+    select(&mut app, &ctx, 2.6, "Предложить один раз");
+    let FileAction::Offer(file) = link.decision(false).unwrap().action else {
+        panic!("expected one selection");
+    };
+    assert!(file.bytes == [0, 255, 1]);
+    assert!(app.take_rdp_attachment(pane).is_none());
+    let remote = || MemoryFile {
+        name: "remote.bin".into(),
+        bytes: vec![8, 13, 21, 34],
+    };
+    view.generation = Generation::default();
+    view.state = FileState::Offered;
+    link.publish(Some(view.clone()), Some(file));
+    assert!(app.take_rdp_attachment(pane).is_none());
+    select(&mut app, &ctx, 2.9, "Запросить имя и размер");
+    let inspect = link.decision(false).unwrap();
+    assert!(matches!(inspect.action, FileAction::Inspect));
+    view.state = FileState::Confirm {
+        name: remote().name,
+        size: remote().bytes.len(),
+    };
+    link.publish(Some(view.clone()), None);
+    select(&mut app, &ctx, 3.2, "Принять в память");
+    let confirm = link.decision(false).unwrap();
+    assert!(matches!(confirm.action, FileAction::Accept));
+    assert!(confirm.generation == inspect.generation);
+    view.state = FileState::Complete;
+    link.publish(Some(view), Some(remote()));
+    assert!(app.take_rdp_attachment(pane).is_none());
+    select(&mut app, &ctx, 3.5, "Забрать в память");
+    let collect = link.decision(false).unwrap();
+    assert!(matches!(collect.action, FileAction::Collect));
+    assert!(app.take_rdp_attachment(pane).is_none());
+    link.publish(None, Some(remote()));
+    let out = frame(&mut app, &ctx, 3.6, vec![]);
+    assert!(has_text(&out, "Получено в память"));
+    assert!(!has_text(&out, "Выбрать вложение"));
+    assert!(!has_text(&out, "Предложить один раз"));
+    let received = app.take_rdp_attachment(pane).unwrap();
+    assert!(received.name == remote().name && received.bytes == remote().bytes);
+    assert!(app.take_rdp_attachment(pane).is_none());
+    link.publish(None, Some(remote()));
+    assert!(app.take_rdp_attachment(pane).is_none());
+    assert!(link.decision(false).is_none());
+    select(&mut app, &ctx, 3.9, "Отключить файлы RDP");
+    assert!(!link.policy().enabled());
+}
+
+#[cfg(windows)]
+#[test]
+fn file_clip_drop_needs_fresh_position_and_two_confirmations() {
+    use ptsr_model::rdp::clipboard::files::*;
+    let (mut app, ctx, tx, commands) = fixture_rdp();
+    app.pick_profile("rdp", true);
+    let other = app.ws.active.unwrap();
+    app.ws.pick("rdp");
+    select(&mut app, &ctx, 0.4, "PTSR  ▾");
+    frame(&mut app, &ctx, 0.5, vec![]);
+    select(&mut app, &ctx, 0.8, "Файл RDP…");
+    select(&mut app, &ctx, 1.3, "Разрешить предложение файла");
+    select(&mut app, &ctx, 1.6, "Подключить разово");
+    let pane = app.ws.active.unwrap();
+    assert_ne!(pane, other);
+    let mut link = commands
+        .try_iter()
+        .find_map(|c| match c {
+            Command::PrepareFileClip { pane: p, link, .. } if p == pane => Some(link),
+            _ => None,
+        })
+        .unwrap();
+    assert!(link.policy().send && !link.policy().receive);
+    connect(&tx, pane);
+    let mut view = FileView {
+        generation: Generation::default(),
+        policy: link.policy(),
+        state: FileState::Idle,
+    };
+    link.publish(Some(view.clone()), None);
+    let own = tempfile::tempdir().unwrap();
+    let path = own.path().join("sample.bin");
+    std::fs::write(&path, [1, 0, 255]).unwrap();
+    let zone = "⇩ Перетащите один файл RDP (до 4 МиБ)";
+    let initial = frame(&mut app, &ctx, 2.2, vec![]);
+    assert!(has_text(&initial, zone));
+    assert!(!has_text(&initial, "Только из памяти"));
+    let read = "Прочитать в память";
+    let offer = "Предложить один раз";
+    let pos = label(&frame(&mut app, &ctx, 2.3, vec![]), zone);
+    let moved = || vec![egui::Event::PointerMoved(pos)];
+    let drop_at = |app: &mut PtsrApp, time, events, focused, count| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 720.0))),
+                time: Some(time),
+                focused,
+                events,
+                dropped_files: vec![
+                    egui::DroppedFile {
+                        path: Some(path.clone()),
+                        ..Default::default()
+                    };
+                    count
+                ],
+                ..Default::default()
+            },
+            |ui| app.show(ui),
+        )
+    };
+    frame(&mut app, &ctx, 2.4, moved());
+    drop_at(&mut app, 2.5, vec![], true, 1);
+    drop_at(&mut app, 2.6, moved(), true, 2);
+    let idle = frame(&mut app, &ctx, 2.7, vec![]);
+    assert!(has_text(&idle, zone) && !has_text(&idle, read));
+    drop_at(&mut app, 2.8, moved(), false, 1);
+    assert!(!has_text(&frame(&mut app, &ctx, 2.9, vec![]), read));
+    let await_confirmation = |app: &mut PtsrApp, start: f64| {
+        assert!((1..100).any(|n| {
+            let out = frame(app, &ctx, start + f64::from(n) * 0.001, vec![]);
+            assert!(!has_text(&out, offer));
+            has_text(&out, read)
+        }));
+    };
+    drop_at(&mut app, 3.0, moved(), true, 1);
+    await_confirmation(&mut app, 3.0);
+    app.ws.focus(other);
+    app.ws.focus(pane);
+    assert!(!has_text(&frame(&mut app, &ctx, 3.2, vec![]), read));
+    drop_at(&mut app, 3.3, moved(), true, 1);
+    await_confirmation(&mut app, 3.3);
+    view.generation = Generation::default();
+    link.publish(Some(view), None);
+    assert!(!has_text(&frame(&mut app, &ctx, 3.5, vec![]), read));
+    drop_at(&mut app, 3.6, moved(), true, 1);
+    await_confirmation(&mut app, 3.6);
+    assert!(link.decision(false).is_none());
+    select(&mut app, &ctx, 4.0, read);
+    assert!((1..100).any(|n| {
+        let out = frame(&mut app, &ctx, 4.0 + f64::from(n) * 0.01, vec![]);
+        has_text(&out, offer)
+    }));
+    assert!(app.take_rdp_attachment(pane).is_none());
+    assert!(link.decision(false).is_none());
+    select(&mut app, &ctx, 5.2, offer);
+    assert!(link.decision(true).is_none());
+    let FileAction::Offer(file) = link.decision(false).unwrap().action else {
+        panic!("expected a local file");
+    };
+    assert!(file.name == "sample.bin" && file.bytes == [1, 0, 255]);
+    assert!(link.decision(false).is_none());
+    assert!(app.take_rdp_attachment(pane).is_none());
+    tx.send(Event::State {
+        pane,
+        stage: Stage::Connecting,
+        message: String::new(),
+    })
+    .unwrap();
+    frame(&mut app, &ctx, 5.4, vec![]);
+    assert!(!link.policy().enabled());
+}
+
 fn connect(tx: &Sender<Event>, pane: PaneId) {
     tx.send(Event::State {
         pane,

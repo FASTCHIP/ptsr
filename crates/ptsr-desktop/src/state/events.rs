@@ -185,8 +185,23 @@ impl Workspace {
                         self.durations.record(id, u128::from(*ms), DURATION_LIMIT);
                     }
                 }
-                if let SecurityState::Ready { targets, stale, .. } = &mut self.security {
+                if let SecurityState::Ready {
+                    targets,
+                    stale,
+                    data,
+                    ..
+                } = &mut self.security
+                {
                     *stale |= !snapshot.sharing_rdp_text().eq(targets.iter());
+                    // Drive counts don't identify the owners. A profile without
+                    // clipboard permission can still be a drive recipient.
+                    if data.drives.any() {
+                        let rdp = |p: &&ProfileMeta| p.protocol == Protocol::Rdp;
+                        let previous = self.snapshot.profiles.iter().filter(rdp);
+                        if !snapshot.profiles.iter().filter(rdp).eq(previous) {
+                            self.security = SecurityState::Unavailable;
+                        }
+                    }
                 }
                 self.snapshot = snapshot;
                 self.ready = true;
@@ -222,6 +237,14 @@ impl Workspace {
                 message,
             } => {
                 let mut reached_connected = false;
+                if matches!(stage, Stage::Connecting | Stage::Closed | Stage::Failed) {
+                    self.drive.absent.remove(&pane);
+                }
+                if stage == Stage::Connecting
+                    && self.tab(pane).is_some_and(|t| t.stage == Stage::Connected)
+                {
+                    self.file_panels.remove(&pane);
+                }
                 if let Some(tab) = self.tab_mut(pane).filter(|tab| {
                     !tab.ended()
                         && (tab.stage != Stage::Connected
@@ -440,8 +463,18 @@ impl Workspace {
                     .tab_mut(pane)
                     .filter(|tab| tab.stage == Stage::Connected)
                     && let Content::Desktop(view) = &mut tab.content
+                    && let Some(screen) = view.screen_id()
                 {
                     view.set_drive_access(access);
+                    if access.is_none() {
+                        // Tabs can also be removed locally, without a Closed event.
+                        self.drive
+                            .absent
+                            .retain(|id, _| self.tabs.iter().any(|tab| tab.id == *id));
+                        self.drive.absent.insert(pane, screen);
+                    } else {
+                        self.drive.absent.remove(&pane);
+                    }
                 }
             }
             // The drive channel's own verdict, keyed by profile so the grant page

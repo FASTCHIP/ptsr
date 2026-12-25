@@ -279,6 +279,11 @@ pub(super) async fn establish<T: Send + 'static>(
     if backend.needs_input() && (!route.requires_login() || route.identity().is_empty()) {
         return Err(Fault::AuthUnavailable(AUTH_API).into_error(lane));
     }
+    progress::status(
+        lane,
+        "RD Gateway: проверка подлинности шлюза…",
+        "RD Gateway: checking gateway identity…",
+    )?;
     let (signal, cancel) = tokio::sync::watch::channel(false);
     let stop = StopSocket::Gateway(signal, Arc::default());
     let verifier = backend.clone();

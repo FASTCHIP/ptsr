@@ -2547,6 +2547,88 @@ fn partial_stop_queue(text: bool) {
 }
 
 #[test]
+fn security_drive_unknown_is_not_a_confirmed_absence() {
+    use super::tests::click_text;
+    use ptsr_model::rdp::DriveAccess::SingleFile;
+
+    for lang in [Language::Ru, Language::En] {
+        let (mut app, ctx, tx, commands) = fixture_rdp();
+        app.ws.snapshot.settings.language = lang;
+        let state = |pane, stage| {
+            tx.send(Event::State {
+                pane,
+                stage,
+                message: String::new(),
+            })
+            .unwrap();
+        };
+        let attach = |pane, screen| tx.send(Event::RdpScreen { pane, screen }).unwrap();
+        let drive = |pane, access| tx.send(Event::RdpDriveAccess { pane, access }).unwrap();
+        let [a, b] = std::array::from_fn(|_| {
+            app.pick_profile("rdp", true);
+            let id = app.ws.active.unwrap();
+            state(id, Stage::Connected);
+            drive(id, None); // Before attachment: not evidence for the next screen.
+            attach(id, Screen::default());
+            id
+        });
+        assert_ne!(a, b);
+        drive(b, None);
+        frame(&mut app, &ctx, 0.1, vec![]);
+        commands.try_iter().for_each(drop);
+        click_text(&mut app, &ctx, 0.5, lang.text("Безопасность…", "Security…"));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::ReadSecurityOverview { .. })
+        ));
+        let unknown = lang.text("Нет данных о P:", "P: status unknown:");
+        let absent = lang.text("Без доступа к P:", "No P: access:");
+        let stop = lang.text(
+            "Отключить P: во всех панелях…",
+            "Disconnect P: in all panes…",
+        );
+        let check = |out: &FullOutput, missing, off, active| {
+            for (name, count) in [(unknown, missing), (absent, off)] {
+                if count == 0 {
+                    assert!(!has_text(out, name));
+                } else {
+                    label(out, &format!("{name} {count}"));
+                }
+            }
+            assert_eq!(node(out, stop).is_some(), active);
+            assert_no_overview_requests(&commands);
+        };
+        check(&frame(&mut app, &ctx, 0.8, vec![]), 1, 1, false);
+        drive(a, None);
+        check(&frame(&mut app, &ctx, 1., vec![]), 0, 2, false);
+        let next = Screen::default();
+        attach(a, next.clone());
+        check(&frame(&mut app, &ctx, 1.2, vec![]), 1, 1, false);
+        drive(a, None);
+        attach(a, next);
+        check(&frame(&mut app, &ctx, 1.4, vec![]), 0, 2, false);
+        state(a, Stage::Connecting);
+        state(a, Stage::Connected);
+        drive(b, Some(SingleFile));
+        check(&frame(&mut app, &ctx, 1.6, vec![]), 1, 0, true);
+        click_text(&mut app, &ctx, 2., stop);
+        assert_no_overview_requests(&commands);
+        click_text(
+            &mut app,
+            &ctx,
+            2.4,
+            lang.text("Подтвердить отключение P:", "Confirm disconnecting P:"),
+        );
+        assert!(matches!(commands.try_recv(), Ok(Command::StopRdpDrive { pane }) if pane == b));
+        check(&frame(&mut app, &ctx, 2.6, vec![]), 1, 0, true);
+        drive(b, None);
+        check(&frame(&mut app, &ctx, 2.8, vec![]), 1, 1, false);
+        state(a, Stage::Closed);
+        check(&frame(&mut app, &ctx, 3., vec![]), 0, 1, false);
+    }
+}
+
+#[test]
 fn security_counts_live_panes_even_when_the_saved_profile_is_the_same() {
     use ptsr_model::rdp::DriveAccess::{ReadOnlyFolder, SingleFile, WritableFolder};
     let (mut app, ctx, tx, commands) = fixture_rdp();
@@ -4024,6 +4106,239 @@ fn live_stop_is_pane_scoped_and_localized_in_both_languages() {
             has_text(&a_again, &drive_rw),
             "stopping the neighbour's drive leaves this pane's drive in place"
         );
+    }
+}
+
+#[test]
+fn security_saved_drive_rejects_replaced_profile() {
+    use super::tests::click_text;
+    for lang in [Language::Ru, Language::En] {
+        let (mut app, ctx, tx, commands) = fixture_rdp();
+        app.ws.snapshot.settings.language = lang;
+        click_text(&mut app, &ctx, 0.3, lang.text("Безопасность…", "Security…"));
+        let Command::ReadSecurityOverview { request } = commands.try_recv().unwrap() else {
+            panic!("expected overview")
+        };
+        tx.send(Event::SecurityOverview {
+            request,
+            overview: Some(ptsr_model::SecurityOverview {
+                ssh_pins: 0,
+                rdp_pins: 0,
+                drives: ptsr_model::DriveOverview {
+                    files: 1,
+                    ..Default::default()
+                },
+                to_remote: 0,
+                to_local: 0,
+                drafts_used: None,
+            }),
+        })
+        .unwrap();
+        let choose = lang.text(
+            "Отозвать доступ к файлам и папкам…",
+            "Revoke file and folder access…",
+        );
+        let confirm = lang.text("Подтвердить отзыв", "Confirm revocation");
+        click_text(&mut app, &ctx, 0.7, choose);
+        let before = frame(&mut app, &ctx, 0.9, vec![]);
+        let at = label(&before, confirm);
+        let mut book = app.ws.snapshot.clone();
+        book.profiles.last_mut().unwrap().host = "replacement.invalid".into();
+        tx.send(Event::Snapshot(book)).unwrap();
+        click_at(&mut app, &ctx, 1.2, at);
+        assert!(commands.try_recv().is_err(), "sent after recipient change");
+        let after = frame(&mut app, &ctx, 1.3, vec![]);
+        assert!(node(&after, confirm).is_none() && node(&after, choose).is_none());
+        assert!(has_text(
+            &after,
+            lang.text(
+                "Сводка недоступна. Повторите запрос.",
+                "Overview unavailable. Try again."
+            )
+        ));
+    }
+}
+
+#[test]
+fn security_lock_requires_a_new_choice() {
+    use super::tests::click_text;
+    for lang in [Language::Ru, Language::En] {
+        let (mut app, ctx, tx, commands) = fixture_rdp();
+        app.ws.snapshot.settings.language = lang;
+        let center = lang.text("Безопасность…", "Security…");
+        let prompt = lang.text("Введите пароль", "Enter password");
+        let sample = "synthetic-window-34";
+        let input = || vec![egui::Event::Text(sample.to_owned())];
+        click_text(&mut app, &ctx, 0.3, center);
+        click_text(
+            &mut app,
+            &ctx,
+            0.6,
+            lang.text("Блокировка окна…", "Window lock…"),
+        );
+        frame(&mut app, &ctx, 0.65, vec![]);
+        click_text(&mut app, &ctx, 0.9, lang.text("1 мин", "1 min"));
+        for time in [1.2, 1.7] {
+            click_text(&mut app, &ctx, time, prompt);
+            frame(&mut app, &ctx, time + 0.1, input());
+        }
+        click_text(
+            &mut app,
+            &ctx,
+            2.,
+            lang.text("Включить блокировку", "Enable lock"),
+        );
+        assert!(app.dialog.is_none());
+        commands.try_iter().for_each(drop);
+        let profile = app.ws.snapshot.profiles.last_mut().unwrap();
+        profile.rdp_options.clipboard.to_remote = true;
+        profile.tags.push("synthetic-content-marker".into());
+        app.pick_profile("rdp", true);
+        let pane = app.ws.active.unwrap();
+        tx.send(Event::State {
+            pane,
+            stage: Stage::Connected,
+            message: format!("fixture.invalid {sample} synthetic-content-marker"),
+        })
+        .unwrap();
+        tx.send(Event::RdpScreen {
+            pane,
+            screen: Screen::default(),
+        })
+        .unwrap();
+        tx.send(Event::RdpDriveAccess {
+            pane,
+            access: Some(ptsr_model::rdp::DriveAccess::SingleFile),
+        })
+        .unwrap();
+        click_text(&mut app, &ctx, 3., center);
+        let request = commands
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                Command::ReadSecurityOverview { request } => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        tx.send(Event::SecurityOverview {
+            request,
+            overview: Some(ptsr_model::SecurityOverview {
+                ssh_pins: 0,
+                rdp_pins: 0,
+                drives: Default::default(),
+                to_remote: 1,
+                to_local: 0,
+                drafts_used: None,
+            }),
+        })
+        .unwrap();
+        let unknown = lang.text(
+            "Панелей без данных об обмене: 1",
+            "Panes without sharing status: 1",
+        );
+        let overview = frame(&mut app, &ctx, 3.4, vec![]);
+        label(&overview, unknown);
+        label(&overview, lang.text("На сервер: 1", "To server: 1"));
+        tx.send(Event::RdpTextAccess {
+            pane,
+            policy: Default::default(),
+            ready: false,
+        })
+        .unwrap();
+        let off = frame(&mut app, &ctx, 3.6, vec![]);
+        assert!(!has_text(&off, unknown));
+        label(&off, lang.text("На сервер: 1", "To server: 1"));
+        // Draw only the diagnostics body, not the workspace behind the modal.
+        let diagnostic_ctx = egui::Context::default();
+        diagnostic_ctx.enable_accesskit();
+        let report = diagnostic_ctx.run_ui(Default::default(), |ui| {
+            crate::tools::Tool::Diagnostics { pane }.draw(ui, lang, &app.ws);
+        });
+        label(&report, "Remote fixture");
+        let markers = [sample, "fixture.invalid", "synthetic-content-marker"];
+        for marker in markers {
+            assert!(!has_text(&report, marker));
+            let tree = report.platform_output.accesskit_update.as_ref().unwrap();
+            assert!(tree.nodes.iter().all(|(_, n)| {
+                [n.label(), n.value(), n.description()]
+                    .into_iter()
+                    .flatten()
+                    .all(|text| !text.contains(marker))
+            }));
+        }
+        for (time, choose, confirm) in [
+            (
+                4.,
+                lang.text(
+                    "Отключить P: во всех панелях…",
+                    "Disconnect P: in all panes…",
+                ),
+                lang.text("Подтвердить отключение P:", "Confirm disconnecting P:"),
+            ),
+            (
+                70.,
+                lang.text("Отключить обмен текстом…", "Disable text sharing…"),
+                lang.text("Подтвердить отключение", "Confirm disabling"),
+            ),
+        ] {
+            click_text(&mut app, &ctx, time, choose);
+            let before = frame(&mut app, &ctx, time + 0.1, vec![]);
+            let pos = label(&before, confirm);
+            let locked = frame(
+                &mut app,
+                &ctx,
+                time + 61.,
+                vec![
+                    mouse(pos, PointerButton::Primary, true),
+                    mouse(pos, PointerButton::Primary, false),
+                ],
+            );
+            assert!(has_text(
+                &locked,
+                lang.text("PTSR заблокирован", "PTSR locked")
+            ));
+            assert!(!has_text(&locked, confirm) && node(&locked, confirm).is_none());
+            click_text(&mut app, &ctx, time + 62., prompt);
+            let masked = frame(&mut app, &ctx, time + 62.1, input());
+            assert!(!has_text(&masked, sample));
+            click_text(
+                &mut app,
+                &ctx,
+                time + 62.5,
+                lang.text("Разблокировать", "Unlock"),
+            );
+            let back = frame(&mut app, &ctx, time + 63., vec![]);
+            assert_no_overview_requests(&commands);
+            assert!(!has_text(&back, confirm), "confirmation survived idle lock");
+            assert!(has_text(&back, choose));
+            let size = Vec2::new(410., 850.);
+            for (at, action) in [(time + 64., choose), (time + 65., confirm)] {
+                super::tests::frame_at(&mut app, &ctx, at - 0.3, vec![], size);
+                let out = super::tests::frame_at(&mut app, &ctx, at - 0.1, vec![], size);
+                let (_, button) = node(&out, action).unwrap();
+                assert!(!button.is_disabled() && button.supports_action(accesskit::Action::Click));
+                let screen = Rect::from_min_size(Pos2::ZERO, size);
+                assert!(out.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == action && !t.galley.elided
+                        && s.clip_rect.intersect(screen)
+                            .contains_rect(Rect::from_min_size(t.pos, t.galley.size())))
+                }));
+                assert_no_overview_requests(&commands);
+                super::tests::click_at_size(&mut app, &ctx, at, label(&out, action), size);
+            }
+            let sent: Vec<_> = commands.try_iter().collect();
+            let debug = format!("{sent:?}");
+            for marker in markers {
+                assert!(!debug.contains(marker));
+            }
+            if time == 4. {
+                assert!(matches!(&sent[..], [Command::StopRdpDrive { pane: id }] if *id == pane));
+            } else {
+                assert!(
+                    matches!(&sent[..], [Command::RevokeRdpText { expected, .. }] if expected.len() == 1 && expected[0].id == "rdp")
+                );
+            }
+        }
     }
 }
 

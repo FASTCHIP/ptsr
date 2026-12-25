@@ -723,6 +723,13 @@ pub enum Command {
         cols: u16,
         rows: u16,
     },
+    /// One-use supplement to the immediately following checked opening.
+    /// Not itself an opening: queue admission and cancellation remain unchanged.
+    PrepareFileClip {
+        pane: PaneId,
+        target: ProfileMeta,
+        link: rdp::clipboard::files::FileLink,
+    },
     /// Native UI opens only the destination the user saw, even across queued edits.
     ConnectChecked {
         pane: PaneId,
@@ -1557,6 +1564,7 @@ impl fmt::Debug for Command {
             Self::Connect { .. } => "Connect",
             Self::ConnectChecked { .. } => "ConnectChecked",
             Self::ConnectPrintOnce { .. } => "ConnectPrintOnce",
+            Self::PrepareFileClip { .. } => "PrepareFileClip",
             Self::ConnectRdpRestricted { .. } => "ConnectRdpRestricted",
             Self::QueryPeripheralOffers { .. } => "QueryPeripheralOffers",
             Self::ConnectPeripheralOnce { .. } => "ConnectPeripheralOnce",

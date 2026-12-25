@@ -325,6 +325,25 @@ pub(crate) struct RdpKeyHolds {
 }
 
 impl RdpKeyHolds {
+    fn local_press(&mut self, event: &Event) -> bool {
+        let Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            ..
+        } = *event
+        else {
+            return false;
+        };
+        if let Some((i, side)) = modifier_side(physical_key.unwrap_or(key)) {
+            self.sides[i][side] = true;
+        } else if let Some(scan) = physical_key.and_then(scancode) {
+            self.layout_history.press(scan, key);
+            self.ordinary.entry(scan).or_insert(key);
+        }
+        true
+    }
+
     // Keys pressed outside an RDP pane stay local until a trusted release.
     // Track physical positions for repeat disambiguation, never text or IME data.
     pub(crate) fn observe_releases(&mut self, ui: &Ui, local: bool) {
@@ -338,23 +357,15 @@ impl RdpKeyHolds {
         }
         ui.input(|input| {
             if !window_focused(input) {
+                if local {
+                    for event in presses_before_blur(input) {
+                        self.local_press(event);
+                    }
+                }
                 return;
             }
             for event in &input.events {
-                if local
-                    && let Event::Key {
-                        key,
-                        physical_key,
-                        pressed: true,
-                        ..
-                    } = *event
-                {
-                    if let Some((i, side)) = modifier_side(physical_key.unwrap_or(key)) {
-                        self.sides[i][side] = true;
-                    } else if let Some(scan) = physical_key.and_then(scancode) {
-                        self.layout_history.press(scan, key);
-                        self.ordinary.entry(scan).or_insert(key);
-                    }
+                if local && self.local_press(event) {
                     continue;
                 }
                 let Some((identity, key)) = key_release(event, &mut self.layout_history) else {
@@ -632,6 +643,8 @@ impl Desktop {
                     }
                 }
                 self.input.filter_modifiers(input.modifiers);
+            } else {
+                self.input.observe_before_blur(input);
             }
         });
     }
@@ -1151,6 +1164,26 @@ fn window_focused(input: &egui::InputState) -> bool {
             .any(|e| matches!(e, Event::WindowFocused(false)))
 }
 
+// Releases in a blur frame may be synthetic. Only quarantine physical downs
+// preceding the first loss; no new holds from an already unfocused frame.
+fn presses_before_blur(input: &egui::InputState) -> impl Iterator<Item = &Event> {
+    let end = input
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::WindowFocused(false)))
+        .unwrap_or(0);
+    input.events[..end].iter().filter(|e| {
+        matches!(
+            e,
+            Event::Key {
+                physical_key: Some(_),
+                pressed: true,
+                ..
+            }
+        )
+    })
+}
+
 fn key_release(event: &Event, released: &mut LayoutHistory) -> Option<(Key, Key)> {
     match *event {
         // A press elsewhere consumes only the matching layout correction.
@@ -1189,9 +1222,16 @@ impl Capture {
         retire_position(&mut self.ordinary_held, &mut self.layout_history, scan, key)
     }
 
+    fn observe_before_blur(&mut self, input: &egui::InputState) {
+        for event in presses_before_blur(input) {
+            self.observe_unannounced_key(event);
+        }
+    }
+
     fn observe_unpresented_frame(&mut self, ui: &Ui) {
         ui.input(|input| {
             if !window_focused(input) {
+                self.observe_before_blur(input);
                 self.active = false;
                 return;
             }
@@ -1292,6 +1332,7 @@ impl Capture {
         let resized = self.resized_at == Some(response.ctx.cumulative_frame_nr());
         response.ctx.input(|input| {
             if !window_focused(input) {
+                self.observe_before_blur(input);
                 out = self.release();
                 return;
             }

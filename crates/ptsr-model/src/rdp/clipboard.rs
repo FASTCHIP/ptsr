@@ -4,6 +4,8 @@
 //! политику направлений, кодек PDU и автомат обмена. По умолчанию канал
 //! выключен в обе стороны и ни один байт не уходит и не принимается.
 
+pub mod files;
+
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 /// `CF_UNICODETEXT` — единственный формат, который поддерживает канал.
@@ -627,6 +629,14 @@ impl Channel {
     /// Есть ли уже отправленный и ещё не отвеченный запрос данных.
     pub fn awaiting_reply(&self) -> bool {
         self.request_pending
+    }
+
+    /// A named file list supersedes any previous remote text formats.
+    /// The caller must drain the untagged response if this returns true.
+    pub fn invalidate_remote_text(&mut self) -> bool {
+        self.formats_ok = false;
+        self.incoming = None;
+        std::mem::take(&mut self.request_pending)
     }
 
     /// Запрос текста у удалённой стороны: единственный способ получить его,

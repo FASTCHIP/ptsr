@@ -1,5 +1,5 @@
 Name:           ptsr
-Version:        0.1.0~alpha.4
+Version:        0.1.0~alpha.5
 Release:        1%{?dist}
 Summary:        PTSR — Personal Terminal for Sessions and Resources
 License:        MIT AND OFL-1.1
@@ -22,7 +22,8 @@ requires an unlocked Secret Service collection. No plaintext fallback.
 
 %prep
 %setup -q -n ptsr-src -a 1 -a 2
-test -d vendor && test -s notices/THIRD-PARTY.txt
+test -d vendor
+test -s notices/THIRD-PARTY.txt
 mkdir -p .cargo
 printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"' '[source.vendored-sources]' 'directory = "vendor"' > .cargo/config.toml
 
@@ -38,8 +39,13 @@ install -Dm644 packaging/linux/ptsr.desktop %{buildroot}%{_datadir}/applications
 install -Dm644 crates/ptsr-desktop/assets/ptsr.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/ptsr.png
 
 %check
-desktop-file-validate packaging/linux/ptsr.desktop
-target/release/ptsr --version
+desktop-file-validate %{buildroot}%{_datadir}/applications/ptsr.desktop
+test -s %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/ptsr.png
+cli_version="$(%{buildroot}%{_bindir}/ptsr --version)" || exit 1
+cargo_version="$(printf '%%s' '%{version}' | tr '~' '-')"
+preview="$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d' PREVIEW_BUILD)"
+test -n "$preview"
+test "$cli_version" = "PTSR $cargo_version ($preview)"
 
 %files
 %license LICENSE crates/ptsr-desktop/assets/fonts/LICENSE-OFL-1.1.txt notices/
@@ -48,5 +54,9 @@ target/release/ptsr --version
 %{_datadir}/icons/hicolor/256x256/apps/ptsr.png
 
 %changelog
+* Sat Dec 26 2026 FASTCHIP - 0.1.0~alpha.5-1
+- Update RDP file exchange, printing, reconnect and profile recovery.
+- Check the staged launcher, icon and version during RPM builds.
+
 * Fri Dec 25 2026 FASTCHIP - 0.1.0~alpha.4-1
 - Update RDP input, display and gateway support, protected profiles and SFTP selection.

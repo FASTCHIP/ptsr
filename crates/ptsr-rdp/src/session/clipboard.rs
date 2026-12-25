@@ -10,22 +10,30 @@ use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_svc::{SvcClientProcessor, SvcMessage, SvcProcessor};
 use ptsr_model::rdp::clipboard::{self, Policy};
 
+mod files;
+mod wire;
+
 /// Имя канала в GCC Client Network Data: ровно семь значащих байт и NUL.
 pub const CHANNEL_NAME: ChannelName = ChannelName::new(*b"cliprdr\0");
 
 /// Обработчик клиентской стороны `cliprdr`.
 pub struct Cliprdr {
     inner: clipboard::Channel,
+    files: files::Transfer,
+    panel: Option<clipboard::files::FileLink>,
 }
 
 impl Cliprdr {
     pub fn new(policy: Policy) -> Self {
         Self {
             inner: clipboard::Channel::new(policy),
+            files: files::Transfer::default(),
+            panel: None,
         }
     }
 
     pub fn stop_text(&mut self) {
+        self.files.revoke_text(&mut self.inner);
         self.inner.stop_text();
     }
 
@@ -40,7 +48,9 @@ impl Cliprdr {
 
     /// Локальный текст, который надо предложить удалённой стороне.
     pub fn offer(&mut self, text: &str) -> Result<(), clipboard::Refusal> {
-        self.inner.offer(text)
+        self.inner.offer(text)?;
+        self.files.replace_outgoing();
+        Ok(())
     }
 
     /// Объявление нового локального текста уже после готовности канала.
@@ -49,7 +59,9 @@ impl Cliprdr {
     /// запоминает текст, а уходит он в ответ на запрос данных, который сервер
     /// делает лишь после Format List. Пустой ответ означает «объявлять нечего».
     pub fn announce(&mut self) -> Vec<Vec<u8>> {
-        self.inner.announce()
+        let lists = self.inner.announce();
+        self.files.track_lists(lists.len());
+        lists
     }
 
     /// Текст, принятый от удалённой стороны; отдаётся один раз.
@@ -59,6 +71,9 @@ impl Cliprdr {
 
     /// Запрос текста у удалённой стороны для локальной вставки.
     pub fn request_paste(&mut self) -> Result<SvcMessage, clipboard::Refusal> {
+        if self.files.blocks_text() {
+            return Err(clipboard::Refusal::Pending);
+        }
         let pdu = self.inner.request_text()?;
         Ok(SvcMessage::from(pdu))
     }
@@ -91,18 +106,19 @@ impl SvcProcessor for Cliprdr {
     }
 
     fn process(&mut self, payload: &[u8]) -> ironrdp_pdu::PduResult<Vec<SvcMessage>> {
-        Ok(self
-            .inner
-            .on_message(payload)
-            .into_iter()
-            .map(SvcMessage::from)
-            .collect())
+        // A withdrawal posted during the blocking read precedes this request.
+        let mut replies = self.poll_panel(true);
+        replies.extend(self.dispatch(payload).into_iter().map(SvcMessage::from));
+        Ok(replies)
     }
 }
 
 impl SvcClientProcessor for Cliprdr {}
 
 ironrdp_svc::impl_as_any!(Cliprdr);
+
+#[cfg(test)]
+mod file_tests;
 
 #[cfg(test)]
 mod tests {

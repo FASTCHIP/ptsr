@@ -1,4 +1,5 @@
 //! Own one graphical pane and its transport throughout trust, login and display.
+pub(super) mod clipboard_login;
 mod gateway;
 use crate::clipboard::{Bridge, Offered, Peer, System};
 use crate::routing::{Expected, Lane, Op, Reply, SharedStore, cancelled, guard};
@@ -1192,43 +1193,74 @@ async fn connect_target<F>(
 where
     F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
 {
+    let host = p.host.clone();
+    let warn_ip = !p.rdp_options.strict_name && !p.rdp_options.nla.requires_kerberos();
+    connect_routed(
+        lane,
+        p,
+        store,
+        backend,
+        move |link, known| {
+            use gateway::InspectFault;
+            use ptsr_rdp::Error;
+            let candidate =
+                peer::inspect_channel(link, host, known, warn_ip).map_err(|e| match e {
+                    Error::Io(_) => InspectFault::Channel("I/O"),
+                    Error::ServerRefused(code) => InspectFault::TargetRefused(code),
+                    Error::NlaRequired => InspectFault::TargetMode,
+                    Error::CertificateRejected(ref err) => {
+                        InspectFault::Certificate(peer::CertIssue::classify(err))
+                    }
+                    Error::Tls(_) | Error::InvalidPin | Error::UnsupportedKey => {
+                        InspectFault::Target("TLS")
+                    }
+                    _ => InspectFault::Target("RDP"),
+                })?;
+            let cert = gateway::TargetCertificate {
+                fingerprint: candidate.fingerprint().to_owned(),
+                name_mismatch: candidate.name_mismatch(),
+            };
+            Ok((candidate, cert))
+        },
+        |store| connect_direct(lane, p, store, direct),
+    )
+    .await
+}
+
+async fn connect_routed<'a, T: Send + 'static, S: TargetStore, F>(
+    lane: &Lane,
+    p: &ProfileMeta,
+    store: &'a mut S,
+    backend: Arc<dyn gateway::Backend>,
+    inspect: impl FnOnce(
+        peer::Channel,
+        Option<String>,
+    ) -> Result<(T, gateway::TargetCertificate), gateway::InspectFault>
+    + Send
+    + 'static,
+    direct: impl FnOnce(&'a mut S) -> F,
+) -> Result<Option<(StopSocket, T, String)>>
+where
+    F: Future<Output = Result<Option<(StopSocket, T, String)>>>,
+{
     nla_transport(lane, p.rdp_options.nla, &p.host, &p.username, || ())?;
     if let Some(route) = p.rdp_options.rd_gateway {
-        let host = p.host.clone();
-        let warn_ip = !p.rdp_options.strict_name && !p.rdp_options.nla.requires_kerberos();
-        let (socket, candidate, fp) = gateway::establish(
-            lane,
-            route,
-            &p.host,
-            p.port,
-            store,
-            backend,
-            move |link, known| {
-                use gateway::InspectFault;
-                use ptsr_rdp::Error;
-                let candidate =
-                    peer::inspect_channel(link, host, known, warn_ip).map_err(|e| match e {
-                        Error::Io(_) => InspectFault::Channel("I/O"),
-                        Error::ServerRefused(code) => InspectFault::TargetRefused(code),
-                        Error::NlaRequired => InspectFault::TargetMode,
-                        Error::CertificateRejected(ref err) => {
-                            InspectFault::Certificate(peer::CertIssue::classify(err))
-                        }
-                        Error::Tls(_) | Error::InvalidPin | Error::UnsupportedKey => {
-                            InspectFault::Target("TLS")
-                        }
-                        _ => InspectFault::Target("RDP"),
-                    })?;
-                let cert = gateway::TargetCertificate {
-                    fingerprint: candidate.fingerprint().to_owned(),
-                    name_mismatch: candidate.name_mismatch(),
-                };
-                Ok((candidate, cert))
-            },
-        )
-        .await?;
-        return Ok(Some((socket, candidate, fp)));
+        return gateway::establish(lane, route, &p.host, p.port, store, backend, inspect)
+            .await
+            .map(Some);
     }
+    direct(store).await
+}
+
+async fn connect_direct<F>(
+    lane: &Lane,
+    p: &ProfileMeta,
+    store: &mut impl TargetStore,
+    direct: impl FnOnce(String, u16) -> F,
+) -> Result<Option<(StopSocket, peer::Candidate, String)>>
+where
+    F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
     let (route, prior) = store.current()?;
     if route.is_some() {
         return Err(gateway::Fault::RouteChanged.into_error(lane));
@@ -1350,7 +1382,6 @@ async fn session(
     // Refuse a missing resource before opening a socket. Do not retain this
     // drive across prompts: its authority or the resource itself may change.
     prepare_drive(lane, login)?;
-    let mut stop = lane.stop.clone();
     let profile = login.profile.clone();
     let connected = connect_target(
         lane,
@@ -1414,11 +1445,16 @@ async fn session(
     }
     let clipboard = p.rdp_options.clipboard;
     use ptsr_rdp::session::{Audio, Rdpdr};
+    let mut files = None;
     let (device, audio) = if let Some(device) = peripheral {
         // A device attempt is isolated from drive, text and audio.
         (Some(device), None)
     } else {
         match grant {
+            Some(crate::LoginGrant::FileClip(link)) => {
+                files = Some(link);
+                (share.map(Rdpdr::new), None)
+            }
             Some(crate::LoginGrant::Reader(source)) => (Some(Rdpdr::reader(source)), None),
             Some(crate::LoginGrant::Printer(sink)) => {
                 (Some(Rdpdr::printer_with_drive(sink, share)), None)
@@ -1438,14 +1474,14 @@ async fn session(
             if *cancel.borrow() {
                 return Err(Failure::Cancelled);
             }
-            Desktop::login_with_devices(
+            Desktop::login_with_file_clip(
                 verified,
                 &user,
                 secret,
                 p.resolution,
                 p.rdp_options,
-                device,
-                audio,
+                (device, audio),
+                files,
             )
         })
     })?;
@@ -1480,7 +1516,7 @@ async fn session(
     // The grant page is keyed by profile, not by pane: the same row it reads is
     // the row a session redirects.
     let profile = p.id.clone();
-    let mut active = task::spawn_blocking(move || -> Result<End> {
+    active_worker(lane, socket, move || {
         // The single input receiver is shared with the pane for the whole link:
         // input typed while reconnecting is dropped, never replayed after login.
         let mut ops = shared
@@ -1514,10 +1550,7 @@ async fn session(
         // Numbers come from events that happened: a published frame and a sent
         // input. Nothing here estimates what the server did not send.
         let mut cadence = Cadence::new(Duration::from_secs(1));
-        loop {
-            if *own.stop.borrow() {
-                return Ok(End::Closed);
-            }
+        active_loop(&own, || {
             for _ in 0..8 {
                 match ops.try_recv() {
                     Ok(op) => {
@@ -1525,16 +1558,16 @@ async fn session(
                             continue;
                         };
                         if let Err(e) = desktop.input_from(batch.source, &batch.events) {
-                            return Ok(cut(&own, e));
+                            return Ok(Some(cut(&own, e)));
                         }
                         cadence.sent(Instant::now());
                     }
-                    Err(mpsc::error::TryRecvError::Disconnected) => return Ok(End::Closed),
+                    Err(mpsc::error::TryRecvError::Disconnected) => return Ok(Some(End::Closed)),
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
             if *own.stop.borrow() {
-                return Ok(End::Closed);
+                return Ok(Some(End::Closed));
             }
             // The same worker dispatches all IRPs. Drop handles and stop reporting
             // the granted mode before acknowledging the cut to the pane.
@@ -1574,13 +1607,11 @@ async fn session(
                     &own.stop,
                 )?;
             }
+            desktop.poll_file_clip();
             resize.flush(&mut desktop, &own, Instant::now())?;
-            if desktop.is_closed() {
-                return Ok(cut(&own, Failure::Transport));
-            }
-            let step = match desktop.advance(&screen) {
+            let step = match advance_live(&own, desktop.is_closed(), || desktop.advance(&screen)) {
                 Ok(step) => step,
-                Err(e) => return Ok(cut(&own, e)),
+                Err(end) => return Ok(Some(end)),
             };
             // Every activation boundary rotates the Screen generation. Renew the
             // input gate before republishing so old operations cannot retarget.
@@ -1645,7 +1676,7 @@ async fn session(
                 }
             }
             match step {
-                Step::Closed => return Ok(End::Closed),
+                Step::Closed => return Ok(Some(End::Closed)),
                 Step::Idle => {}
                 Step::Updated => cadence.frame(Instant::now()),
             }
@@ -1709,8 +1740,39 @@ async fn session(
             if let Some(reading) = cadence.due(Instant::now()) {
                 report(&own, reading)?;
             }
+            Ok(None)
+        })
+    })
+    .await
+}
+
+fn advance_live(
+    lane: &Lane,
+    closed: bool,
+    advance: impl FnOnce() -> Result<Step, Failure>,
+) -> Result<Step, End> {
+    if closed {
+        return Err(cut(lane, Failure::Transport));
+    }
+    advance().map_err(|e| cut(lane, e))
+}
+
+fn active_loop(lane: &Lane, mut tick: impl FnMut() -> Result<Option<End>>) -> Result<End> {
+    while !*lane.stop.borrow() {
+        if let Some(end) = tick()? {
+            return Ok(end);
         }
-    });
+    }
+    Ok(End::Closed)
+}
+
+async fn active_worker(
+    lane: &Lane,
+    socket: StopSocket,
+    worker: impl FnOnce() -> Result<End> + Send + 'static,
+) -> Result<End> {
+    let mut stop = lane.stop.clone();
+    let mut active = task::spawn_blocking(worker);
     // A cancel while the desktop runs is not a lost link: the pane asked for it.
     match tokio::select! {biased;
         _=cancelled(&mut stop)=>{socket.interrupt();let _=active.await;None},
@@ -1741,26 +1803,63 @@ pub(crate) async fn run(
     p: ProfileMeta,
     ops: mpsc::Receiver<Op>,
     pcm: crate::PcmFactory,
-    mut grant: Option<crate::LoginGrant>,
+    grant: Option<crate::LoginGrant>,
     stops: Arc<Stops>,
 ) -> Result<String> {
     let mut login = {
         let s = guard(&store)?;
         Login::new(&s, p, stops)?
     };
-    let mut policy = Policy::new(ATTEMPTS);
-    let ops = Arc::new(Mutex::new(ops));
-    loop {
-        let outcome = session(
+    session_loop(lane, &mut login, ops, LiveSession { store, pcm, grant }).await
+}
+
+trait SessionAttempt {
+    fn attempt(
+        &mut self,
+        lane: &Lane,
+        login: &mut Login,
+        ops: Arc<Mutex<mpsc::Receiver<Op>>>,
+        policy: &mut Policy,
+    ) -> impl Future<Output = Result<End>> + Send;
+}
+
+struct LiveSession {
+    store: SharedStore,
+    pcm: crate::PcmFactory,
+    grant: Option<crate::LoginGrant>,
+}
+
+impl SessionAttempt for LiveSession {
+    async fn attempt(
+        &mut self,
+        lane: &Lane,
+        login: &mut Login,
+        ops: Arc<Mutex<mpsc::Receiver<Op>>>,
+        policy: &mut Policy,
+    ) -> Result<End> {
+        session(
             lane,
-            store.clone(),
-            &mut login,
-            ops.clone(),
-            &mut policy,
-            &pcm,
-            grant.take(),
+            self.store.clone(),
+            login,
+            ops,
+            policy,
+            &self.pcm,
+            self.grant.take(),
         )
-        .await;
+        .await
+    }
+}
+
+async fn session_loop(
+    lane: &Lane,
+    login: &mut Login,
+    ops: mpsc::Receiver<Op>,
+    mut session: impl SessionAttempt,
+) -> Result<String> {
+    let ops = Arc::new(Mutex::new(ops));
+    let mut policy = Policy::new(ATTEMPTS);
+    loop {
+        let outcome = session.attempt(lane, login, ops.clone(), &mut policy).await;
         // No enqueue for this screen can finish after this barrier. The
         // bounded inbox (32 slots) is drained before another screen opens.
         login.stops.display.disconnect();

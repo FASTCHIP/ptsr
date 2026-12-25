@@ -3,6 +3,10 @@ mod audin;
 mod auth;
 pub use auth::system_kerberos_available;
 pub mod clipboard;
+mod desktop;
+pub use desktop::Desktop;
+#[cfg(test)]
+use desktop::after_inbound;
 mod display;
 mod input;
 mod printer;
@@ -111,17 +115,40 @@ pub enum Step {
     Closed,
 }
 
-/// A pending inbound read still owes the microphone a tick. Always return
-/// control to the input/graphics loop after one bounded capture batch.
-fn after_inbound(
-    inbound: Result<Step, Failure>,
-    send_audio: impl FnOnce() -> Result<(), Failure>,
-) -> Result<Step, Failure> {
-    let step = inbound?;
-    if step != Step::Closed {
-        send_audio()?;
+/// Bounded framing only. This reader cannot approve a peer, create a session
+/// or install a stream into an authenticated Desktop.
+pub struct ActiveFrames<S> {
+    wire: Wire<S>,
+}
+
+impl<S: std::io::Read + std::io::Write> ActiveFrames<S> {
+    pub fn new(stream: S) -> Self {
+        Self {
+            wire: Wire::new(stream),
+        }
     }
-    Ok(step)
+
+    /// Preserved activation frames precede new bytes. EOF between frames is
+    /// orderly; EOF inside a frame is a transport loss.
+    pub fn poll_frame(&mut self) -> Result<std::task::Poll<Option<Action>>, Failure> {
+        use std::task::Poll::{Pending, Ready};
+        if let Some(frame) = self.wire.take_pending() {
+            self.wire.bytes = frame;
+            return Ok(Ready(Some(Action::X224)));
+        }
+        match self.wire.active(Instant::now() + ACTIVE_POLL) {
+            Ok(Poll::Pending) => Ok(Pending),
+            Ok(Poll::Closed) => Ok(Ready(None)),
+            Ok(Poll::Ready(action)) => Ok(Ready(Some(action))),
+            Err(ReadError::Invalid) => Err(Failure::Graphics),
+            Err(ReadError::Io) => Err(Failure::Transport),
+        }
+    }
+
+    /// Consume the buffered bytes after poll_frame reports a complete PDU.
+    pub fn take_frame(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.wire.bytes)
+    }
 }
 
 /// Итог предложения локального текста удалённой стороне.
@@ -149,11 +176,10 @@ struct Finalized {
     pointer_software_rendering: bool,
 }
 
-pub struct Desktop {
+struct DesktopState {
     mechanism: crate::Protocol,
     topology: display::Topology,
     display_event: Option<DisplayEvent>,
-    wire: Wire<TlsStream>,
     stage: ActiveStage,
     image: DecodedImage,
     input: input::Encoder,
@@ -165,7 +191,6 @@ pub struct Desktop {
     /// Kept because a Data Indication for one of them must never be handed to
     /// the activation sequence, which decodes no channel payload.
     static_channels: Vec<u16>,
-    closed: bool,
 }
 
 /// A frame sink for input writes. The real one is the TLS wire; tests give a
@@ -206,7 +231,7 @@ fn write_frames(writer: &mut impl FrameWriter, frames: &[Vec<u8>]) -> Result<(),
 impl Desktop {
     /// Confirmed only after SSPI finalization and RDP activation.
     pub fn mechanism(&self) -> crate::Protocol {
-        self.mechanism
+        self.state.mechanism
     }
 
     /// Legacy NTLM-only entry point. Profile logins use the options API.
@@ -301,8 +326,35 @@ impl Desktop {
         device: Option<Rdpdr>,
         audio: Option<Audio>,
     ) -> Result<Self, Failure> {
-        let (wire, ready, mechanism) =
-            auth::connect(tls, username, secret, resolution, options, device, audio)?;
+        Self::login_with_file_clip(
+            tls,
+            username,
+            secret,
+            resolution,
+            options,
+            (device, audio),
+            None,
+        )
+    }
+
+    pub fn login_with_file_clip(
+        tls: Trusted,
+        username: &str,
+        secret: SecretText,
+        resolution: ptsr_model::rdp::Resolution,
+        options: ptsr_model::rdp::Options,
+        channels: (Option<Rdpdr>, Option<Audio>),
+        files: Option<ptsr_model::rdp::clipboard::files::FileLink>,
+    ) -> Result<Self, Failure> {
+        let (wire, ready, mechanism) = auth::connect(
+            tls,
+            username,
+            secret,
+            resolution,
+            (options, files),
+            channels.0,
+            channels.1,
+        )?;
         let (width, height) = (ready.desktop_size.width, ready.desktop_size.height);
         let layout = if options.dual_monitor {
             resolution.layout()
@@ -340,11 +392,10 @@ impl Desktop {
             pointer_software_rendering: false,
         }
         .build();
-        Ok(Self {
+        let state = DesktopState {
             mechanism,
             topology: display::Topology::new(layout),
             display_event: None,
-            wire,
             stage,
             image: DecodedImage::new(PixelFormat::RgbA32, width, height),
             input,
@@ -353,29 +404,33 @@ impl Desktop {
             io_channel,
             user_channel,
             static_channels,
+        };
+        Ok(Self {
+            state,
+            frames: ActiveFrames { wire },
             closed: false,
         })
     }
 
     pub fn size(&self) -> (u16, u16) {
-        (self.image.width(), self.image.height())
+        (self.state.image.width(), self.state.image.height())
     }
 
     /// The confirmed topology currently authoritative for rendering and input.
     pub fn layout(&self) -> Layout {
-        self.topology.confirmed.layout
+        self.state.topology.confirmed.layout
     }
 
     pub fn pending_layout(&self) -> Option<Layout> {
-        self.topology.pending.map(|p| p.layout)
+        self.state.topology.pending.map(|p| p.layout)
     }
 
     pub fn take_display_event(&mut self) -> Option<DisplayEvent> {
-        self.display_event.take()
+        self.state.display_event.take()
     }
 
     pub fn cancel_pending_layout(&mut self) -> Option<Layout> {
-        self.topology.pending.take().map(|p| p.layout)
+        self.state.topology.pending.take().map(|p| p.layout)
     }
 
     /// Send a complete monitor topology through Display Control. Local
@@ -386,7 +441,7 @@ impl Desktop {
     }
 
     pub fn request_selection(&mut self, selection: LayoutSelection) -> LayoutRequest {
-        match self.topology.select(selection) {
+        match self.state.topology.select(selection) {
             Ok(projection) => self.send_projection(projection),
             Err(error) => LayoutRequest::Refused(error),
         }
@@ -397,13 +452,13 @@ impl Desktop {
         if self.closed {
             return LayoutRequest::DeliveryError;
         }
-        if self.topology.pending.is_some() {
+        if self.state.topology.pending.is_some() {
             return LayoutRequest::Refused(ptsr_model::rdp::display::LayoutError::NotConfirmed);
         }
         if let Err(error) = layout.validate() {
             return LayoutRequest::Refused(error);
         }
-        let Some(capabilities) = self.stage.display_control_capabilities() else {
+        let Some(capabilities) = self.state.stage.display_control_capabilities() else {
             return LayoutRequest::DeliveryError;
         };
         if let Err(error) = display::validate_request(layout, &capabilities) {
@@ -411,7 +466,7 @@ impl Desktop {
         }
         let encoded = match display::pdu_layout(layout)
             .map_err(LayoutRequest::Refused)
-            .and_then(|pdu| match self.stage.encode_monitor_layout(&pdu) {
+            .and_then(|pdu| match self.state.stage.encode_monitor_layout(&pdu) {
                 None => Err(LayoutRequest::DeliveryError),
                 Some(Err(_)) => Err(LayoutRequest::Refused(
                     ptsr_model::rdp::display::LayoutError::BadPanel,
@@ -421,32 +476,17 @@ impl Desktop {
             Ok(bytes) => bytes,
             Err(result) => return result,
         };
-        if self.wire.send(&encoded).is_err() {
+        if self.frames.wire.send(&encoded).is_err() {
             self.close();
             return LayoutRequest::DeliveryError;
         }
-        self.topology.pending = Some(projection);
+        self.state.topology.pending = Some(projection);
         LayoutRequest::Waiting
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.closed
-    }
-
-    pub fn advance(&mut self, screen: &Screen) -> Result<Step, Failure> {
-        if self.closed {
-            return Ok(Step::Closed);
-        }
-        let result = after_inbound(self.advance_once(screen), || self.send_audio_input());
-        if !matches!(result, Ok(Step::Idle | Step::Updated)) {
-            self.close();
-        }
-        result
     }
 
     // Pump only after processing the inbound DVC state and sending its replies.
     fn send_audio_input(&mut self) -> Result<(), Failure> {
-        let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() else {
+        let Some(mut channel) = self.state.stage.get_dvc_mut::<audin::Audin>() else {
             return Ok(());
         };
         let Some(pdus) = channel.processor_mut().pull_tick() else {
@@ -459,53 +499,42 @@ impl Desktop {
         )
         .map_err(|_| Failure::Transport)?;
         let bytes = self
+            .state
             .stage
             .encode_dvc_messages(msgs)
             .map_err(|_| Failure::Transport)?;
         // A stop may have raced packet construction. Do not send queued PCM.
-        let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() else {
+        let Some(mut channel) = self.state.stage.get_dvc_mut::<audin::Audin>() else {
             return Ok(());
         };
-        let wire = &mut self.wire;
+        let wire = &mut self.frames.wire;
         channel
             .processor_mut()
             .deliver(|| wire.send(&bytes).map_err(|_| Failure::Transport))
             .unwrap_or(Ok(()))
     }
 
-    fn advance_once(&mut self, screen: &Screen) -> Result<Step, Failure> {
-        // Channel frames the controller preserved during activation come first, in
-        // arrival order: the server may have sent the first channel bytes before the
-        // session was finalized.
-        let action = if let Some(frame) = self.wire.take_pending() {
-            self.wire.bytes = frame;
-            Action::X224
-        } else {
-            match self.wire.active(Instant::now() + ACTIVE_POLL) {
-                Ok(Poll::Pending) => return Ok(Step::Idle),
-                Ok(Poll::Closed) => return Ok(Step::Closed),
-                Ok(Poll::Ready(action)) => action,
-                Err(ReadError::Invalid) => return Err(Failure::Graphics),
-                Err(ReadError::Io) => return Err(Failure::Transport),
-            }
-        };
+    fn process_frame(&mut self, screen: &Screen, action: Action) -> Result<Step, Failure> {
         let decoder_screen = screen.id();
         let outputs = self
+            .state
             .stage
             .process(
-                &mut self.image,
+                &mut self.state.image,
                 action,
-                &self.wire.bytes,
-                Some(self.wire.received_at()),
+                &self.frames.wire.bytes,
+                Some(self.frames.wire.received_at()),
             )
             .map_err(|_| Failure::Graphics)?;
-        self.wire.bytes.clear();
+        self.frames.wire.bytes.clear();
         let mut graphics: Option<ironrdp_pdu::geometry::InclusiveRectangle> = None;
         for output in outputs {
             match output {
-                ActiveStageOutput::ResponseFrame(data) => {
-                    self.wire.send(&data).map_err(|_| Failure::Transport)?
-                }
+                ActiveStageOutput::ResponseFrame(data) => self
+                    .frames
+                    .wire
+                    .send(&data)
+                    .map_err(|_| Failure::Transport)?,
                 ActiveStageOutput::GraphicsUpdate(rect) => {
                     use ironrdp_pdu::geometry::Rectangle as _;
                     graphics = Some(match graphics {
@@ -531,7 +560,7 @@ impl Desktop {
                 screen,
                 &decoder_screen,
                 self.size(),
-                self.image.data(),
+                self.state.image.data(),
                 [rect.left, rect.top, rect.right, rect.bottom],
             )?
         {
@@ -552,38 +581,33 @@ impl Desktop {
     /// peer_recv_tpkt_pdu), so an answer PDU here would kill the reactivation.
     fn reactivate(&mut self, screen: &Screen) -> Result<(), Failure> {
         let deadline = Instant::now() + REACTIVATION_TIMEOUT;
-        let mut sequence = self.activation.create();
+        let mut sequence = self.state.activation.create();
+        let wire = &mut self.frames.wire;
         let mut output = WriteBuf::new();
         for _ in 0..REACTIVATION_STEPS {
             if Instant::now() >= deadline {
                 return Err(Failure::Activation);
             }
-            if sequence.next_pdu_hint().is_some() && self.wire.bytes.is_empty() {
-                self.wire
-                    .read_activation(deadline)
+            if sequence.next_pdu_hint().is_some() && wire.bytes.is_empty() {
+                wire.read_activation(deadline)
                     .map_err(|_| Failure::Activation)?;
                 // Same rule as the first activation: a channel frame is not for the
                 // sequence, keep it for the desktop loop.
-                if self
-                    .wire
-                    .carries_static_channel_frame(&self.static_channels)
-                {
-                    self.wire.stash();
+                if wire.carries_static_channel_frame(&self.state.static_channels) {
+                    wire.stash();
                     continue;
                 }
             }
             output.clear();
-            let received_at = (!self.wire.bytes.is_empty()).then(|| self.wire.received_at());
+            let received_at = (!wire.bytes.is_empty()).then(|| wire.received_at());
             sequence
-                .step(&self.wire.bytes, received_at, &mut output)
+                .step(&wire.bytes, received_at, &mut output)
                 .map_err(|_| Failure::Activation)?;
-            self.wire.bytes.clear();
+            wire.bytes.clear();
             if Instant::now() >= deadline || output.filled().len() > wire::MAX_RDP_PDU {
                 return Err(Failure::Activation);
             }
-            self.wire
-                .send(output.filled())
-                .map_err(|_| Failure::Transport)?;
+            wire.send(output.filled()).map_err(|_| Failure::Transport)?;
             match sequence.connection_activation_state() {
                 ConnectionActivationState::Finalized {
                     desktop_size,
@@ -595,12 +619,12 @@ impl Desktop {
                     ..
                 } => {
                     let reply = sequence.monitor_layout();
-                    let event = self.topology.finish(
+                    let event = self.state.topology.finish(
                         (desktop_size.width, desktop_size.height),
                         reply.as_ref(),
                         screen,
                     )?;
-                    self.display_event = Some(event);
+                    self.state.display_event = Some(event);
                     return self.rebuilt(Finalized {
                         width: desktop_size.width,
                         height: desktop_size.height,
@@ -633,9 +657,9 @@ impl Desktop {
         if !Frame::valid_size(width, height) {
             return Err(Failure::Graphics);
         }
-        if !self.stage.reactivate(
-            self.io_channel,
-            self.user_channel,
+        if !self.state.stage.reactivate(
+            self.state.io_channel,
+            self.state.user_channel,
             share_id,
             enable_server_pointer,
             pointer_software_rendering,
@@ -643,17 +667,18 @@ impl Desktop {
         ) {
             return Err(Failure::Activation);
         }
-        self.input.fast_path =
+        self.state.input.fast_path =
             input_flags.intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2);
-        self.input.share_id = share_id;
+        self.state.input.share_id = share_id;
         // Any activation boundary starts from a blank decoder even at the same
         // dimensions: old pixels/regions must not be reused for the new screen.
-        self.image = DecodedImage::new(PixelFormat::RgbA32, width, height);
+        self.state.image = DecodedImage::new(PixelFormat::RgbA32, width, height);
         // Old UI commands are no longer admissible. Balance already sent
         // presses on this same connection before publishing the replacement.
         let releases = self
+            .state
             .pointer
-            .retire_layout(&self.input, self.topology.confirmed.layout)?;
+            .retire_layout(&self.state.input, self.state.topology.confirmed.layout)?;
         self.write_input(&releases)
     }
 
@@ -662,7 +687,46 @@ impl Desktop {
     /// `None` означает, что политика выключена и канал не объявлялся: отдать
     /// или принять текст некуда.
     pub fn clipboard_channel(&mut self) -> Option<&mut Cliprdr> {
-        self.stage.get_svc_processor_mut::<Cliprdr>()
+        if self.closed {
+            return None;
+        }
+        self.state.stage.get_svc_processor_mut::<Cliprdr>()
+    }
+
+    /// Submit one UI decision on this session's existing static channel.
+    pub fn clipboard_file(&mut self, cmd: ptsr_model::rdp::clipboard::files::FileCommand) -> bool {
+        let Some(messages) = self.clipboard_channel().and_then(|c| c.file_command(cmd)) else {
+            return false;
+        };
+        self.write_clipboard_file(messages)
+    }
+
+    pub fn poll_file_clip(&mut self) {
+        if let Some(channel) = self.clipboard_channel() {
+            let messages = channel.poll_panel(false);
+            self.write_clipboard_file(messages);
+        }
+    }
+
+    fn write_clipboard_file(&mut self, messages: Vec<SvcMessage>) -> bool {
+        if messages.is_empty() {
+            return true;
+        }
+        let Ok(bytes) = self
+            .state
+            .stage
+            .process_svc_processor_messages(SvcProcessorMessages::<Cliprdr>::new(messages))
+        else {
+            if let Some(channel) = self.clipboard_channel() {
+                channel.stop_files();
+            }
+            return false;
+        };
+        if self.frames.wire.send(&bytes).is_err() {
+            self.close();
+            return false;
+        }
+        true
     }
 
     /// Канал перенаправленного диска, если он объявлен в этом сеансе.
@@ -670,7 +734,8 @@ impl Desktop {
     /// `None` означает, что каталог не выбирался и канал не объявлялся: сервер
     /// не сможет открыть на нашей стороне ни одного файла.
     pub fn drive_channel(&mut self) -> Option<&mut Rdpdr> {
-        self.stage
+        self.state
+            .stage
             .get_svc_processor_mut::<Rdpdr>()
             .filter(|channel| channel.drive().is_some())
     }
@@ -683,7 +748,7 @@ impl Desktop {
     /// Withdraw the printer grant of this session, if a channel still holds one.
     /// The drive and clipboard of the same RDPDR channel are untouched.
     pub fn stop_printer(&mut self) {
-        if let Some(channel) = self.stage.get_svc_processor_mut::<Rdpdr>() {
+        if let Some(channel) = self.state.stage.get_svc_processor_mut::<Rdpdr>() {
             channel.stop_printer();
         }
     }
@@ -704,7 +769,7 @@ impl Desktop {
         if self.closed {
             return ClipboardSend::Unavailable;
         }
-        let Some(channel) = self.stage.get_svc_processor_mut::<Cliprdr>() else {
+        let Some(channel) = self.state.stage.get_svc_processor_mut::<Cliprdr>() else {
             return ClipboardSend::Unavailable;
         };
         if let Err(refusal) = channel.offer(text) {
@@ -716,6 +781,7 @@ impl Desktop {
         }
         let messages: Vec<SvcMessage> = pdus.into_iter().map(SvcMessage::from).collect();
         let bytes = match self
+            .state
             .stage
             .process_svc_processor_messages(SvcProcessorMessages::<Cliprdr>::new(messages))
         {
@@ -729,7 +795,7 @@ impl Desktop {
                 return ClipboardSend::Unavailable;
             }
         };
-        match self.wire.send(&bytes) {
+        match self.frames.wire.send(&bytes) {
             Ok(()) => ClipboardSend::Sent,
             Err(_) => {
                 self.close();
@@ -740,7 +806,8 @@ impl Desktop {
 
     /// Текст, принятый от удалённой стороны; отдаётся один раз.
     pub fn clipboard_text(&mut self) -> Option<String> {
-        self.stage
+        self.state
+            .stage
             .get_svc_processor_mut::<Cliprdr>()
             .and_then(Cliprdr::take_incoming)
     }
@@ -750,7 +817,7 @@ impl Desktop {
     /// `None` means the negotiated session has no such channel; a resize request would
     /// have nowhere to go, so callers can keep the current size without guessing.
     pub fn display_control_ready(&mut self) -> Option<bool> {
-        self.stage.display_control_ready()
+        self.state.stage.display_control_ready()
     }
 
     /// Asks the server to switch to `width` x `height` through Display Control.
@@ -760,7 +827,7 @@ impl Desktop {
     /// [`Resize::Sent`] means the request reached the socket; the frame itself proves the
     /// change.
     pub fn request_resize(&mut self, width: u16, height: u16) -> Resize {
-        let target = match self.topology.resize(width, height) {
+        let target = match self.state.topology.resize(width, height) {
             Ok(layout) => layout,
             Err(error) => return Resize::Invalid(error),
         };
@@ -787,27 +854,40 @@ impl Desktop {
             return Err(Failure::Transport);
         }
         let size = self.size();
-        let frames = self.pointer.frames(&self.input, source, size, events)?;
+        let frames = self
+            .state
+            .pointer
+            .frames(&self.state.input, source, size, events)?;
         self.write_input(&frames)
     }
 
     fn write_input(&mut self, frames: &[Vec<u8>]) -> Result<(), Failure> {
         let mut writer = WireWriter {
-            wire: &mut self.wire,
+            wire: &mut self.frames.wire,
             closed: &mut self.closed,
         };
-        write_frames(&mut writer, frames)
+        let result = write_frames(&mut writer, frames);
+        if result.is_err() {
+            self.stop_clipboard_files();
+        }
+        result
     }
 
-    fn close(&mut self) {
-        self.closed = true;
-        if let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() {
+    fn stop_clipboard_files(&mut self) {
+        if let Some(channel) = self.state.stage.get_svc_processor_mut::<Cliprdr>() {
+            channel.stop_files();
+        }
+    }
+
+    fn finish_channels(&mut self) {
+        self.stop_clipboard_files();
+        if let Some(mut channel) = self.state.stage.get_dvc_mut::<audin::Audin>() {
             channel.processor_mut().finish();
         }
-        if let Some(channel) = self.stage.get_svc_processor_mut::<sound::Sound>() {
+        if let Some(channel) = self.state.stage.get_svc_processor_mut::<sound::Sound>() {
             channel.finish();
         }
-        self.wire.stream().sock.close();
+        self.frames.wire.stream().sock.close();
     }
 }
 
@@ -852,6 +932,18 @@ fn publish_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d8_active_framing_distinguishes_boundary_and_truncated_eof() {
+        use std::task::Poll::Ready;
+        let frame = [3, 0, 0, 7, 2, 0xf0, 0x80];
+        let mut reader = ActiveFrames::new(std::io::Cursor::new(frame));
+        assert!(matches!(reader.poll_frame(), Ok(Ready(Some(Action::X224)))));
+        assert_eq!(reader.take_frame(), frame);
+        assert!(matches!(reader.poll_frame(), Ok(Ready(None))));
+        let mut reader = ActiveFrames::new(std::io::Cursor::new(frame[..5].to_vec()));
+        assert!(matches!(reader.poll_frame(), Err(Failure::Transport)));
+    }
 
     #[test]
     fn a_refused_input_write_closes_at_once_and_never_sends_later_frames() {

@@ -10,6 +10,8 @@ use ptsr_model::{
 };
 use std::sync::{Arc, Mutex};
 
+pub mod file_clip;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Direction {
     ToSession,

@@ -101,6 +101,105 @@ async fn d8_gateway_rejects_trust_and_consent_without_fallback() {
         assert_eq!(store.remembered(), 0);
         closed(&mut other).await;
         no_more_prompts(&mut rx, &mut statuses);
+        let checking = "RD Gateway: checking gateway identity…";
+        if case == 0 {
+            assert!(statuses.is_empty());
+        } else if expected == Fault::GatewayTrust {
+            assert_eq!(statuses, [checking]);
+        } else {
+            assert_eq!(statuses.first().map(String::as_str), Some(checking));
+        }
+    }
+}
+
+#[tokio::test]
+async fn d8_gateway_handoff_and_fresh_consent_across_independent_attempts() {
+    let (lane, _halt, mut rx) = fixture(Language::Ru);
+    let store = FakeStore::new(Some(named()), None);
+    let mut previous = None;
+    for marker in [1_u8, 2] {
+        let (driver, mut remote) = pair();
+        let pane = lane.clone();
+        let mut current = store.clone();
+        let pending = tokio::spawn(async move {
+            establish(
+                &pane,
+                named(),
+                "node.invalid",
+                3389,
+                &mut current,
+                mstsgu::adapter(driver),
+                move |link, known| {
+                    let target = fixed_cert("cd");
+                    assert_eq!(known, (marker == 2).then(|| target.fingerprint.clone()));
+                    Ok((link, target))
+                },
+            )
+            .await
+        });
+        let mut statuses = vec![];
+        let route = await_prompt(&mut rx, &mut statuses).await;
+        let Event::GatewayTrust {
+            pane,
+            request,
+            ref fingerprint,
+            name_mismatch: None,
+            ..
+        } = route
+        else {
+            panic!("expected route consent")
+        };
+        assert_eq!(pane, lane.id);
+        if let Some(old) = previous.replace(request) {
+            let stale = Reply::GatewayTrust {
+                request: old,
+                fingerprint: fingerprint.clone(),
+                accept: true,
+            };
+            assert!(answer(&lane.gate, stale).is_err());
+        }
+        answer_trust(&lane, &route, true);
+        let login = await_prompt(&mut rx, &mut statuses).await;
+        assert_eq!(statuses[0], "RD Gateway: проверка подлинности шлюза…");
+        answer_login(&lane, &login, true);
+        if marker == 1 {
+            let target = await_prompt(&mut rx, &mut statuses).await;
+            assert!(matches!(
+                &target,
+                Event::GatewayTrust { pane, fingerprint, name_mismatch: Some(false), .. }
+                    if *pane == lane.id && *fingerprint == fixed_cert("cd").fingerprint
+            ));
+            assert!(!pending.is_finished());
+            assert_eq!(store.remembered(), 0);
+            answer_trust(&lane, &target, true);
+        }
+        let (stop, mut link, fp) = timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.pin(), Some(fp));
+        assert_eq!(store.remembered(), 1);
+        no_more_prompts(&mut rx, &mut statuses);
+
+        // Consume the returned channel, not the stream inside the provider.
+        remote.write_all(&[marker]).await.unwrap();
+        remote.shutdown().await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let mut byte = [0];
+            std::io::Read::read_exact(&mut link, &mut byte).unwrap();
+            assert_eq!(byte, [marker]);
+            std::io::Write::write_all(&mut link, &byte).unwrap();
+            assert_eq!(std::io::Read::read(&mut link, &mut byte).unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        let mut echoed = [0];
+        remote.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, [marker]);
+        closed(&mut remote).await;
+        drop(stop);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 }
 

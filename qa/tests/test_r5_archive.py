@@ -520,7 +520,8 @@ class RevisionWiring(unittest.TestCase):
         self.assertEqual(self.args().expected_revision, 'preview-r4')
 
     def test_desktop_preview_revision(self):
-        for revision in ('desktop-preview.4', 'desktop-preview.4-dev'):
+        for revision in ('desktop-preview.4', 'desktop-preview.4-dev',
+                         'desktop-preview.5', 'desktop-preview.5-dev'):
             self.assertEqual(VER.revision_number(revision), 5)
             with self.assertRaises(SystemExit):
                 VER.prepare(VER.parser(), self.args(revision=revision, **self.six()))

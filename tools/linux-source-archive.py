@@ -129,6 +129,21 @@ def check_launcher(data):
         raise ValueError('invalid desktop launcher: missing ' + ', '.join(sorted(remaining)))
 
 
+def check_cli_identity(entries):
+    # ptsr-app prints ptsr-model's CARGO_PKG_VERSION, not its own.
+    workspace = tomllib.loads(entries[PREFIX + 'Cargo.toml'].decode('utf8'))['workspace']
+    version = workspace['package']['version']
+    for name in ('ptsr-app', 'ptsr-model'):
+        path = f'crates/{name}/Cargo.toml'
+        package = tomllib.loads(entries[PREFIX + path].decode('utf8'))['package']
+        declared = package.get('version')
+        if package['name'] != name or declared not in (version, {'workspace': True}):
+            raise ValueError(f'CLI version mismatch: {path}')
+    label = entries[PREFIX + 'PREVIEW_BUILD'].decode('utf8').strip()
+    if not label or len(label.splitlines()) != 1:
+        raise ValueError('invalid PREVIEW_BUILD')
+
+
 def contents():
     result = {}
     for path in files():
@@ -141,6 +156,7 @@ def contents():
         if name in ARTWORK and hashlib.sha256(data).hexdigest() != ARTWORK[name]:
             raise ValueError(f'unexpected artwork: {name}')
         result[PREFIX + name] = data
+    check_cli_identity(result)
     return result
 
 
