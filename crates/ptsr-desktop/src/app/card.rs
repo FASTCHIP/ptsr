@@ -139,6 +139,15 @@ impl Choice {
         {
             self.refresh();
         }
+        // Dropping this receiver cancels only the wait, not an OS operation.
+        // Handle an explicit cancellation before accepting an already queued reply.
+        if self.pending.is_some()
+            && security_clicked(&ui.button(t("Не ждать ответа", "Stop waiting")))
+        {
+            self.clear();
+            ui.ctx().request_repaint();
+            return;
+        }
         self.poll();
         if self.pending.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -474,6 +483,70 @@ mod tests {
             );
             app.ws.close(pane);
             assert!(!grant.live());
+        }
+    }
+    #[test]
+    fn d7_stop_waiting_rejects_late_and_already_queued_scans() {
+        let (mut app, _events, commands) = fixture();
+        let startup = Context::default();
+        frame_at(&mut app, &startup, 0., vec![], egui::vec2(800., 500.));
+        let profile = select(&mut app);
+        for (lang, cancel) in [
+            (Language::En, "Stop waiting"),
+            (Language::Ru, "Не ждать ответа"),
+        ] {
+            for queued in [false, true] {
+                let mut choice = Choice::new(profile.clone(), 7, || panic!("unexpected rescan"));
+                choice.share = true;
+                choice.login = true;
+                let ctx = Context::default();
+                ctx.enable_accesskit();
+                let paint = |c: &mut Choice, events| {
+                    ctx.run_ui(
+                        egui::RawInput {
+                            events,
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(433., 300.),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| c.readers(ui, lang),
+                    )
+                };
+                let (tx, rx) = mpsc::channel();
+                choice.pending = Some(Pending {
+                    start: Instant::now(),
+                    rx,
+                });
+                let id = choice.id;
+                let _ = paint(&mut choice, vec![]);
+                let out = paint(&mut choice, vec![]);
+                let stop = press(&out, cancel);
+                let rows = || Some(vec![Slot::new("Synthetic reader", 1).unwrap()]);
+                if queued {
+                    assert!(tx.send(rows()).is_ok());
+                }
+                let _ = paint(&mut choice, vec![stop]);
+                assert_ne!(choice.id, id);
+                assert!(choice.pending.is_none() && choice.rows.is_none());
+                assert!(choice.share && choice.login && !choice.valid(7));
+                assert!(!choice.failed && choice.selected.is_none());
+                assert!(tx.send(rows()).is_err());
+                // A new scan has its own channel. No reader is selected on arrival.
+                let (next, rx) = mpsc::channel();
+                choice.pending = Some(Pending {
+                    start: Instant::now(),
+                    rx,
+                });
+                assert!(next.send(rows()).is_ok());
+                let _ = paint(&mut choice, vec![]);
+                let out = paint(&mut choice, vec![]);
+                assert!(!choice.valid(7));
+                let _ = paint(&mut choice, vec![press(&out, "Synthetic reader")]);
+                assert!(choice.valid(7));
+                assert!(commands.try_recv().is_err());
+            }
         }
     }
     #[test]

@@ -300,6 +300,7 @@
         "app::card::tests::d7_card_login_only_binds_saved_target_and_dies_with_pane": "ok",
         "app::card::tests::d7_reader_consent_via_menu_is_single_session_and_never_implicit": "ok",
         "app::card::tests::d7_stale_catalog_route_or_snapshot_cannot_mint_new_consent": "ok",
+        "app::card::tests::d7_stop_waiting_rejects_late_and_already_queued_scans": "ok",
         "app::contrast_tests::black_green_control_edges_and_text_have_contrast": "ok",
         "app::contrast_tests::black_green_tabs_paint_selection_independently_of_pointer_and_focus": "ok",
         "app::contrast_tests::controls_have_legible_text_and_distinct_focus_edges": "ok",
