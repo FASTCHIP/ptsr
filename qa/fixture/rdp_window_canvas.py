@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import ctypes as ct
 from ctypes import wintypes as wt
+import os
 import time
 
 
@@ -46,11 +47,29 @@ def native_release(api, w, io, peer, args, home, frame, session_start):
         # foreground activation, before starting the held-input transaction.
         start = len(peer.events())
         other = (remote[0] + (18 if remote[0] < 512 else -18), remote[1])
-        io.pointer(*api.point(frame, *other))
+        def control_move(point):
+            # In a disposable Windows Sandbox only, allow the guest cursor
+            # to track the two control moves outside the hold. Native capture
+            # may otherwise resync to the stationary guest pointer mid-frame.
+            if os.environ.get('PTSR_QA_WDAG_POINTER') == '1':
+                user = ct.create_unicode_buffer(257)
+                length = wt.DWORD(len(user))
+                api.require(ct.windll.advapi32.GetUserNameW(user, ct.byref(length))
+                            and user.value.lower() == 'wdagutilityaccount', 'Windows Sandbox required')
+                io.foreground()
+                api.require(api.desktop(w, focused=True) and w.owned()
+                            and io.u.WindowFromPoint(wt.POINT(*point)) == w.hw,
+                            'guest control point outside owned image')
+                io.foreground()
+                api.require(io.u.SetCursorPos(*point), 'guest control motion failed')
+                api.wait(lambda: cursor_at_primary() == point, 'guest point not confirmed', 2)
+                io.foreground()
+            io.pointer(*point)
+        control_move(api.point(frame, *other))
         api.wait(lambda: api.match_mouse(peer.events(start), MOVE, *other),
                  'pointer control after activation failed', 5)
         start = len(peer.events())
-        io.pointer(*cursor)
+        control_move(cursor)
         api.wait(lambda: api.match_mouse(peer.events(start), MOVE, *remote),
                  'pointer did not settle on the active canvas', 5)
         api.require(cursor_at_primary() == cursor and api.desktop(w, focused=True),
@@ -66,6 +85,11 @@ def native_release(api, w, io, peer, args, home, frame, session_start):
         # Win32 is allowed to resynchronize a captured pointer to its physical position
         # during foreground transfer. Hold at that exact position, rather than inventing
         # a different coordinate whose native re-synchronization resembles a spurious drag.
+        # The second window took focus after the previous observation.
+        # Establish coordinates on the reactivated, RGB-verified surface.
+        io.begin_gesture()
+        time.sleep(.50)
+        frame = current_frame(api, w, io, frame)
         cursor = cursor_at_primary()
         remote = tuple(round((c-o)/frame['scale']) for c,o in zip(cursor, frame['origin_screen']))
         api.require(all(6 <= a < b-6 for a,b in zip(remote,REMOTE)), 'stationary pointer outside RGB-verified image')
@@ -75,8 +99,12 @@ def native_release(api, w, io, peer, args, home, frame, session_start):
         io.half_key(ord('D'), True)
         api.peer_wait(peer, tail, 'QA_SCANCODE 32 0')
         io.pointer(*cursor, 0x201, 1)
-        down = api.wait(lambda: api.match_mouse(peer.events(tail), LEFT_DOWN, *remote),
-                        'peer did not see held left button', 5)
+        try:
+            down = api.wait(lambda: api.match_mouse(peer.events(tail), LEFT_DOWN, *remote),
+                            'peer did not see held left button', 5)
+        except RuntimeError as err:
+            detail = (cursor, remote, frame['origin_screen'], frame['scale'], cursor_at_primary(), bool(api.desktop(w,focused=True)), [v for v in peer.events(tail) if v.startswith(('QA_MOUSE ','QA_SCANCODE '))][-14:])
+            raise RuntimeError(f'{err} {detail}') from err
         api.require(api.desktop(w, focused=True), 'canvas lost widget focus before foreground transfer')
         io.foreground()
         time.sleep(.25)  # distinguish a queued PointerGone from release due to foreground loss
@@ -107,6 +135,16 @@ def native_release(api, w, io, peer, args, home, frame, session_start):
                     f'held inputs were not released exactly once at the last remote position: {after}')
         # Reacquire main while the second instance remains alive, then check the next gestures.
         establish(cursor, remote)
+        # The original D-down has not been physically released. A repeated
+        # D must stay local even after HWND focus returns. Deliver the matching
+        # local UP, verify no duplicate edges, then check a truly fresh pair.
+        quiet = len(peer.events())
+        api.require(cursor_at_primary() == cursor and api.desktop(w,focused=True), 'unexpected focus before repeat')
+        io.post(0x100, ord('D'), 1 | (32 << 16) | (1 << 30))
+        io.half_key(ord('D'), False)
+        time.sleep(.20)
+        quiet_edges = input_edges(peer.events(quiet))
+        api.require(not quiet_edges, f'prior hold crossed capture boundary: {quiet_edges}')
         tail = len(peer.events())
         io.key(ord('D'))
         io.click_point(*cursor)
@@ -127,7 +165,7 @@ def native_release(api, w, io, peer, args, home, frame, session_start):
                 'stationary_system_cursor_screen_px': cursor, 'held_remote_target': remote, 'cursor_stayed_over_primary': True,
                 'canvas_focused_before_and_after': True, 'edges_before_switch': before,
                 'edges_after_switch': after[2:], 'foreground_restored_control': refocused,
-                'same_socket': session}
+                'prior_hold_repeat_and_up': quiet_edges, 'same_socket': session}
 
 
 class MonitorInfo(ct.Structure):

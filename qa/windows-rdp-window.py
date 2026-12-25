@@ -32,7 +32,7 @@ require = fixture.require
 TRUST = 'Verify RDP certificate'
 PROMPT = 'One-time password prompt'
 DESKTOP = 'RDP desktop'
-BAD_PASSWORD = 'NLA login failed. Check the credentials and whether NTLM is allowed.'
+BAD_PASSWORD = 'The server refused the NLA logon.'
 BAD_CERT = 'The RDP certificate differs from the pinned certificate. Verify the change with the administrator. No password was sent.'
 GATES = frozenset('first_trust_cancel exact_leaf nla_login rendered_changed_pixels keyboard_peer pointer_peer '
                   'wheel_peer focus_isolation close_reconnect wrong_password same_key_renewal_refused one_time_login_unsaved '
@@ -457,6 +457,46 @@ def seed_home(args, home, clean, peer):
             and db['settings']['language'] == 'en', 'unexpected disposable profile layout')
 
 
+def confirm_fixture_login(w, io, peer, start, *, negative=False):
+    # The default profile now requires a fresh, explicit decision even when
+    # the fixture stored a value. Never lower the policy to fit the test.
+    require(w.owned() and peer.child.poll() is None, 'fixture is not active')
+    no_modal_until(w, lambda n: PROMPT in n, forbidden=(TRUST,))
+    visible = names(w)
+    label = f'{peer.user}@127.0.0.1:{peer.port} · NLA / NTLM'
+    require(any(label in text for text in visible)
+            and any('Continuing permits NTLM for this login only.' in text for text in visible),
+            'unexpected fixture endpoint or consent mode')
+    counts(peer, start, login=[])
+    sample = peer.wrong if negative else peer.good
+    def secret_field():
+        hits=[r for r in rows(w) if r['enabled'] and r['name']=='Manual password entry' and r['type']=='ControlType.Edit']
+        require(len(hits)==1,'ambiguous or missing temporary masked password field')
+        return hits[0]
+    io.begin_gesture()
+    r=secret_field()
+    # Focus (not ValuePattern) enables accessible keyboard-only entry; confirm actual
+    # focus from the owned UIA tree before injecting even a synthetic digit.
+    require(w.command('focus_masked_field',r['name'],r).get('requested') is True, 'masked focus not requested')
+    wait(lambda: secret_field()['focused'],'masked password field did not gain accessible focus',5)
+    require((len(sample) == 40 and all(c in '0123456789abcdef' for c in sample)) if negative
+            else len(sample) == 20 and sample.isascii() and sample.isdecimal(),
+            'refusing non-fixture input')
+    for chunk in range(0,len(sample),4):
+        io.begin_gesture()
+        require(PROMPT in names(w),'temporary prompt closed before keyboard entry')
+        target=secret_field()
+        if not target['focused']:
+            require(w.command('focus_masked_field',target['name'],target).get('requested') is True, 'refusing digits for unfocused field')
+            wait(lambda: secret_field()['focused'],'temporary password target not focused',3)
+        for char in sample[chunk:chunk+4]:
+            io.half_key(ord(char.upper()),True,.045);io.half_key(ord(char.upper()),False,.018)
+    enabled(w,'Send')
+    require(all(sample not in value for value in names(w)),'secret visible in the accessibility tree')
+    w.click('Send')
+    wait(lambda: PROMPT not in names(w), 'fixture consent dialog stayed open')
+
+
 def exercise(args, home, clean, peer, record):
     seed_home(args, home, clean, peer)
     pin = home/'profile/rdp-leaves-v1.json'
@@ -464,6 +504,12 @@ def exercise(args, home, clean, peer, record):
     with OwnedWindow(args.exe, home, clean) as w:
         w.ready_main()
         io = OwnedInput(w)
+        # Reserve a stable workspace before the first connection. The live
+        # link indicators can otherwise reflow the toolbar during activation.
+        io.begin_gesture()
+        io.place(24, 24, io.u.GetSystemMetrics(0) - 48, io.u.GetSystemMetrics(1) - 110)
+        time.sleep(.45)
+        io.foreground()
         record('owned_window', {'pid': w.p.pid, 'hwnd': w.hw, 'isolated_store': True})
 
         start = connect(w, 'QA RDP Prompt', peer)
@@ -486,10 +532,18 @@ def exercise(args, home, clean, peer, record):
         enabled(w, peer.fingerprints['a'])
         counts(peer, start, login=[])
         w.click('Trust')
+        confirm_fixture_login(w, io, peer, start)
         peer_wait(peer, start, 'QA_READY')
         no_modal_until(w, lambda n: DESKTOP in n)
         peer_state = counts(peer, start, login=['QA_LOGIN 1'], ready=1)
-        peer_state['initial_frame'] = observe_frame(w, io, args.evidence, '02-initial-frame.png', 13, 8)
+        io.begin_gesture()
+        time.sleep(2.0)
+        io.foreground()
+        bounds = load('initial_canvas', 'fixture/rdp_window_canvas.py')
+        first = observe_frame(w, io, args.evidence, '02-before-settling.png', 13, 8)
+        stable = bounds.current_frame(sys.modules[__name__], w, io, first)
+        peer_state['initial_frame'] = observe_frame(
+            w, io, args.evidence, '02-initial-frame.png', 13, 8, reference=stable)
         saved = verify_pin(pin, peer)
         record('nla_login', peer_state)
         run_input(w, io, peer, args.evidence, peer_state['initial_frame'], record, args, home, start)
@@ -500,6 +554,7 @@ def exercise(args, home, clean, peer, record):
         time.sleep(.35)
         require(len(peer.events()) == tail, 'tab closed but a new connection started automatically')
         start = connect(w, 'QA RDP Good', peer)
+        confirm_fixture_login(w, io, peer, start)
         no_modal_until(w, lambda n: DESKTOP in n and 'QA_READY' in peer.events(start))
         fresh = observe_frame(w, io, args.evidence, '05-reconnected.png', 13, 8)
         require(pin.read_bytes() == saved, 'manual reconnect changed persisted DER pin')
@@ -525,29 +580,7 @@ def exercise(args, home, clean, peer, record):
         start = connect(w, 'QA RDP Prompt', peer)
         no_modal_until(w, lambda n: PROMPT in n, forbidden=(TRUST,))
         counts(peer,start,login=[])
-        def secret_field():
-            hits=[r for r in rows(w) if r['enabled'] and r['name']=='Manual password entry' and r['type']=='ControlType.Edit']
-            require(len(hits)==1,'ambiguous or missing temporary masked password field')
-            return hits[0]
-        io.begin_gesture()
-        r=secret_field()
-        # Focus (not ValuePattern) enables accessible keyboard-only entry; confirm actual
-        # focus from the owned UIA tree before injecting even a synthetic digit.
-        require(w.command('focus_masked_field',r['name'],r).get('requested') is True, 'masked focus not requested')
-        wait(lambda: secret_field()['focused'],'masked password field did not gain accessible focus',5)
-        require(len(peer.good)==20 and peer.good.isascii() and peer.good.isdecimal(),'refusing non-fixture secret input')
-        for chunk in range(0,len(peer.good),4):
-            io.begin_gesture()
-            require(PROMPT in names(w),'temporary prompt closed before keyboard entry')
-            target=secret_field()
-            if not target['focused']:
-                require(w.command('focus_masked_field',target['name'],target).get('requested') is True, 'refusing digits for unfocused field')
-                wait(lambda: secret_field()['focused'],'temporary password target not focused',3)
-            for char in peer.good[chunk:chunk+4]:
-                io.half_key(ord(char),True,.045);io.half_key(ord(char),False,.018)
-        enabled(w,'Send')
-        require(peer.good not in names(w),'secret visible in the accessibility tree')
-        w.click('Send')
+        confirm_fixture_login(w, io, peer, start)
         # Log only the fixture lifecycle and predeclared UI states; never log field content.
         def accepted_once():
             views=names(w);events=peer.events(start)
@@ -565,7 +598,16 @@ def exercise(args, home, clean, peer, record):
         record('one_time_login_unsaved',dict(ephemeral,persisted=False))
 
         start = connect(w, 'QA RDP Wrong', peer)
-        no_modal_until(w, lambda n: BAD_PASSWORD in n)
+        confirm_fixture_login(w, io, peer, start, negative=True)
+        try:
+            no_modal_until(w, lambda n: BAD_PASSWORD in n)
+        except RuntimeError:
+            allowed = {'NLA login failed. Check the credentials and whether NTLM is allowed.',
+                       'The NLA logon timed out.', 'RDP transport disconnected.', BAD_PASSWORD}
+            record('refusal_diagnostic', {'ui': sorted(names(w) & allowed),
+                                        'lifecycle': [e for e in peer.events(start) if e in
+                                                      ('QA_LOGIN 0', 'QA_READY', 'QA_LOGIN 1', 'QA_CLOSED')]})
+            raise
         peer_wait(peer, start, 'QA_CLOSED')
         state = counts(peer, start, closed=True)
         require(DESKTOP not in names(w) and pin.read_bytes() == saved, 'wrong password rendered a desktop or changed the pin')

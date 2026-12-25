@@ -315,6 +315,11 @@ class Window:
         self.ready_main('en' if current == 'ru' else 'ru')
 
     def profile_action(self, label):
+        if label == 'Accounts':
+            self.ready_main()
+            self.action_button(label)
+            until(lambda: self._control(self.command('list'), 'Text', 'Account book'), 8)
+            return
         self.open_command_menu()
         self.action_button('Profiles ⏵')
         self.action_button(label)
