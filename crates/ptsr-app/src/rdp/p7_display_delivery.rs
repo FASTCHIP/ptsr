@@ -260,3 +260,122 @@ fn after_discard_before_connected() {
 fn after_next_screen() {
     exercise(false);
 }
+
+#[cfg(windows)]
+#[test]
+fn d7_card_command_reaches_worker_but_disconnect_cannot_replay_or_downgrade() {
+    use ptsr_model::rdp::card::{Grant, Slot};
+    for login in [false, true] {
+        let exe = std::env::current_exe().unwrap();
+        let home = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let mut book = Store::open(home.path()).unwrap();
+        let draft = ProfileDraft {
+            id: None,
+            name: "Display".into(),
+            folder: "Synthetic".into(),
+            icon: None,
+            gateway: None,
+            tags: vec![],
+            protocol: Protocol::Rdp,
+            host: "rdp.fixture.invalid".into(),
+            port: 3389,
+            username: "qa@fixture.invalid".into(),
+            resolution: Default::default(),
+            rdp_options: Default::default(),
+        };
+        let profile = book.save_profile(draft, PasswordChange::Clear).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let (tx, rx) = command_queue::channel(8);
+        let (control, grant) =
+            Grant::once(login, (!login).then(|| Slot::new("A", 1).unwrap())).unwrap();
+        assert_eq!(super::card::plan(Some(&grant), &profile).unwrap(), login);
+        let mut fixed = profile.clone();
+        fixed.rdp_options.nla = Nla::KerberosOnly { kdc_port: 88 };
+        assert_eq!(super::card::plan(Some(&grant), &fixed).is_err(), login);
+        tx.send(Command::ConnectWindowsCard {
+            pane: 1,
+            target: profile.clone(),
+            cols: 80,
+            rows: 24,
+            grant,
+        })
+        .unwrap();
+        let (events, ui) = std::sync::mpsc::sync_channel(32);
+        let (probe, mut attempts) = mpsc::unbounded_channel();
+        let dispatch = crate::Dispatch {
+            runtime: &rt,
+            commands: &rx,
+            display_probe: Some(probe),
+        };
+        let mut app = Controller {
+            importer: Default::default(),
+            panes: Default::default(),
+            ids: OpeningIds::new(false),
+            bus: Bus(events),
+            store: Arc::new(Mutex::new(book)),
+            forwards: None,
+            layout: None,
+            rdp_setup: RdpSetup {
+                playback: Arc::new(|_, _| None),
+                grant: None,
+                audio: None,
+            },
+        };
+        app.dispatch(&dispatch, take(&rx)).unwrap();
+        let screen = || loop {
+            if let Event::RdpScreen { pane: 1, screen } =
+                ui.recv_timeout(Duration::from_secs(8)).unwrap()
+            {
+                break screen;
+            }
+        };
+        let mut next = || {
+            rt.block_on(async {
+                timeout(Duration::from_secs(8), attempts.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let mut first = next();
+        first.start.take().unwrap().send(()).unwrap();
+        let _old = screen();
+        let route = &app.panes[&1];
+        assert!(
+            route.stops.drive.load(Ordering::Acquire)
+                && route.stops.text.load(Ordering::Acquire)
+                && route.stops.printer.load(Ordering::Acquire)
+        );
+        assert!(control.state() == ptsr_model::rdp::card::State::Requested);
+        assert!(first.finish.send(End::Lost(anyhow!("synthetic"))).is_ok());
+        let owner = app.panes.remove(&1).unwrap();
+        let task = owner.task;
+        rt.block_on(async {
+            timeout(Duration::from_secs(8), task)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert!(attempts.try_recv().is_err());
+        assert!(ui.try_iter().any(|e| matches!(
+            e,
+            Event::State {
+                stage: Stage::Failed,
+                ..
+            }
+        )));
+        assert!(control.state() == ptsr_model::rdp::card::State::Closed);
+        assert!(
+            app.store
+                .lock()
+                .unwrap()
+                .snapshot()
+                .profiles
+                .contains(&profile)
+        );
+    }
+}

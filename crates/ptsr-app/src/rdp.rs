@@ -1,4 +1,5 @@
 //! Own one graphical pane and its transport throughout trust, login and display.
+mod card;
 mod gateway;
 use crate::clipboard::{Bridge, Offered, Peer, System};
 use crate::routing::{Expected, Lane, Op, Reply, SharedStore, cancelled, guard};
@@ -1182,12 +1183,27 @@ impl TargetStore for SavedTarget<'_> {
 
 // None denotes a retryable direct TCP failure only. A selected gateway
 // never enters the direct branch, even on refusal or cancellation.
+#[cfg(test)]
 async fn connect_target<F>(
     lane: &Lane,
     p: &ProfileMeta,
     store: &mut impl TargetStore,
     backend: Arc<dyn gateway::Backend>,
     direct: impl FnOnce(String, u16) -> F,
+) -> Result<Option<(StopSocket, peer::Candidate, String)>>
+where
+    F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
+    connect_with_mode(lane, p, store, backend, direct, false).await
+}
+
+async fn connect_with_mode<F>(
+    lane: &Lane,
+    p: &ProfileMeta,
+    store: &mut impl TargetStore,
+    backend: Arc<dyn gateway::Backend>,
+    direct: impl FnOnce(String, u16) -> F,
+    card_login: bool,
 ) -> Result<Option<(StopSocket, peer::Candidate, String)>>
 where
     F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
@@ -1206,19 +1222,23 @@ where
             move |link, known| {
                 use gateway::InspectFault;
                 use ptsr_rdp::Error;
-                let candidate =
-                    peer::inspect_channel(link, host, known, warn_ip).map_err(|e| match e {
-                        Error::Io(_) => InspectFault::Channel("I/O"),
-                        Error::ServerRefused(code) => InspectFault::TargetRefused(code),
-                        Error::NlaRequired => InspectFault::TargetMode,
-                        Error::CertificateRejected(ref err) => {
-                            InspectFault::Certificate(peer::CertIssue::classify(err))
-                        }
-                        Error::Tls(_) | Error::InvalidPin | Error::UnsupportedKey => {
-                            InspectFault::Target("TLS")
-                        }
-                        _ => InspectFault::Target("RDP"),
-                    })?;
+                let candidate = (if card_login {
+                    peer::inspect_card_channel(link, host, known)
+                } else {
+                    peer::inspect_channel(link, host, known, warn_ip)
+                })
+                .map_err(|e| match e {
+                    Error::Io(_) => InspectFault::Channel("I/O"),
+                    Error::ServerRefused(code) => InspectFault::TargetRefused(code),
+                    Error::NlaRequired => InspectFault::TargetMode,
+                    Error::CertificateRejected(ref err) => {
+                        InspectFault::Certificate(peer::CertIssue::classify(err))
+                    }
+                    Error::Tls(_) | Error::InvalidPin | Error::UnsupportedKey => {
+                        InspectFault::Target("TLS")
+                    }
+                    _ => InspectFault::Target("RDP"),
+                })?;
                 let cert = gateway::TargetCertificate {
                     fingerprint: candidate.fingerprint().to_owned(),
                     name_mismatch: candidate.name_mismatch(),
@@ -1250,8 +1270,13 @@ where
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     let socket = StopSocket::Direct(stream.try_clone()?, Arc::default());
-    let inspect =
-        task::spawn_blocking(move || peer::inspect_with_ip_warning(stream, host, known, warn_ip));
+    let inspect = task::spawn_blocking(move || {
+        if card_login {
+            peer::inspect_card_channel(peer::Channel::new(Box::new(stream)), host, known)
+        } else {
+            peer::inspect_with_ip_warning(stream, host, known, warn_ip)
+        }
+    });
     let candidate = bounded(
         lane,
         &socket,
@@ -1274,6 +1299,7 @@ where
                 "Эта версия поддерживает сертификаты RDP с ключом RSA.",
                 "This preview supports RSA RDP certificates."
             ),
+            NlaRequired | ServerRefused(_) if card_login => lane.text("Сервер не согласовал Restricted Admin и NLA. Повтора с паролем нет.", "Restricted Admin and NLA were not negotiated. No password retry."),
             NlaRequired | ServerRefused(_) => lane.text(
                 "Сервер не согласовал поддерживаемый режим NLA (HYBRID).",
                 "The server did not negotiate the supported NLA mode (HYBRID)."
@@ -1312,6 +1338,7 @@ async fn session(
     // stale descriptor, revoked permission or backend without a standard
     // transport must fail without touching the network.
     let mut grant = grant;
+    let card_login = card::plan(card::requested(grant.as_ref()), &login.profile)?;
     let mut peripheral = None;
     if matches!(grant, Some(crate::LoginGrant::Peripheral { .. }))
         && let Some(crate::LoginGrant::Peripheral {
@@ -1351,8 +1378,11 @@ async fn session(
     // drive across prompts: its authority or the resource itself may change.
     prepare_drive(lane, login)?;
     let mut stop = lane.stop.clone();
-    let profile = login.profile.clone();
-    let connected = connect_target(
+    let mut profile = login.profile.clone();
+    if card_login {
+        profile.rdp_options.nla = Nla::SystemKerberosOnly;
+    }
+    let connected = connect_with_mode(
         lane,
         &profile,
         &mut SavedTarget {
@@ -1361,6 +1391,7 @@ async fn session(
         },
         gateway::installed(),
         |host, port| tokio::net::TcpStream::connect((host, port)),
+        card_login,
     )
     .await?;
     let Some((socket, candidate, fp)) = connected else {
@@ -1386,7 +1417,7 @@ async fn session(
         )
         .await
     };
-    let attempt = NlaAttempt::trusted(lane, login.profile.rdp_options.nla, decision)?;
+    let attempt = NlaAttempt::trusted(lane, profile.rdp_options.nla, decision)?;
     let verified = candidate
         .approve(&fp)
         .map_err(|_| anyhow!("RDP certificate approval mismatch"))?
@@ -1396,7 +1427,27 @@ async fn session(
     }
     lane.publish(lane.state(Stage::Authenticating, String::new()))
         .await?;
-    let secret = credential(lane, &store, login, &fp).await?;
+    if let Some(g) = card::requested(grant.as_ref()) {
+        card::plan(Some(g), &login.profile)?;
+    }
+    let identity = if card_login {
+        #[cfg(not(windows))]
+        {
+            return Err(failure(lane, Failure::ProviderUnavailable));
+        }
+        #[cfg(windows)]
+        {
+            trusted(lane, &*guard(&store)?, login, &fp)?;
+            let chosen = card::select(lane, &socket, &profile).await?;
+            trusted(lane, &*guard(&store)?, login, &fp)?;
+            chosen
+        }
+    } else {
+        card::Identity::Standard(credential(lane, &store, login, &fp).await?)
+    };
+    if let Some(g) = card::requested(grant.as_ref()) {
+        card::plan(Some(g), &login.profile)?;
+    }
     let share = prepare_drive(lane, login)?;
     // This is the grant used by prepare_drive after all retry restrictions.
     // Never re-read the profile to describe an already running session.
@@ -1405,7 +1456,9 @@ async fn session(
     let mut p = login.profile.clone();
     // Only the one login that answered the explicit NTLM prompt is authorized.
     // Reconnect starts from the original profile, not from this local copy.
-    if p.rdp_options.nla == Nla::ConfirmNtlm {
+    if card_login {
+        p.rdp_options.nla = Nla::SystemKerberosOnly;
+    } else if p.rdp_options.nla == Nla::ConfirmNtlm {
         p.rdp_options.nla = Nla::Ntlm;
     }
     let stops = login.stops.clone();
@@ -1419,6 +1472,7 @@ async fn session(
         (Some(device), None)
     } else {
         match grant {
+            Some(crate::LoginGrant::WindowsCard(g)) => (card::bind(g, &socket)?, None),
             Some(crate::LoginGrant::Reader(source)) => (Some(Rdpdr::reader(source)), None),
             Some(crate::LoginGrant::Printer(sink)) => {
                 (Some(Rdpdr::printer_with_drive(sink, share)), None)
@@ -1438,15 +1492,26 @@ async fn session(
             if *cancel.borrow() {
                 return Err(Failure::Cancelled);
             }
-            Desktop::login_with_devices(
-                verified,
-                &user,
-                secret,
-                p.resolution,
-                p.rdp_options,
-                device,
-                audio,
-            )
+            match identity {
+                card::Identity::Standard(secret) => Desktop::login_with_devices(
+                    verified,
+                    &user,
+                    secret,
+                    p.resolution,
+                    p.rdp_options,
+                    device,
+                    audio,
+                ),
+                #[cfg(windows)]
+                card::Identity::Windows(card) => Desktop::login_with_card(
+                    verified,
+                    &user,
+                    card,
+                    p.resolution,
+                    p.rdp_options,
+                    device,
+                ),
+            }
         })
     })?;
     let mut desktop = bounded(lane, &socket, login, Duration::from_secs(25))
@@ -1748,6 +1813,7 @@ pub(crate) async fn run(
         let s = guard(&store)?;
         Login::new(&s, p, stops)?
     };
+    let card_once = card::requested(grant.as_ref()).is_some();
     let mut policy = Policy::new(ATTEMPTS);
     let ops = Arc::new(Mutex::new(ops));
     loop {
@@ -1773,6 +1839,16 @@ pub(crate) async fn run(
                 return Ok(lane.text("Соединение RDP закрыто.", "RDP connection closed."));
             }
             Ok(End::Stop(reason)) | Err(reason) => return Err(reason),
+            Ok(End::Lost(reason)) if card_once => {
+                return Err(anyhow!(
+                    "{} {}",
+                    reason,
+                    lane.text(
+                        "Одноразовый доступ завершён. Откройте смарт-карты заново.",
+                        "One-shot access ended. Open smart cards again."
+                    )
+                ));
+            }
             Ok(End::Lost(reason)) => match policy.lost(Instant::now()) {
                 Decision::GiveUp => {
                     return Err(anyhow!(

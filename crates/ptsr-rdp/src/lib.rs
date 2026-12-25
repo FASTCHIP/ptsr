@@ -10,6 +10,8 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 pub mod credssp;
+#[cfg(test)]
+mod d7_negotiation;
 #[cfg(feature = "desktop-session")]
 pub mod peer;
 #[cfg(feature = "desktop-session")]
@@ -114,9 +116,21 @@ fn negotiate_request(
     stream: &mut (impl Read + Write),
     advertised: SecurityProtocol,
 ) -> Result<(NlaMode, [u8; CONFIRM_SIZE]), Error> {
+    negotiate_mode(stream, advertised, false)
+}
+
+fn negotiate_mode(
+    stream: &mut (impl Read + Write),
+    advertised: SecurityProtocol,
+    card_login: bool,
+) -> Result<(NlaMode, [u8; CONFIRM_SIZE]), Error> {
     let request = X224(ConnectionRequest {
         nego_data: None,
-        flags: RequestFlags::empty(),
+        flags: if card_login {
+            RequestFlags::RESTRICTED_ADMIN_MODE_REQUIRED
+        } else {
+            RequestFlags::empty()
+        },
         // MS-RDPBCGR 2.2.1.1.1 recommends advertising the TLS substrate of
         // CredSSP as well. A TLS-only selection is still rejected below.
         protocol: advertised,
@@ -140,6 +154,12 @@ fn negotiate_request(
         decode_cursor::<X224<ConnectionConfirm>>(&mut cursor).map_err(|_| Error::InvalidFrame)?;
     if !cursor.is_empty() {
         return Err(Error::InvalidFrame);
+    }
+    if card_login
+        && matches!(&confirm, ConnectionConfirm::Response { flags, protocol, .. }
+        if *protocol != SecurityProtocol::HYBRID || !flags.contains(ironrdp_pdu::nego::ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED))
+    {
+        return Err(Error::NlaRequired);
     }
     match confirm {
         ConnectionConfirm::Response {

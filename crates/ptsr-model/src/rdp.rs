@@ -1,5 +1,6 @@
 //! Graphical sessions have a separate input type and a one-slot, non-serializable screen.
 pub mod audio;
+pub mod card;
 pub mod clipboard;
 pub mod display;
 pub mod file;

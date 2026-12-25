@@ -32,7 +32,11 @@ pub(super) fn publish_peripheral_offers(
 }
 
 pub(super) fn denies_extras(restricted: bool, grant: Option<&LoginGrant>) -> bool {
-    restricted || matches!(grant, Some(LoginGrant::Peripheral { .. }))
+    restricted
+        || matches!(
+            grant,
+            Some(LoginGrant::Peripheral { .. } | LoginGrant::WindowsCard(_))
+        )
 }
 
 impl OpeningIds {

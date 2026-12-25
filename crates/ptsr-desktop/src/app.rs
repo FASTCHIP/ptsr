@@ -1,3 +1,6 @@
+pub(crate) mod card;
+#[cfg(test)]
+mod d7_tests;
 mod dialogs;
 mod home;
 pub(crate) mod idle_lock;
@@ -167,10 +170,41 @@ pub fn run_with_queues(
     discover: Option<AudioDiscovery>,
     queue_root: Option<std::path::PathBuf>,
 ) -> eframe::Result<()> {
+    run_with_services(
+        command_tx,
+        event_rx,
+        journal_dir,
+        discover,
+        queue_root,
+        None,
+    )
+}
+
+pub fn run_with_provider(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+    discover: Option<AudioDiscovery>,
+    provider: Option<Box<dyn crate::ProviderPanel>>,
+) -> eframe::Result<()> {
+    run_with_services(command_tx, event_rx, journal_dir, discover, None, provider)
+}
+
+/// The two optional host capabilities are independent. No printer selection
+/// enables a provider operation and no provider supplies a printer queue.
+pub fn run_with_services(
+    command_tx: impl Into<CommandSink>,
+    event_rx: Receiver<Event>,
+    journal_dir: Option<std::path::PathBuf>,
+    discover: Option<AudioDiscovery>,
+    queue_root: Option<std::path::PathBuf>,
+    provider: Option<Box<dyn crate::ProviderPanel>>,
+) -> eframe::Result<()> {
     run_audio_view(command_tx, event_rx, journal_dir, move |app| {
         if let Some(root) = queue_root {
             app.print_backend = Some(Arc::new(crate::print::DirectoryBackend::new(root)));
         }
+        app.configure_provider(provider);
         if let Some(discover) = discover {
             app.configure_audio_discovery(discover);
         }
@@ -209,6 +243,7 @@ fn run_audio_view(
 pub struct PtsrApp {
     ws: Workspace,
     print_backend: Option<Arc<dyn crate::print::QueueBackend>>,
+    provider: Option<Box<dyn crate::ProviderPanel>>,
     audio_devices: Option<ptsr_model::rdp::audio::DeviceList>,
     audio_scan: Option<AudioScan>,
     system_audio_available: bool,
@@ -260,6 +295,7 @@ impl PtsrApp {
         Self {
             ws,
             print_backend: None,
+            provider: None,
             audio_devices: None,
             audio_scan: None,
             system_audio_available: false,
@@ -292,6 +328,12 @@ impl PtsrApp {
             pending_click: None,
         }
     }
+    /// Install the host's panel before rendering. Dropping a previous client
+    /// also revokes its pending delivery channel.
+    pub fn configure_provider(&mut self, provider: Option<Box<dyn crate::ProviderPanel>>) {
+        self.provider = provider;
+    }
+
     /// The host states whether its audio adapter is available and whether it
     /// is only a local simulator; a simulator must be named as such in consent.
     pub fn configure_audio(&mut self, available: bool, simulated: bool) {
@@ -412,6 +454,9 @@ impl PtsrApp {
                     }
                     view.delivery = None;
                 }
+            }
+            if let Some(provider) = &mut self.provider {
+                provider.end_pass();
             }
             return;
         }
@@ -686,6 +731,9 @@ impl PtsrApp {
             }
         }
         self.finish_editor_input(ui);
+        if let Some(provider) = &mut self.provider {
+            provider.end_pass();
+        }
     }
     fn take_prompt_text(ui: &Ui) -> Vec<egui::Event> {
         ui.input_mut(|i| {
@@ -1188,6 +1236,22 @@ impl PtsrApp {
                 selected: None,
             });
         }
+        if let Some(scan) = self.provider.as_ref().and_then(|host| host.card_catalog())
+            && let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
+            && ui
+                .add_enabled(
+                    self.ws.ready && !self.ws.offline && self.ws.challenges.is_empty(),
+                    raised(t("RDP: смарт-карты Windows…", "RDP: Windows smart cards…")),
+                )
+                .clicked()
+        {
+            ui.close();
+            self.dialog = Some(Dialog::WindowsCard(Box::new(card::Choice::new(
+                target.clone(),
+                self.ws.book_epoch,
+                scan,
+            ))));
+        }
         if let Some(target) = self.ws.profile().filter(|p| p.protocol == Protocol::Rdp)
             && ui
                 .add_enabled(
@@ -1657,13 +1721,26 @@ impl PtsrApp {
                         }
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        Self::session_status(ui, lang, tab, self.ws.ready, &self.ws.notice);
+                        let host = self.provider.as_deref_mut().filter(|_| {
+                            self.ws.ready
+                                && !self.ws.offline
+                                && self.dialog.is_none()
+                                && self.ws.challenges.is_empty()
+                        });
+                        Self::session_status(ui, lang, tab, self.ws.ready, &self.ws.notice, host);
                     });
                 });
             });
         });
     }
-    fn session_status(ui: &mut Ui, lang: Language, tab: Option<&Tab>, ready: bool, notice: &str) {
+    fn session_status(
+        ui: &mut Ui,
+        lang: Language,
+        tab: Option<&Tab>,
+        ready: bool,
+        notice: &str,
+        host: Option<&mut (dyn crate::ProviderPanel + 'static)>,
+    ) {
         let t = |a, b| lang.text(a, b);
         let tip = t(
             "Локальные счётчики байтов этой панели терминала: вывод получен от сервера, ввод отправлен в канал SSH. Без SFTP и туннелей; это не скорость сети и не нагрузка сервера.",
@@ -1693,22 +1770,64 @@ impl PtsrApp {
                 None
             };
 
-            ui.push_id(("session-info", tab.id), |ui| {
+            let generation = tab.connection_generation();
+            ui.push_id(("session-info", tab.id, generation), |ui| {
                 let label = if ui.available_width() < 180. && tab.stage == Stage::Authenticating {
                     t("Вход…", "Login…")
                 } else {
                     stage
                 };
-                ui.menu_button(label, |ui| {
-                    ui.set_width(300.);
-                    ScrollArea::vertical().max_height(150.).show(ui, |ui| {
-                        ui.strong(stage);
-                        if let Some(text) = &counters {
-                            ui.add(egui::Label::new(text).wrap()).on_hover_text(tip);
-                        }
-                        ui.add(egui::Label::new(title).wrap());
+                let connected = tab.stage == Stage::Connected;
+                let config = egui::containers::menu::MenuConfig::default()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                egui::containers::menu::MenuButton::new(label)
+                    .config(config)
+                    .ui(ui, |ui| {
+                        let screen = ui.ctx().content_rect();
+                        ui.set_width((screen.width() - 40.).clamp(140., 300.));
+                        // Reserve review space up front: a bottom-anchored menu must
+                        // not grow past the viewport when the explanation opens.
+                        let height =
+                            (screen.height() - 80.).clamp(72., if connected { 260. } else { 150. });
+                        ScrollArea::vertical()
+                            .max_height(height)
+                            .min_scrolled_height(if connected { height } else { 72. })
+                            .auto_shrink([false, !connected])
+                            .show(ui, |ui| {
+                                ui.strong(stage);
+                                if let Some(text) = &counters {
+                                    ui.add(egui::Label::new(text).wrap()).on_hover_text(tip);
+                                }
+                                ui.add(egui::Label::new(title).wrap());
+                                if host.as_ref().is_some_and(|p| p.rdp_only())
+                                    && tab.protocol != Some(Protocol::Rdp)
+                                {
+                                    return;
+                                }
+                                if let crate::state::Content::Desktop(view) = &tab.content
+                                    && let Some(control) = &view.card
+                                {
+                                    card::status(ui, lang, control);
+                                    return;
+                                }
+                                let offered = connected
+                                    && ui.is_enabled()
+                                    && matches!(tab.protocol, Some(Protocol::Rdp | Protocol::Ssh))
+                                    && host.is_some_and(|panel| {
+                                        panel.show(
+                                            ui,
+                                            lang,
+                                            crate::ProviderTarget::Session {
+                                                pane: tab.id,
+                                                generation,
+                                            },
+                                        )
+                                    });
+                                if connected && !offered && tab.protocol == Some(Protocol::Ssh) {
+                                    crate::d7_actions::Action::SignDocument.show(ui, lang, false);
+                                }
+                            });
                     });
-                });
             });
             if let Some(text) = counters
                 && ui.available_width() > 480.

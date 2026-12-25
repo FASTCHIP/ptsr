@@ -1,7 +1,13 @@
 //! An owned RDP desktop on the already-approved TLS socket.
 mod audin;
 mod auth;
+#[cfg(windows)]
+mod card;
+#[cfg(windows)]
+pub use auth::CardLogin;
 pub use auth::system_kerberos_available;
+#[cfg(windows)]
+pub use card::inserted_readers;
 pub mod clipboard;
 mod display;
 mod input;
@@ -301,8 +307,50 @@ impl Desktop {
         device: Option<Rdpdr>,
         audio: Option<Audio>,
     ) -> Result<Self, Failure> {
+        Self::open_session(
+            tls,
+            username,
+            auth::Method::Password(secret),
+            resolution,
+            options,
+            device,
+            audio,
+        )
+    }
+
+    /// The one-shot certificate route has no password parameter and cannot
+    /// consume an ordinary negotiation. Device redirection is independent.
+    #[cfg(windows)]
+    pub fn login_with_card(
+        tls: Trusted,
+        username: &str,
+        card: CardLogin,
+        resolution: ptsr_model::rdp::Resolution,
+        options: ptsr_model::rdp::Options,
+        device: Option<Rdpdr>,
+    ) -> Result<Self, Failure> {
+        Self::open_session(
+            tls,
+            username,
+            auth::Method::WindowsCard(card),
+            resolution,
+            options,
+            device,
+            None,
+        )
+    }
+
+    fn open_session(
+        tls: Trusted,
+        username: &str,
+        method: auth::Method,
+        resolution: ptsr_model::rdp::Resolution,
+        options: ptsr_model::rdp::Options,
+        device: Option<Rdpdr>,
+        audio: Option<Audio>,
+    ) -> Result<Self, Failure> {
         let (wire, ready, mechanism) =
-            auth::connect(tls, username, secret, resolution, options, device, audio)?;
+            auth::connect(tls, username, method, resolution, options, device, audio)?;
         let (width, height) = (ready.desktop_size.width, ready.desktop_size.height);
         let layout = if options.dual_monitor {
             resolution.layout()
@@ -437,13 +485,40 @@ impl Desktop {
         if self.closed {
             return Ok(Step::Closed);
         }
-        let result = after_inbound(self.advance_once(screen), || self.send_audio_input());
+        let result = after_inbound(self.advance_once(screen), || {
+            #[cfg(windows)]
+            self.flush_card()?;
+            self.send_audio_input()
+        });
         if !matches!(result, Ok(Step::Idle | Step::Updated)) {
             self.close();
         }
         result
     }
 
+    #[cfg(windows)]
+    fn flush_card(&mut self) -> Result<(), Failure> {
+        let Some(channel) = self.stage.get_svc_processor_mut::<Rdpdr>() else {
+            return Ok(());
+        };
+        let frames = channel.poll_card();
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let messages = frames.into_iter().map(SvcMessage::from).collect();
+        let bytes = self
+            .stage
+            .process_svc_processor_messages(SvcProcessorMessages::<Rdpdr>::new(messages))
+            .map_err(|_| Failure::Transport)?;
+        if self
+            .stage
+            .get_svc_processor_mut::<Rdpdr>()
+            .is_some_and(|c| c.card_live())
+        {
+            self.wire.send(&bytes).map_err(|_| Failure::Transport)?;
+        }
+        Ok(())
+    }
     // Pump only after processing the inbound DVC state and sending its replies.
     fn send_audio_input(&mut self) -> Result<(), Failure> {
         let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() else {
@@ -801,6 +876,10 @@ impl Desktop {
 
     fn close(&mut self) {
         self.closed = true;
+        #[cfg(windows)]
+        if let Some(channel) = self.stage.get_svc_processor_mut::<Rdpdr>() {
+            channel.stop_card();
+        }
         if let Some(mut channel) = self.stage.get_dvc_mut::<audin::Audin>() {
             channel.processor_mut().finish();
         }

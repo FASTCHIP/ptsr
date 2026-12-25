@@ -48,10 +48,19 @@ pub fn system_kerberos_available() -> bool {
     package::system_mode_available()
 }
 
+#[cfg(windows)]
+pub use ironrdp_connector::sspi::credssp::windows_card::CardLogin;
+
+pub(super) enum Method {
+    Password(SecretText),
+    #[cfg(windows)]
+    WindowsCard(CardLogin),
+}
+
 pub(super) fn connect(
     tls: Trusted,
     username: &str,
-    secret: SecretText,
+    method: Method,
     resolution: ptsr_model::rdp::Resolution,
     opts: ptsr_model::rdp::Options,
     device: Option<Rdpdr>,
@@ -60,7 +69,7 @@ pub(super) fn connect(
     let deadline = Instant::now() + AUTH_TIMEOUT;
     if username.is_empty()
         || username.len() > MAX_CREDENTIAL_BYTES
-        || secret.expose().len() > MAX_CREDENTIAL_BYTES
+        || matches!(&method,Method::Password(secret) if tls.card_login || secret.expose().len() > MAX_CREDENTIAL_BYTES)
     {
         return Err(Failure::Provider);
     }
@@ -81,19 +90,35 @@ pub(super) fn connect(
             connector: &mut connector,
             username,
         };
-        authenticate(
-            &mut io,
-            &package::SspiFactory,
-            AuthRequest {
-                mode: opts.nla,
-                host: &tls.host,
-                username,
-                secret,
-                key: tls.public_key,
+        match method {
+            Method::Password(secret) => authenticate(
+                &mut io,
+                &package::SspiFactory,
+                AuthRequest {
+                    mode: opts.nla,
+                    host: &tls.host,
+                    username,
+                    secret,
+                    key: tls.public_key,
+                    deadline,
+                    cancelled: &tls.cancelled,
+                },
+            )?,
+            #[cfg(windows)]
+            Method::WindowsCard(card) => authenticate_card(
+                &mut io,
+                tls.card_login,
+                opts.nla,
                 deadline,
-                cancelled: &tls.cancelled,
-            },
-        )?
+                &tls.cancelled,
+                |attempt| {
+                    if !opts.nla.valid_for(&tls.host, username) {
+                        return Err(Failure::Provider);
+                    }
+                    package::card_provider(attempt, &tls.host, username, tls.public_key, card)
+                },
+            )?,
+        }
     };
     Ok((wire, ready, mechanism))
 }
@@ -459,6 +484,35 @@ fn authenticate<I: SessionIo>(
     }
     let attempt = package::Attempt::default();
     let provider = factory.open(attempt.clone(), mode, host, username, secret, key);
+    finish_authentication(io, attempt, mode, provider, deadline, cancelled)
+}
+
+#[cfg(any(windows, test))]
+fn authenticate_card<I: SessionIo>(
+    io: &mut I,
+    restricted: bool,
+    mode: ptsr_model::rdp::Nla,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    open: impl FnOnce(package::Attempt) -> Result<Box<dyn package::Provider>, Failure>,
+) -> Result<(crate::Protocol, I::Activated), Failure> {
+    stop_reason(cancelled, deadline)?;
+    if !restricted || mode != ptsr_model::rdp::Nla::SystemKerberosOnly {
+        return Err(Failure::Unconfirmed);
+    }
+    let attempt = package::Attempt::default();
+    let provider = open(attempt.clone());
+    finish_authentication(io, attempt, mode, provider, deadline, cancelled)
+}
+
+fn finish_authentication<I: SessionIo>(
+    io: &mut I,
+    attempt: package::Attempt,
+    mode: ptsr_model::rdp::Nla,
+    provider: Result<Box<dyn package::Provider>, Failure>,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(crate::Protocol, I::Activated), Failure> {
     stop_reason(cancelled, deadline)?;
     let mut provider = provider?;
     let mut evidence = Evidence::default();

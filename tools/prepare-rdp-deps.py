@@ -32,8 +32,8 @@ ADAPTERS = {
                        '0078bdc912a5e67718bc032b9645b9b128f79619e1b33a0ea655cbab0ef48290',
                        '4e007a7e2b6aaad2822c52493781d8a6f1ca1cbb61fa152b162f0cd72ad0b5f7'),
     'sspi': ('sspi-system-kerberos.patch',
-             '33e5f146e6071d3882f95b49a8046fc24455454422c51de00ef2f65edfa57832',
-             '4b22972729fb195180cb0dd83e5d1770f1d06b93af834291c8aa3a8eb80917f8'),
+             'fe18e55c62b7338d2eaac1ad35260afea887312b5f18bc9f52507bea81f26ab6',
+             'a2cb8108e935c95ed7b2f2a6a30956856c5e8dd87b9906b1eb84103be4c2da7d'),
 }
 
 

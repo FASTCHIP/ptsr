@@ -1,0 +1,514 @@
+//! Explicit one-session consent; login and reader forwarding are independent.
+use super::{Language, ProfileMeta, Protocol, Ui, dialogs::security_clicked, egui};
+use crate::state::RdpOnce;
+use ptsr_model::rdp::{
+    Nla,
+    card::{Control, Slot, State},
+};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+type Rows = Option<Vec<Slot>>;
+static NEXT: AtomicU64 = AtomicU64::new(1);
+struct Pending {
+    start: Instant,
+    rx: mpsc::Receiver<Rows>,
+}
+pub(crate) struct Choice {
+    profile: ProfileMeta,
+    epoch: u64,
+    id: u64,
+    scan: fn() -> Rows,
+    login: bool,
+    share: bool,
+    selected: Option<usize>,
+    pending: Option<Pending>,
+    rows: Rows,
+    failed: bool,
+}
+impl Choice {
+    pub(super) fn new(profile: ProfileMeta, epoch: u64, scan: fn() -> Rows) -> Self {
+        Self {
+            profile,
+            epoch,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            scan,
+            login: false,
+            share: false,
+            selected: None,
+            pending: None,
+            rows: None,
+            failed: false,
+        }
+    }
+    fn clear(&mut self) {
+        self.id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.selected = None;
+        self.pending = None;
+        self.rows = None;
+        self.failed = false;
+    }
+    fn refresh(&mut self) {
+        self.clear();
+        let scan = self.scan;
+        let (tx, rx) = mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("pt-card-list".into())
+            .spawn(move || {
+                let _ = tx.send(scan());
+            })
+            .is_ok()
+        {
+            self.pending = Some(Pending {
+                start: Instant::now(),
+                rx,
+            });
+        } else {
+            self.failed = true;
+        }
+    }
+    fn poll(&mut self) {
+        let Some(pending) = self.pending.as_ref() else {
+            return;
+        };
+        self.rows = if pending.start.elapsed() >= Duration::from_secs(8) {
+            None
+        } else {
+            match pending.rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(rows) => rows.filter(|v| {
+                    v.len() <= 128
+                        && v.iter().enumerate().all(|(i, r)| {
+                            !v[..i]
+                                .iter()
+                                .any(|other| other.name().eq_ignore_ascii_case(r.name()))
+                        })
+                }),
+                _ => None,
+            }
+        };
+        self.failed = self.rows.is_none();
+        self.pending = None;
+    }
+    fn can_login(&self) -> bool {
+        !matches!(self.profile.rdp_options.nla, Nla::KerberosOnly { .. })
+            && Nla::SystemKerberosOnly.valid_for(&self.profile.host, &self.profile.username)
+    }
+    fn selected(&self) -> Option<&Slot> {
+        self.rows.as_ref()?.get(self.selected?)
+    }
+    fn valid(&self, epoch: u64) -> bool {
+        self.profile.protocol == Protocol::Rdp
+            && self.profile.gateway.is_none()
+            && !self.profile.username.trim().is_empty()
+            && self.epoch == epoch
+            && (self.login || self.share)
+            && (!self.login || self.can_login())
+            && (!self.share || self.selected().is_some())
+    }
+    pub(super) fn take(self, epoch: u64) -> Option<(ProfileMeta, RdpOnce)> {
+        if !self.valid(epoch) {
+            return None;
+        }
+        let slot = if self.share {
+            Some(self.selected()?.clone())
+        } else {
+            None
+        };
+        Some((
+            self.profile,
+            RdpOnce::WindowsCard {
+                login: self.login,
+                slot,
+            },
+        ))
+    }
+    fn readers(&mut self, ui: &mut Ui, lang: Language) {
+        let t = |a, b| lang.text(a, b);
+        if ui
+            .add_enabled(
+                self.pending.is_none(),
+                egui::Button::new(t("Найти карты на этом ПК", "Scan this PC for cards")),
+            )
+            .clicked()
+        {
+            self.refresh();
+        }
+        self.poll();
+        if self.pending.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            ui.label(t("Проверка…", "Checking…"));
+        } else if self.failed {
+            ui.label(t(
+                "Считыватели недоступны. Повторите поиск.",
+                "Cannot list readers. Scan again.",
+            ));
+        } else if let Some(rows) = &self.rows {
+            if rows.is_empty() {
+                ui.label(t(
+                    "Нет считывателей с картой.",
+                    "No readers with a card inserted.",
+                ));
+            }
+            for (index, row) in rows.iter().enumerate() {
+                if security_clicked(&ui.radio(self.selected == Some(index), row.name())) {
+                    self.selected = Some(index);
+                }
+            }
+        }
+    }
+    pub(super) fn ui(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        profile: Option<&ProfileMeta>,
+        epoch: u64,
+        ready: bool,
+    ) -> bool {
+        let t = |a, b| lang.text(a, b);
+        ui.heading(t("Смарт-карты Windows • RDP", "Windows smart cards • RDP"));
+        if !ready || self.epoch != epoch || profile != Some(&self.profile) {
+            self.clear();
+            self.login = false;
+            self.share = false;
+            ui.label(t(
+                "Подключение изменилось или недоступно. Откройте окно заново.",
+                "Connection changed or unavailable. Reopen this dialog.",
+            ));
+            return false;
+        }
+        ui.push_id(self.id,|ui|{
+            let height=(ui.ctx().content_rect().height()-190.).clamp(72.,465.);
+            egui::ScrollArea::vertical().max_height(height).show(ui,|ui|{
+                let p=&self.profile;
+                ui.strong(&p.name);ui.label(format!("{}:{} · {}",p.host,p.port,p.username));
+                if let Some(g)=p.rdp_options.rd_gateway && let Some((host,port,_))=g.parts(){ui.label(format!("RD Gateway: {host}:{port} · {}",g.identity()));}
+                ui.separator();
+                ui.label(t("Одна попытка. Без диска, буфера обмена и автоповтора. Профиль не изменится.","One attempt. No drive, clipboard or automatic retry. Profile stays unchanged."));
+                let can_login=self.can_login();
+                ui.add_enabled(can_login,egui::Checkbox::new(&mut self.login,t("Войти по сертификату карты через Windows","Sign in with a card certificate via Windows")));
+                ui.small(t("Требуются полное DNS-имя, пользователь@домен, системный Kerberos, Restricted Admin и права администратора сервера.","Requires FQDN, user@domain, system Kerberos, Restricted Admin and server administrator rights."));
+                if self.login{ui.label(t("В окне Windows выберите сертификат карты. На пароль не переключаемся.","Select a card certificate in Windows. No password fallback."));}
+                else{ui.label(t("Вход — как в профиле.","Sign-in follows the saved profile."));}
+                ui.separator();
+                if ui.checkbox(&mut self.share,t("Разрешить удалённым приложениям доступ к карте","Allow remote applications to use a card")).changed(){self.clear();}
+                if self.share{
+                    ui.label(t("Разрешайте только доверенному серверу. Программы сеанса смогут обращаться к карте, в том числе для подписи. Выберите один считыватель отдельно от входа.","Only allow a trusted server. Session applications can use the card, including for signing. Select one reader independently of sign-in."));
+                    self.readers(ui,lang);
+                }
+            });
+            ui.separator();
+            if self.share && let Some(slot)=self.selected(){ui.label(format!("{}: {}",t("Доступ","Forward"),slot.name()));}
+            ui.push_id((self.id,self.login,self.share,self.selected),|ui|{
+                let button=ui.add_enabled(self.valid(epoch),egui::Button::new(t("Подключиться один раз","Connect once")));
+                security_clicked(&button)
+            }).inner
+        }).inner
+    }
+}
+
+pub(super) fn status(ui: &mut Ui, lang: Language, control: &Control) {
+    let t = |a, b| lang.text(a, b);
+    if control.card_login() {
+        ui.label(t(
+            "Выбран вход по сертификату Windows.",
+            "Windows certificate sign-in selected.",
+        ));
+    }
+    if !control.redirect() {
+        ui.label(t(
+            "Доступ к карте в сеансе не запрошен.",
+            "No card forwarding requested.",
+        ));
+        return;
+    }
+    let state = control.state();
+    ui.label(match state {
+        State::Requested => t("Карта: ожидание канала.", "Card: waiting for channel."),
+        State::Announced => t(
+            "Карта: ожидание ответа сервера.",
+            "Card: waiting for server.",
+        ),
+        State::Accepted => t(
+            "Сервер принял считыватель. Подпись проверяйте в удалённой программе.",
+            "Server accepted the reader. Verify signatures in the remote application.",
+        ),
+        State::Removed => t(
+            "Карта извлечена или недоступна.",
+            "Card removed or unavailable.",
+        ),
+        State::Denied => t(
+            "Канал карты отклонён или недоступен.",
+            "Card channel declined or unavailable.",
+        ),
+        State::Closed => t("Доступ к карте закрыт.", "Card access closed."),
+    });
+    if matches!(state, State::Requested | State::Announced | State::Accepted)
+        && security_clicked(&ui.button(t("Отозвать доступ к карте", "Revoke card access")))
+    {
+        control.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{
+        PtsrApp,
+        tests::{fixture, frame_at},
+    };
+    use crate::{ProviderPanel, ProviderTarget, forms::Dialog, state::Content};
+    use egui::{
+        Context, FullOutput,
+        accesskit::{Action, ActionRequest, TreeId},
+    };
+    use ptsr_model::{Command, Event, Stage};
+    use std::sync::atomic::AtomicU32;
+    static SCANS: AtomicU32 = AtomicU32::new(0);
+    fn synthetic() -> Rows {
+        SCANS.fetch_add(1, Ordering::Relaxed);
+        Some(vec![Slot::new("Reader A", 1)?, Slot::new("Reader B", 2)?])
+    }
+    struct Host;
+    impl ProviderPanel for Host {
+        fn card_catalog(&self) -> Option<fn() -> Rows> {
+            Some(synthetic)
+        }
+        fn show(&mut self, _: &mut Ui, _: Language, _: ProviderTarget) -> bool {
+            false
+        }
+        fn end_pass(&mut self) {}
+    }
+    fn press(out: &FullOutput, label: &str) -> egui::Event {
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let target_node = nodes
+            .iter()
+            .find_map(|(id, n)| {
+                (n.label() == Some(label) && !n.is_disabled() && n.supports_action(Action::Click))
+                    .then_some(*id)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "inactive {label} {:?}",
+                    nodes
+                        .iter()
+                        .filter_map(|(_, n)| n.label())
+                        .collect::<Vec<_>>()
+                )
+            });
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: None,
+        })
+    }
+    fn select(app: &mut PtsrApp) -> ProfileMeta {
+        app.ws.snapshot.settings.language = Language::En;
+        let p = &mut app.ws.snapshot.profiles[0];
+        p.protocol = Protocol::Rdp;
+        p.port = 3389;
+        p.username = "qa@fixture.invalid".into();
+        p.rdp_options.nla = Nla::ConfirmNtlm;
+        let saved = p.clone();
+        app.ws.pick(&saved.id);
+        saved
+    }
+    #[test]
+    fn d7_reader_consent_via_menu_is_single_session_and_never_implicit() {
+        let (mut app, events, commands) = fixture();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let size = egui::vec2(1100., 760.);
+        let mut time = 0.;
+        let mut step = |app: &mut PtsrApp, events| {
+            time += 0.05;
+            frame_at(app, &ctx, time, events, size)
+        };
+        step(&mut app, vec![]);
+        let saved = select(&mut app);
+        app.provider = Some(Box::new(Host));
+        let menu = |app: &mut PtsrApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| app.connection_menu(ui, Language::En),
+            )
+        };
+        let out = menu(&mut app, vec![]);
+        menu(&mut app, vec![press(&out, "RDP: Windows smart cards…")]);
+        assert!(matches!(app.dialog, Some(Dialog::WindowsCard(_))));
+        for _ in 0..3 {
+            step(&mut app, vec![]);
+        }
+        let out = step(&mut app, vec![]);
+        step(
+            &mut app,
+            vec![press(&out, "Allow remote applications to use a card")],
+        );
+        step(&mut app, vec![]);
+        let out = step(&mut app, vec![]);
+        assert_eq!(SCANS.load(Ordering::Acquire), 0);
+        assert!(commands.try_recv().is_err());
+        step(&mut app, vec![press(&out, "Scan this PC for cards")]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(&app.dialog,Some(Dialog::WindowsCard(choice)) if choice.rows.is_some()) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+            step(&mut app, vec![]);
+        }
+        let out = step(&mut app, vec![]);
+        assert!(
+            matches!(&app.dialog,Some(Dialog::WindowsCard(choice)) if !choice.valid(app.ws.book_epoch))
+        );
+        step(&mut app, vec![press(&out, "Reader B")]);
+        let out = step(&mut app, vec![]);
+        assert!(commands.try_recv().is_err());
+        step(&mut app, vec![press(&out, "Connect once")]);
+        let Command::ConnectWindowsCard {
+            pane,
+            target,
+            grant,
+            ..
+        } = commands.try_recv().unwrap()
+        else {
+            panic!("wrong command")
+        };
+        assert!(target == saved && app.ws.profile() == Some(&saved));
+        assert!(!grant.card_login() && grant.live());
+        assert!(grant.slot() == Slot::new("Reader B", 2).as_ref());
+        assert_eq!(SCANS.load(Ordering::Acquire), 1);
+        assert!(app.dialog.is_none());
+        let Content::Desktop(view) = &app.ws.tab(pane).unwrap().content else {
+            panic!()
+        };
+        assert!(view.no_drive_or_text && view.card.is_some());
+        assert!(grant.announce());
+        grant.confirm(true);
+        let popup = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| status(ui, Language::En, view.card.as_ref().unwrap()),
+            )
+        };
+        let out = popup(vec![]);
+        popup(vec![press(&out, "Revoke card access")]);
+        assert!(!grant.live());
+        events
+            .send(Event::State {
+                pane,
+                stage: Stage::Failed,
+                message: String::new(),
+            })
+            .unwrap();
+        step(&mut app, vec![]);
+        assert!(app.ws.tab(pane).unwrap().ended());
+        app.ws.reconnect_rdp(pane);
+        assert!(
+            commands
+                .try_iter()
+                .all(|c| matches!(c, Command::SaveLayout(_)))
+        );
+    }
+    #[test]
+    fn d7_card_login_only_binds_saved_target_and_dies_with_pane() {
+        for size in [egui::vec2(433., 300.), egui::vec2(1120., 720.)] {
+            let (mut app, _events, commands) = fixture();
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let mut time = 0.;
+            let mut step = |app: &mut PtsrApp, events| {
+                time += 0.05;
+                frame_at(app, &ctx, time, events, size)
+            };
+            step(&mut app, vec![]);
+            let saved = select(&mut app);
+            let epoch = app.ws.book_epoch;
+            for stale in [true, false] {
+                app.dialog = Some(Dialog::WindowsCard(Box::new(Choice::new(
+                    saved.clone(),
+                    epoch,
+                    || None,
+                ))));
+                for _ in 0..4 {
+                    step(&mut app, vec![]);
+                }
+                let out = step(&mut app, vec![]);
+                step(
+                    &mut app,
+                    vec![press(&out, "Sign in with a card certificate via Windows")],
+                );
+                let out = step(&mut app, vec![]);
+                let confirm = press(&out, "Connect once");
+                if stale {
+                    app.ws.snapshot.profiles[0].host = "other.invalid".into();
+                }
+                step(&mut app, vec![confirm]);
+                if stale {
+                    assert!(commands.try_recv().is_err());
+                    app.ws.snapshot.profiles[0] = saved.clone();
+                }
+            }
+            let Command::ConnectWindowsCard {
+                pane,
+                target,
+                grant,
+                ..
+            } = commands.try_recv().unwrap()
+            else {
+                panic!("unexpected password command")
+            };
+            assert!(
+                target == saved && grant.card_login() && grant.slot().is_none() && grant.live()
+            );
+            app.ws.close(pane);
+            assert!(!grant.live());
+        }
+    }
+    #[test]
+    fn d7_stale_catalog_route_or_snapshot_cannot_mint_new_consent() {
+        let (mut app, _events, commands) = fixture();
+        let ctx = Context::default();
+        frame_at(&mut app, &ctx, 0., vec![], egui::vec2(800., 500.));
+        let p = select(&mut app);
+        let mut choice = Choice::new(p, 3, || None);
+        assert!(!choice.valid(3));
+        choice.login = true;
+        assert!(choice.valid(3));
+        assert!(!choice.valid(4));
+        choice.profile.rdp_options.nla = Nla::KerberosOnly { kdc_port: 88 };
+        assert!(!choice.valid(3));
+        choice.login = false;
+        choice.share = true;
+        let (sender, rx) = mpsc::channel();
+        choice.pending = Some(Pending {
+            start: Instant::now(),
+            rx,
+        });
+        sender
+            .send(Some(vec![
+                Slot::new("Same", 4).unwrap(),
+                Slot::new("Same", 5).unwrap(),
+            ]))
+            .unwrap();
+        choice.poll();
+        assert!(choice.failed && choice.rows.is_none());
+        choice.rows = Some(vec![Slot::new("Test", 1).unwrap()]);
+        choice.selected = Some(0);
+        assert!(choice.valid(3));
+        choice.clear();
+        assert!(choice.take(3).is_none());
+        assert!(commands.try_recv().is_err());
+    }
+}

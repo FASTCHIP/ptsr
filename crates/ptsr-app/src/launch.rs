@@ -425,19 +425,28 @@ fn desktop_audio_factory() -> Option<fn() -> AudioDevices> {
 }
 
 pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    desktop_with_factory(args, desktop_audio_factory())
+    desktop_with_factory(
+        args,
+        desktop_audio_factory(),
+        crate::d7_provider::readers::builtin(),
+    )
 }
 
 pub fn desktop_entry_with_audio_devices(
     args: impl IntoIterator<Item = OsString>,
     devices: AudioDevices,
 ) -> ExitCode {
-    desktop_with_factory(args, Some(move || devices))
+    desktop_with_factory(
+        args,
+        Some(move || devices),
+        crate::d7_provider::readers::builtin(),
+    )
 }
 
 fn desktop_with_factory(
     args: impl IntoIterator<Item = OsString>,
     factory: Option<impl FnOnce() -> AudioDevices + Send + 'static>,
+    provider: impl ptsr_desktop::ProviderPanel + 'static,
 ) -> ExitCode {
     let action = match parse(args) {
         Ok(a) => a,
@@ -544,12 +553,13 @@ fn desktop_with_factory(
                     return ExitCode::FAILURE;
                 }
             };
-            let view = ptsr_desktop::run_with_queues(
+            let view = ptsr_desktop::run_with_services(
                 tx,
                 rx,
                 Some(path.join("journals")),
                 discovery,
                 Some(path.join("print-queues")),
+                Some(Box::new(provider)),
             );
             let result = backend.join();
             if let Err(err) = view {

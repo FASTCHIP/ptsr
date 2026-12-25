@@ -4,6 +4,8 @@ mod audio_headless;
 #[cfg(test)]
 mod audio_shutdown;
 mod clipboard;
+#[cfg(feature = "desktop")]
+mod d7_provider;
 mod interchange;
 #[cfg(test)]
 mod peripheral_tests;
@@ -72,6 +74,7 @@ pub use ptsr_rdp::session::system_audio::Start as AudioStart;
 pub use ptsr_rdp::session::{PcmBlock, PcmSink, PcmSource, PrintSink, ReaderSource, SourceState};
 
 enum LoginGrant {
+    WindowsCard(ptsr_model::rdp::card::Grant),
     Audio(Audio),
     Printer(Box<dyn PrintSink>),
     Reader(Box<dyn ReaderSource>),
@@ -1211,6 +1214,16 @@ impl Controller {
                     stage,
                 }));
                 self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
+            }
+            Command::ConnectWindowsCard {
+                pane,
+                target,
+                cols,
+                rows,
+                grant,
+            } => {
+                let requested = Requested::RdpOnce(target, LoginGrant::WindowsCard(grant));
+                self.opening(rt, pane, requested, cols, rows)
             }
             Command::ConnectReaderOnce {
                 pane,

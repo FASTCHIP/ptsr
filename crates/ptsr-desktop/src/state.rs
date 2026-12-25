@@ -12,6 +12,10 @@ use std::{
 };
 
 pub(crate) enum RdpOnce {
+    WindowsCard {
+        login: bool,
+        slot: Option<ptsr_model::rdp::card::Slot>,
+    },
     Peripheral(ptsr_model::rdp::peripheral::Descriptor),
     Audio {
         playback: bool,
@@ -1211,9 +1215,13 @@ impl Workspace {
         if let Some(tab) = self.tab(pane)
             && tab.can_authenticate()
             && let Content::Desktop(view) = &tab.content
-            && let Some(device) = &view.device
         {
-            device.finish();
+            if let Some(device) = &view.device {
+                device.finish();
+            }
+            if let Some(card) = &view.card {
+                card.stop();
+            }
         }
     }
     pub fn confirm_rdp_once(&mut self, target: ProfileMeta, once: RdpOnce) {
@@ -1437,6 +1445,10 @@ impl Workspace {
         let Content::Desktop(view) = &self.tabs[index].content else {
             return;
         };
+        if view.card.is_some() {
+            self.notice=self.snapshot.settings.language.text("Для новой попытки снова выберите «RDP: смарт-карты Windows». Переход на пароль отключён.","Choose RDP: Windows smart cards again. No password fallback.").into();
+            return;
+        }
         // Only print_controls can distinguish an empty receiver from one
         // that is disconnected and drained. Never replace either a queued
         // or a collected job, even on a previously confirmed retry.
@@ -1550,9 +1562,12 @@ impl Workspace {
         let mut audio_choice = None;
         let mut tone = None;
         let mut reader_requested = std::sync::Weak::new();
+        let mut card = None;
         let mut device = None;
-        let no_drive_or_text =
-            matches!(once, Some(RdpOnce::NoDriveOrText | RdpOnce::Peripheral(_)));
+        let no_drive_or_text = matches!(
+            once,
+            Some(RdpOnce::NoDriveOrText | RdpOnce::Peripheral(_) | RdpOnce::WindowsCard { .. })
+        );
         let command = if let Some(once) = once {
             let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
             match once {
@@ -1590,6 +1605,17 @@ impl Workspace {
                         rows,
                         descriptor,
                         permit,
+                    }
+                }
+                RdpOnce::WindowsCard { login, slot } => {
+                    let (control, grant) = ptsr_model::rdp::card::Grant::once(login, slot)?;
+                    card = Some(control);
+                    Command::ConnectWindowsCard {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        grant,
                     }
                 }
                 RdpOnce::Reader => {
@@ -1680,6 +1706,7 @@ impl Workspace {
                 desktop.no_drive_or_text = no_drive_or_text;
                 desktop.reader_requested = reader_requested;
                 desktop.device = device;
+                desktop.card = card;
                 Content::Desktop(Box::new(desktop))
             } else {
                 Content::Terminal(Box::new(crate::vt::Terminal::new(

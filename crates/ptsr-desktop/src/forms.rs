@@ -10,6 +10,8 @@ use ptsr_model::{
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod d7_binding;
 mod plan;
 mod rdp;
 mod ssh;
@@ -414,6 +416,7 @@ pub(crate) struct ProfileForm {
     import: Box<crate::rdp_file::Import>,
     had_password: bool,
     focus_name: bool,
+    login_review: crate::d7_actions::ProfileReview,
     draft: ProfileDraft,
     port: String,
     tags_text: String,
@@ -487,6 +490,7 @@ impl ProfileForm {
         let tags_text = draft.tags.join(", ");
         Self {
             focus_name: true,
+            login_review: Default::default(),
             had_password,
             rdp_page: RdpPage::General,
             share: Box::new(ShareDraft {
@@ -581,6 +585,7 @@ impl ProfileForm {
             *o = effects;
         }
     }
+    #[cfg(test)]
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -589,6 +594,18 @@ impl ProfileForm {
         profiles: &[ProfileMeta],
         share: &crate::state::RdpShare,
         drive: &crate::state::RdpDrive,
+    ) -> Option<Command> {
+        self.ui_with_provider(ui, lang, accounts, profiles, (share, drive), None)
+    }
+
+    pub(crate) fn ui_with_provider(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Language,
+        accounts: &[AccountMeta],
+        profiles: &[ProfileMeta],
+        (share, drive): (&crate::state::RdpShare, &crate::state::RdpDrive),
+        mut provider: Option<crate::d7_actions::ProfilePanel<'_>>,
     ) -> Option<Command> {
         let t = |a, b| lang.text(a, b);
         let rdp = self.draft.protocol == Protocol::Rdp;
@@ -631,6 +648,11 @@ impl ProfileForm {
         }
         let page_id = self.rdp_page as u8;
         let opening = self.focus_name;
+        // Keep the footer fixed and, in a short viewport, leave the sign-in
+        // fields together at the end even while the review is expanded.
+        let chrome = if rdp { 190. } else { 116. };
+        let height = (ui.ctx().content_rect().height() - chrome).clamp(72., 440.);
+        let compact = height < 440.;
         let body = |ui: &mut egui::Ui| {
             if !rdp || self.rdp_page == RdpPage::General {
                 let column = ((ui.available_width() - 24.) / 2.).clamp(100., 190.);
@@ -658,6 +680,8 @@ impl ProfileForm {
                             ui.selectable_value(&mut self.draft.protocol, Protocol::Rdp, "RDP");
                         });
                     if prior != self.draft.protocol {
+                        // Queued review actions belong to the previous protocol.
+                        self.login_review = Default::default();
                         // A user-chosen port survives a protocol switch; only a
                         // foreign default (or an empty field) is replaced.
                         let typed = self.port.trim().parse::<u16>().ok();
@@ -703,7 +727,32 @@ impl ProfileForm {
                     );
                     field(ui, t("Порт *", "Port *"), &mut self.port);
                 });
-                if plan::shows(self.draft.protocol, plan::FormField::Username) {
+                let sign_in = plan::shows(self.draft.protocol, plan::FormField::Username);
+                // A draft is not a provider destination. Only the current saved
+                // binding may be offered, never an edited host or gateway.
+                let review = |form: &Self, ui: &mut egui::Ui, provider: &mut Option<crate::d7_actions::ProfilePanel<'_>>| {
+                    let native = provider.as_ref().is_some_and(|host| host.panel.rdp_only());
+                    if native && form.draft.protocol != Protocol::Rdp { return; }
+                    let bound = provider.as_mut().filter(|host| {
+                        let Some(p) = host.selected else { return false; };
+                        form.draft.id.as_ref() == Some(&p.id) && form.draft.protocol == p.protocol
+                            && form.draft.host == p.host && form.port.parse::<u16>() == Ok(p.port)
+                            && form.draft.username == p.username && form.draft.gateway == p.gateway
+                            && (p.protocol != Protocol::Rdp || (form.rd_gateway_valid()
+                                && form.draft.rdp_options == p.rdp_options))
+                            && form.draft.name == p.name
+                    });
+                    if native && !ui.is_enabled() { return; }
+                    if native && bound.is_none() {
+                        ui.small(t("Для проверки считывателей сохраните профиль и откройте его заново.", "Save and reopen this profile to check card readers."));
+                        return;
+                    }
+                    form.login_review.show(ui, lang, opening, bound);
+                };
+                if sign_in && compact {
+                    review(self, ui, &mut provider);
+                }
+                if sign_in {
                     ui.strong(t("Вход", "Sign-in"));
                     grid("session-login").show(ui, |ui| {
                         field(
@@ -782,18 +831,21 @@ impl ProfileForm {
               PasswordMode::Keep|PasswordMode::Clear => t("Для подключения будет запрошен разовый пароль после проверки сертификата.","A one-time password will be requested after certificate verification."),
               PasswordMode::Type|PasswordMode::Book =>t("После сохранения этот пароль будет использован при следующем подключении, только после проверки сертификата.","After saving, this password will be used on the next connection, only after certificate verification.")});
                 }
+                if sign_in && !compact {
+                    review(self, ui, &mut provider);
+                }
             } else {
                 self.rdp_options_ui(ui, lang, share, drive);
             }
         };
-        // Keep the actions reachable even when the fields need scrolling.
-        let chrome = if rdp { 190. } else { 116. };
-        let height = (ui.ctx().content_rect().height() - chrome).clamp(72., 440.);
+        // A centred dialog must not move between pointer sampling and the
+        // subsequent click. The provider section can wrap after the grid's
+        // sizing pass, so reserve the same space on every protocol page.
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("session-page", page_id))
             .max_height(height)
-            .min_scrolled_height(if rdp { height } else { 72. })
-            .auto_shrink([false, !rdp]);
+            .min_scrolled_height(height)
+            .auto_shrink([false, false]);
         // A new form must not inherit the previous form's scroll position.
         if opening {
             scroll = scroll.vertical_scroll_offset(0.);
@@ -1525,6 +1577,7 @@ pub(crate) enum Dialog {
         profile: ProfileMeta,
     },
     ReaderOnce(ProfileMeta),
+    WindowsCard(Box<crate::app::card::Choice>),
     ChoosePrinter {
         pane: ptsr_model::PaneId,
         selection: crate::print::Selection,

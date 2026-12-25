@@ -131,10 +131,11 @@ impl PtsrApp {
             Dialog::WindowLock(_) => "window-lock-settings",
             Dialog::ChoosePrinter { .. } => "print-queue-picker",
             Dialog::Peripheral { .. } => "rdp-peripheral-consent",
+            Dialog::WindowsCard(_) => "rdp-windows-card",
             _ => "ptsr-dialog",
         };
         let result = egui::Modal::new(egui::Id::new(modal_id)).show(ctx, |ui| {
-            ui.set_min_width(350.0);
+            if matches!(dialog,Dialog::WindowsCard(_)) {ui.set_width((ctx.content_rect().width()-48.).clamp(168.,430.));} else {ui.set_min_width(350.0);}
             let folder_editable = |ui: &mut egui::Ui| {
                 let editable = self.ws.ready && !self.ws.offline;
                 if !editable {
@@ -162,13 +163,18 @@ impl PtsrApp {
                             form.share_read_refused();
                         }
                     }
-                    form.ui(
+                    let provider = self.provider.as_mut()
+                        .filter(|_| self.ws.ready && !self.ws.offline && self.ws.challenges.is_empty())
+                        .map(|panel| crate::d7_actions::ProfilePanel {
+                            panel: panel.as_mut(), selected: self.ws.profile(), revision: self.ws.book_epoch,
+                        });
+                    form.ui_with_provider(
                         ui,
                         lang,
                         &self.ws.snapshot.accounts,
                         &self.ws.snapshot.profiles,
-                        &self.ws.share,
-                        &self.ws.drive,
+                        (&self.ws.share, &self.ws.drive),
+                        provider,
                     )
                     .map_or(DialogAction::Stay, |command| match command {
                         // The grant write goes through the workspace, which marks
@@ -408,6 +414,9 @@ impl PtsrApp {
                     } else {
                         DialogAction::Stay
                     }
+                }
+                Dialog::WindowsCard(choice)=>{
+                    if choice.ui(ui,lang,self.ws.profile(), self.ws.book_epoch,self.ws.ready&&!self.ws.offline&&self.ws.challenges.is_empty()){DialogAction::ConnectOnce}else{DialogAction::Stay}
                 }
                 Dialog::ReaderOnce(profile) => {
                     ui.heading(t("Проверка считывателя RDP", "RDP reader check"));
@@ -1023,14 +1032,14 @@ impl PtsrApp {
                 ui.button(dismiss)
             };
             // A centered modal may start a resize frame with the old height.
-            if matches!(dialog, Dialog::Security(_) | Dialog::Peripheral { .. })
+            if matches!(dialog, Dialog::WindowsCard(_) | Dialog::Security(_) | Dialog::Peripheral { .. })
                 && ctx.current_pass_index() == 0
                 && !ctx.content_rect().contains_rect(dismiss.rect)
                 && ui.min_rect().height() <= ctx.content_rect().height()
             {
                 ctx.request_discard("recenter consent dialog");
             }
-            let close = if matches!(dialog, Dialog::Security(_) | Dialog::Peripheral { .. }) {
+            let close = if matches!(dialog, Dialog::WindowsCard(_) | Dialog::Security(_) | Dialog::Peripheral { .. }) {
                 security_clicked(&dismiss)
             } else {
                 dismiss.clicked()
@@ -1193,6 +1202,11 @@ impl PtsrApp {
                 self.focus_terminal = true;
             }
             DialogAction::ConnectOnce => match dialog {
+                Dialog::WindowsCard(choice) => {
+                    if let Some((profile, once)) = (*choice).take(self.ws.book_epoch) {
+                        self.ws.confirm_rdp_once(profile, once);
+                    }
+                }
                 Dialog::PrintOnce(target) => self
                     .ws
                     .confirm_rdp_once(target, crate::state::RdpOnce::Print),

@@ -173,6 +173,8 @@ impl ProviderFactory for SspiFactory {
         )
         .map_err(creation_failure)?;
         Ok(Box::new(SspiProvider {
+            #[cfg(windows)]
+            card_user: None,
             attempt,
             client,
             final_message: false,
@@ -180,7 +182,27 @@ impl ProviderFactory for SspiFactory {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn card_provider(
+    attempt: Attempt,
+    host: &str,
+    user: &str,
+    key: Vec<u8>,
+    card: super::CardLogin,
+) -> Result<Box<dyn Provider>, Failure> {
+    let client =
+        CredSspClient::from_windows_card(key, host, user, card).map_err(creation_failure)?;
+    Ok(Box::new(SspiProvider {
+        attempt,
+        client,
+        final_message: false,
+        card_user: Some(user.to_owned()),
+    }))
+}
+
 struct SspiProvider {
+    #[cfg(windows)]
+    card_user: Option<String>,
     attempt: Attempt,
     client: CredSspClient,
     final_message: bool,
@@ -189,6 +211,9 @@ struct SspiProvider {
 impl Provider for SspiProvider {
     #[cfg(windows)]
     fn prepare(&mut self) -> Result<(), Failure> {
+        if self.card_user.is_some() {
+            return Ok(());
+        }
         self.client.prepare_system_provider().map_err(sspi_failure)
     }
 
@@ -222,6 +247,14 @@ impl Provider for SspiProvider {
     }
 
     fn confirm(self: Box<Self>) -> Result<Confirmation, Failure> {
+        #[cfg(windows)]
+        if self
+            .card_user
+            .as_ref()
+            .is_some_and(|u| !self.client.card_principal_matches(u))
+        {
+            return Err(Failure::Unconfirmed);
+        }
         // The project accessor reads this exact context, not a second sequence.
         self.attempt.provider_result(self.final_message, || {
             self.client.completed_client_package()

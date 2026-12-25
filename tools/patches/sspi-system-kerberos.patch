@@ -1,8 +1,12 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index b25cdf0f0d8779f9c90bcfa8768103098eef3a07..06e503bf34873e23ac128dba72b9656802a010ff 100644
+index b25cdf0f0d8779f9c90bcfa8768103098eef3a07..e14f7f9d2a9eae69480aecd299e29edfaeac2f72 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -322,6 +322,8 @@ features = [
+@@ -319,9 +319,12 @@ optional = true
+ version = "0.62"
+ features = [
+     "Win32_Foundation",
++    "Win32_Graphics_Gdi",
      "Win32_System",
      "Win32_NetworkManagement_Dns",
      "Win32_Security_Cryptography",
@@ -11,7 +15,7 @@ index b25cdf0f0d8779f9c90bcfa8768103098eef3a07..06e503bf34873e23ac128dba72b96568
  ]
  
  [target."cfg(windows)".dependencies.windows-registry]
-diff --git b/PTSR-PATCH.md b/PTSR-PATCH.md
+diff --git a/PTSR-PATCH.md b/PTSR-PATCH.md
 new file mode 100644
 index 0000000000000000000000000000000000000000..032ec504b1d0a8c048cb5bb73f1e0ecac1a33c3c
 --- /dev/null
@@ -19,19 +23,21 @@ index 0000000000000000000000000000000000000000..032ec504b1d0a8c048cb5bb73f1e0eca
 @@ -0,0 +1 @@
 +sspi 0.24.0 (MIT OR Apache-2.0). PTSR adds a read-only query in src/credssp/mod.rs for the inner package after final client message construction. This does not establish server acceptance or RDP activation.
 diff --git a/src/credssp/mod.rs b/src/credssp/mod.rs
-index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a43fd19060 100644
+index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..add7fb48ee1c1ec848f97978877f4e8fcb465304 100644
 --- a/src/credssp/mod.rs
 +++ b/src/credssp/mod.rs
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,10 @@
  #[cfg(feature = "tsssp")]
  pub mod sspi_cred_ssp;
  mod ts_request;
 +#[cfg(windows)]
 +mod system_kerberos;
++#[cfg(windows)]
++pub mod windows_card;
  
  use std::io;
  
-@@ -226,6 +228,9 @@ enum EndpointType {
+@@ -226,6 +230,9 @@ enum EndpointType {
  /// However, mstsc and other RDP clients send plain NTLM messages (without SPNEGO wrappers) inside CredSSP when Kerberos is not possible.
  #[derive(Debug, Clone)]
  pub enum ClientMode {
@@ -41,7 +47,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
      Negotiate(NegotiateConfig),
      Pku2u(Box<Pku2uConfig>),
      Ntlm(NtlmConfig),
-@@ -239,7 +244,7 @@ pub enum ClientMode {
+@@ -239,7 +246,7 @@ pub enum ClientMode {
  #[derive(Debug)]
  pub struct CredSspClient {
      state: CredSspState,
@@ -50,7 +56,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
      credentials: Credentials,
      public_key: Vec<u8>,
      cred_ssp_mode: CredSspMode,
-@@ -247,11 +252,37 @@ pub struct CredSspClient {
+@@ -247,11 +254,58 @@ pub struct CredSspClient {
      credentials_handle: Option<CredentialsBuffers>,
      ts_request_version: u32,
      client_mode: Option<ClientMode>,
@@ -61,6 +67,27 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
  }
  
  impl CredSspClient {
++    /// A separately selected Windows certificate identity, usable only for
++    /// Restricted Admin. The opaque identity is not a delegated credential.
++    #[cfg(windows)]
++    pub fn from_windows_card(public_key: Vec<u8>, host: &str, user: &str, card: windows_card::CardLogin) -> crate::Result<Self> {
++        if card.target != format!("TERMSRV/{host}") || user != card.upn || public_key.is_empty() {
++            return Err(Error::new(ErrorKind::WrongCredentialHandle,"Mismatched smart-card target"));
++        }
++        let username = Username::new(user, None).map_err(|_| Error::new(ErrorKind::InvalidParameter,"Invalid smart-card principal"))?;
++        let identity=AuthIdentity {username, password: String::new().into()};
++        let mut client=Self::new(public_key, identity.into(), CredSspMode::CredentialLess,ClientMode::SystemKerberos,card.target)?;
++        client.prepared_system=Some(card.session);
++        client.credentials_handle=Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers::default()));
++        Ok(client)
++    }
++
++    #[cfg(windows)]
++    pub fn card_principal_matches(&self, user: &str) -> bool {
++        self.cred_ssp_mode == CredSspMode::CredentialLess && matches!(self.state,CredSspState::Final)
++          && matches!(self.context.as_ref().map(|c|&c.sspi_context), Some(ClientBackend::Windows(session)) if session.matches_upn(user))
++    }
++
 +    /// Selected inner package only after constructing the final client message.
 +    /// Not evidence of delivery, server acceptance or RDP activation.
 +    pub fn completed_client_package(&self) -> Option<crate::SecurityPackageType> {
@@ -88,7 +115,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
      pub fn new(
          public_key: Vec<u8>,
          credentials: Credentials,
-@@ -274,6 +305,8 @@ impl CredSspClient {
+@@ -274,6 +328,8 @@ impl CredSspClient {
              credentials_handle: None,
              ts_request_version: TS_REQUEST_VERSION,
              client_mode: Some(client_mode),
@@ -97,7 +124,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
              service_principal_name,
              remote_guard_ntlm: None,
          })
-@@ -302,11 +335,33 @@ impl CredSspClient {
+@@ -302,11 +358,33 @@ impl CredSspClient {
              credentials_handle: None,
              ts_request_version,
              client_mode: Some(client_mode),
@@ -131,7 +158,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
      #[instrument(fields(state = ?self.state), skip_all)]
      pub fn process(
          &mut self,
-@@ -326,36 +381,39 @@ impl CredSspClient {
+@@ -326,36 +404,39 @@ impl CredSspClient {
          if let Some(ref mut context) = self.context {
              context.check_peer_version(ts_request.version)?;
          } else {
@@ -188,7 +215,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
          }
  
          ts_request.version = self.ts_request_version;
-@@ -381,23 +439,29 @@ impl CredSspClient {
+@@ -381,23 +462,29 @@ impl CredSspClient {
                      .context
                      .as_mut()
                      .expect("Should not panic because the CredSSP context is set before");
@@ -232,7 +259,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
                      debug!("CredSSp finished NLA stage.");
  
                      let peer_version =
-@@ -540,7 +604,7 @@ impl CredSspClient {
+@@ -540,7 +627,7 @@ impl CredSspClient {
              ));
          }
  
@@ -241,7 +268,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
              Some(SspiContext::Negotiate(negotiate)) => negotiate.take_remote_guard_session(),
              _ => Err(Error::new(
                  ErrorKind::InternalError,
-@@ -1366,13 +1430,49 @@ impl SspiEx for SspiContext {
+@@ -1366,13 +1453,49 @@ impl SspiEx for SspiContext {
  }
  
  #[derive(Debug)]
@@ -295,7 +322,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
          Self {
              peer_version: None,
              sspi_context,
-@@ -1453,7 +1553,7 @@ impl CredSspContext {
+@@ -1453,7 +1576,7 @@ impl CredSspContext {
      fn encrypt_public_key_echo(&mut self, public_key: &[u8], endpoint: EndpointType) -> crate::Result<Vec<u8>> {
          let mut public_key = public_key.to_vec();
  
@@ -304,7 +331,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
              && endpoint == EndpointType::Server
          {
              integer_increment_le(&mut public_key);
-@@ -1541,7 +1641,7 @@ impl CredSspContext {
+@@ -1541,7 +1664,7 @@ impl CredSspContext {
          ntlm: Option<&rcg::NtlmRedirectionPolicy>,
      ) -> crate::Result<Vec<u8>> {
          if mode == CredSspMode::RemoteGuard {
@@ -313,7 +340,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
                  return Err(Error::new(
                      ErrorKind::UnsupportedFunction,
                      "remote credential guard requires the Negotiate security package",
-@@ -1567,6 +1667,10 @@ impl CredSspContext {
+@@ -1567,6 +1690,10 @@ impl CredSspContext {
      }
  
      fn encrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
@@ -324,7 +351,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
          let mut token = [0; 1024];
          let mut data = input.to_vec();
  
-@@ -1576,6 +1680,7 @@ impl CredSspContext {
+@@ -1576,6 +1703,7 @@ impl CredSspContext {
          ];
  
          self.sspi_context
@@ -332,7 +359,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
              .encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
  
          let mut output = SecurityBufferRef::find_buffer(&buffers, BufferType::Token)?
-@@ -1587,6 +1692,10 @@ impl CredSspContext {
+@@ -1587,6 +1715,10 @@ impl CredSspContext {
      }
  
      fn decrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
@@ -343,7 +370,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
          let mut input = input.to_vec();
          let (signature, data) = input.split_at_mut(SIGNATURE_SIZE);
          let mut buffers = vec![
-@@ -1594,7 +1703,8 @@ impl CredSspContext {
+@@ -1594,7 +1726,8 @@ impl CredSspContext {
              SecurityBufferRef::token_buf(signature),
          ];
  
@@ -353,12 +380,12 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..975d2d8350435e8d395826619a2273a4
  
          let output = SecurityBufferRef::buf_data(&buffers, BufferType::Data)?.to_vec();
  
-diff --git b/src/credssp/system_kerberos.rs b/src/credssp/system_kerberos.rs
+diff --git a/src/credssp/system_kerberos.rs b/src/credssp/system_kerberos.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8105d37fb9e001690bcbe9dc651b8488df5361e
+index 0000000000000000000000000000000000000000..76f9ddacd14ce75879df787b2be43709fbb82a34
 --- /dev/null
 +++ b/src/credssp/system_kerberos.rs
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,224 @@
 +//! Client-only SSPI bridge. Windows owns negotiation, KDC traffic and message
 +//! protection. CredSSP still owns framing, peer version and binding checks.
 +use std::{fmt, ptr};
@@ -427,6 +454,28 @@ index 0000000000000000000000000000000000000000..b8105d37fb9e001690bcbe9dc651b848
 +}
 +
 +impl Session {
++    pub(super) fn from_card(credential: SecHandle) -> Self {
++        Self { credential, context: None, complete: false, sent: 0, received: 0 }
++    }
++
++    pub(super) fn matches_upn(&self, expected: &str) -> bool {
++        let Some(context)=&self.context else { return false; };
++        if !self.complete || !self.is_kerberos() { return false; }
++        let mut names=SecPkgContext_NativeNamesW::default();
++        // SAFETY: successful SSPI context, correctly typed attribute buffer.
++        if unsafe { QueryContextAttributesW(context,SECPKG_ATTR_NATIVE_NAMES,ptr::from_mut(&mut names).cast()) }.is_err(){return false;}
++        let actual=PCWSTR(names.sClientName);
++        // SAFETY: name is valid until the two SSPI buffers are freed.
++        let ok=!actual.is_null() && unsafe { actual.to_string() }.is_ok_and(|s|s.eq_ignore_ascii_case(expected));
++        for field in [names.sClientName,names.sServerName] {
++            if !field.is_null() {
++                // SAFETY: release each native name returned by this query once.
++                let _=unsafe { FreeContextBuffer(field.cast()) };
++            }
++        }
++        ok
++    }
++
 +    pub(super) fn acquire(buffers: &CredentialsBuffers) -> Result<Self> {
 +        let CredentialsBuffers::AuthIdentity(identity) = buffers else { return Err(failure()) };
 +        let password = &identity.password.expose_secret().0;
@@ -559,5 +608,265 @@ index 0000000000000000000000000000000000000000..b8105d37fb9e001690bcbe9dc651b848
 +        if status != SEC_E_OK || quality != 0 || buffers[1].BufferType != SECBUFFER_DATA { return Err(failure()); }
 +        self.received = self.received.checked_add(1).ok_or_else(failure)?;
 +        Ok(part(&stream, &buffers[1])?.to_vec())
++    }
++}
+diff --git a/src/credssp/windows_card.rs b/src/credssp/windows_card.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..374465096f15e7eb5d70665900225f1a6ff2520b
+--- /dev/null
++++ b/src/credssp/windows_card.rs
+@@ -0,0 +1,254 @@
++//! Additional Windows adapters used only by the explicit PTSR card path.
++//! No password or PIN unpacking, storage lookup, persistence, or key export.
++use super::system_kerberos::Session;
++use crate::{Error, ErrorKind, Result};
++use std::{
++    ptr,
++    sync::atomic::{AtomicBool, Ordering},
++};
++use windows::Win32::Security::{Authentication::Identity::*, Credentials::*};
++use windows::core::{PCWSTR, PWSTR, w};
++
++fn denied() -> Error {
++    Error::new(
++        ErrorKind::NoAuthenticatingAuthority,
++        "Windows smart-card operation unavailable",
++    )
++}
++struct Identity(*mut std::ffi::c_void);
++impl Drop for Identity {
++    fn drop(&mut self) {
++        if !self.0.is_null() {
++            // SAFETY: this wrapper uniquely owns the SSPI-allocated opaque identity.
++            unsafe { SspiZeroAuthIdentity(Some(self.0)) };
++            // SAFETY: matching SSPI allocation; zeroing does not free it.
++            unsafe { SspiFreeAuthIdentity(Some(self.0)) };
++        }
++    }
++}
++struct Prompt;
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++impl Drop for Prompt {
++    fn drop(&mut self) {
++        ACTIVE.store(false, Ordering::Release);
++    }
++}
++
++/// The handle stays sealed to this principal/target and cannot be cloned.
++pub struct CardLogin {
++    pub(super) session: Session,
++    pub(super) target: String,
++    pub(super) upn: String,
++}
++impl CardLogin {
++    /// Call on a private worker only once the RDP peer has been verified.
++    pub fn select(host: &str, upn: &str, stop: &AtomicBool) -> Result<Self> {
++        if host.is_empty()
++            || host.len() > 253
++            || !host
++                .bytes()
++                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
++            || upn.is_empty()
++            || upn.len() > 256
++            || upn.chars().any(|c| c.is_control() || c.is_whitespace())
++            || stop.load(Ordering::Acquire)
++            || ACTIVE.swap(true, Ordering::AcqRel)
++        {
++            return Err(denied());
++        }
++        let _slot = Prompt;
++        let target = format!("TERMSRV/{host}");
++        let wide: Vec<_> = target.encode_utf16().chain([0]).collect();
++        let spn = PCWSTR(wide.as_ptr());
++        let caption = w!("PTSR • RDP");
++        let prompt: Vec<u16> =
++            format!("{target}\n{upn}\nВыберите сертификат карты. Select the card certificate.")
++                .encode_utf16()
++                .chain([0])
++                .collect();
++        if prompt.len() > CREDUI_MAX_MESSAGE_LENGTH as usize || stop.load(Ordering::Acquire) {
++            return Err(denied());
++        }
++        let ui = CREDUI_INFOW {
++            cbSize: std::mem::size_of::<CREDUI_INFOW>() as u32,
++            pszCaptionText: caption,
++            pszMessageText: PCWSTR(prompt.as_ptr()),
++            ..Default::default()
++        };
++        let mut selected = Identity(ptr::null_mut());
++        // SAFETY: the documented CREDUI_INFOW, message and SPN live until the call returns.
++        let status = unsafe {
++            SspiPromptForCredentialsW(
++                spn,
++                Some(ptr::from_ref(&ui).cast()),
++                0,
++                NEGOSSP_NAME_W,
++                None,
++                &mut selected.0,
++                None,
++                SSPIPFC_CREDPROV_DO_NOT_SAVE | SSPIPFC_NO_CHECKBOX,
++            )
++        };
++        if status != 0 || selected.0.is_null() || stop.load(Ordering::Acquire) {
++            return Err(denied());
++        }
++        let mut ty = 0u32;
++        let mut name = PCWSTR::null();
++        // SAFETY: query just the credential category, never its secret or blob.
++        let result = unsafe { SspiPrepareForCredRead(selected.0, spn, &mut ty, &mut name) };
++        if !name.is_null() {
++            // SAFETY: the name is returned by SSPI, not by the caller.
++            unsafe { SspiLocalFree(Some(name.0.cast())) };
++        }
++        if result.is_err() || ty != CRED_TYPE_DOMAIN_CERTIFICATE.0 || stop.load(Ordering::Acquire) {
++            return Err(denied());
++        }
++        let mut restricted = Identity(ptr::null_mut());
++        // SAFETY: SSPI returns a new independent identity. No password fallback.
++        unsafe { SspiExcludePackage(Some(selected.0), w!("NTLM"), &mut restricted.0) }
++            .map_err(|_| denied())?;
++        if restricted.0.is_null() || stop.load(Ordering::Acquire) {
++            return Err(denied());
++        }
++        let mut handle = SecHandle::default();
++        // SAFETY: the opaque, non-null, explicit identity lives through acquisition.
++        unsafe {
++            AcquireCredentialsHandleW(
++                PCWSTR::null(),
++                NEGOSSP_NAME_W,
++                SECPKG_CRED_OUTBOUND,
++                None,
++                Some(restricted.0),
++                None,
++                None,
++                &mut handle,
++                None,
++            )
++        }
++        .map_err(|_| denied())?;
++        let session = Session::from_card(handle);
++        if stop.load(Ordering::Acquire) {
++            return Err(denied());
++        }
++        Ok(Self {
++            session,
++            target,
++            upn: upn.to_owned(),
++        })
++    }
++}
++
++/// Snapshot identity of one reader and its insertion generation. No ATR or device ID is retained.
++#[derive(Clone, PartialEq, Eq)]
++pub struct CardSlot {
++    name: String,
++    generation: u32,
++}
++struct Watch(usize);
++impl Drop for Watch {
++    fn drop(&mut self) {
++        // SAFETY: successful establishment, unique owner, no outstanding requests.
++        let _ = unsafe { SCardReleaseContext(self.0) };
++    }
++}
++impl Watch {
++    fn open() -> Result<Self> {
++        let mut ctx = 0;
++        // SAFETY: a writable context output, no reserved arguments.
++        if unsafe { SCardEstablishContext(SCARD_SCOPE_USER, None, None, &mut ctx) } != 0 {
++            return Err(denied());
++        }
++        Ok(Self(ctx))
++    }
++    fn generation(&self, name: &str) -> Option<u32> {
++        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
++        let mut state = SCARD_READERSTATEW {
++            szReader: PCWSTR(wide.as_ptr()),
++            ..Default::default()
++        };
++        // SAFETY: single initialized state with a live reader name and a zero timeout.
++        if unsafe { SCardGetStatusChangeW(self.0, 0, &mut state, 1) } != 0 {
++            return None;
++        }
++        let bits = state.dwEventState.0;
++        let bad = SCARD_STATE_EMPTY.0
++            | SCARD_STATE_UNKNOWN.0
++            | SCARD_STATE_UNAVAILABLE.0
++            | SCARD_STATE_MUTE.0
++            | SCARD_STATE_UNPOWERED;
++        (bits & bad == 0 && bits & SCARD_STATE_PRESENT.0 != 0).then_some(bits >> 16)
++    }
++}
++impl CardSlot {
++    /// An explicit local request; no connection, key access or certificate enumeration.
++    pub fn present() -> Result<Vec<Self>> {
++        let w = Watch::open()?;
++        let mut length = 0;
++        // SAFETY: the null buffer requests the number of wide characters.
++        let status = unsafe { SCardListReadersW(w.0, PCWSTR::null(), None, &mut length) };
++        if status as u32 == 0x8010_002e {
++            return Ok(Vec::new());
++        }
++        if status != 0 || !(2..=16384).contains(&length) {
++            return Err(denied());
++        }
++        let mut data = vec![0u16; length as usize];
++        // SAFETY: capacity corresponds to the supplied count, context lives throughout.
++        let status = unsafe {
++            SCardListReadersW(
++                w.0,
++                PCWSTR::null(),
++                Some(PWSTR(data.as_mut_ptr())),
++                &mut length,
++            )
++        };
++        if status != 0 || length as usize > data.len() {
++            return Err(denied());
++        }
++        let mut found = Vec::new();
++        for row in data[..length as usize]
++            .split(|x| *x == 0)
++            .take_while(|r| !r.is_empty())
++        {
++            let Ok(name) = String::from_utf16(row) else {
++                continue;
++            };
++            if row.len() > 127
++                || name.trim() != name
++                || name.chars().any(|c| {
++                    c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
++                })
++            {
++                continue;
++            }
++            if let Some(generation) = w.generation(&name) {
++                if found.len() >= 64 {
++                    return Err(denied());
++                }
++                found.push(Self { name, generation });
++            }
++        }
++        Ok(found)
++    }
++    pub fn generation(&self) -> u32 {
++        self.generation
++    }
++    pub fn name(&self) -> &str {
++        &self.name
++    }
++    pub fn watch(&self) -> Result<Presence> {
++        let result = Presence(Watch::open()?, self.clone());
++        if result.current() {
++            Ok(result)
++        } else {
++            Err(denied())
++        }
++    }
++}
++/// Bound to this insertion, not just the human-readable reader name.
++pub struct Presence(Watch, CardSlot);
++impl Presence {
++    pub fn current(&self) -> bool {
++        self.0.generation(&self.1.name) == Some(self.1.generation)
 +    }
 +}

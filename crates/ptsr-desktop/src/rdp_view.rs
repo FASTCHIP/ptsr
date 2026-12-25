@@ -39,6 +39,7 @@ pub(crate) struct Desktop {
     /// Observer and revocation handle for the one granted peripheral. Present
     /// only on a login the user approved in the peripheral consent dialog.
     pub device: Option<ptsr_model::rdp::peripheral::Control>,
+    pub card: Option<ptsr_model::rdp::card::Control>,
     pub print: Option<PrintJob>,
     print_stage: ptsr_model::rdp::PrintStage,
     print_notice: Option<PrintNotice>,
@@ -477,6 +478,7 @@ impl Desktop {
             device.finish();
         }
         *self = Self {
+            card: self.card.take().inspect(|c| c.stop()),
             device: self.device.take(),
             no_drive_or_text: self.no_drive_or_text,
             print: self.print.take(),

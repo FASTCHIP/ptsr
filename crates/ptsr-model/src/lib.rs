@@ -750,6 +750,14 @@ pub enum Command {
         descriptor: rdp::peripheral::Descriptor,
         permit: rdp::peripheral::Permit,
     },
+    /// Separate one-shot action; no profile defaults are changed.
+    ConnectWindowsCard {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        grant: rdp::card::Grant,
+    },
     /// Offer only the fixed virtual reader for this attempt. A request is not a receipt.
     ConnectReaderOnce {
         pane: PaneId,
@@ -1560,6 +1568,7 @@ impl fmt::Debug for Command {
             Self::ConnectRdpRestricted { .. } => "ConnectRdpRestricted",
             Self::QueryPeripheralOffers { .. } => "QueryPeripheralOffers",
             Self::ConnectPeripheralOnce { .. } => "ConnectPeripheralOnce",
+            Self::ConnectWindowsCard { .. } => "ConnectWindowsCard",
             Self::ConnectReaderOnce { .. } => "ConnectReaderOnce",
             Self::ConnectToneOnce { .. } => "ConnectToneOnce",
             Self::ConnectDuplexOnce { .. } => "ConnectDuplexOnce",

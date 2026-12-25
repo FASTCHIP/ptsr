@@ -1,5 +1,7 @@
 //! Native PTSR workspace. The host owns transport, persistence and secrets at rest.
 mod app;
+mod d7_actions;
+pub use d7_actions::{ProviderPanel, ProviderTarget};
 fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
     static ICON: std::sync::OnceLock<std::sync::Arc<eframe::egui::IconData>> =
         std::sync::OnceLock::new();
@@ -30,7 +32,8 @@ mod ui_fonts;
 mod vt;
 pub use app::{
     AudioDiscovery, PtsrApp, rdp_delivery, run, run_with, run_with_audio, run_with_audio_devices,
-    run_with_audio_discovery, run_with_audio_mode, run_with_queues,
+    run_with_audio_discovery, run_with_audio_mode, run_with_provider, run_with_queues,
+    run_with_services,
 };
 /// The exact egui version used by the native view; headless controls drive
 /// `PtsrApp::show` with this context and do not open a window.
