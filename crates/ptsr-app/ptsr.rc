@@ -1,7 +1,7 @@
 1 ICON "../ptsr-desktop/assets/ptsr.ico"
 1 VERSIONINFO
-FILEVERSION 0,1,0,5
-PRODUCTVERSION 0,1,0,5
+FILEVERSION 0,1,0,6
+PRODUCTVERSION 0,1,0,6
 FILETYPE 1
 BEGIN
  BLOCK "StringFileInfo"
@@ -13,8 +13,8 @@ BEGIN
    VALUE "FileDescription", "Personal Terminal for Sessions and Resources"
    VALUE "InternalName", "ptsr"
    VALUE "OriginalFilename", "PTSR.exe"
-   VALUE "ProductVersion", "0.1.0-alpha.5"
-   VALUE "FileVersion", "0.1.0-alpha.5"
+   VALUE "ProductVersion", "0.1.0-alpha.6"
+   VALUE "FileVersion", "0.1.0-alpha.6"
   END
  END
  BLOCK "VarFileInfo"

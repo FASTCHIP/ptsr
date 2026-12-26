@@ -271,7 +271,7 @@ fn file_clip_local_rejects_non_files_and_oversize() {
     ] {
         assert!(!plain(Path::new(rejected)));
     }
-    let own = tempfile::tempdir().unwrap();
+    let own = drop_fixture();
     let dir = own.path().join("folder");
     std::fs::create_dir(&dir).unwrap();
     assert!(inspect(&dir).is_none());
@@ -292,7 +292,7 @@ fn file_clip_local_rejects_non_files_and_oversize() {
 
 #[test]
 fn file_clip_local_rejects_replacement_between_drop_and_read() {
-    let own = tempfile::tempdir().unwrap();
+    let own = drop_fixture();
     let path = own.path().join("selected.bin");
     let other = own.path().join("replacement.bin");
     std::fs::write(&path, [1, 2, 3]).unwrap();

@@ -120,7 +120,7 @@ fn file_clip_drop_needs_fresh_position_and_two_confirmations() {
         state: FileState::Idle,
     };
     link.publish(Some(view.clone()), None);
-    let own = tempfile::tempdir().unwrap();
+    let own = crate::rdp_delivery::file_clip::drop_fixture();
     let path = own.path().join("sample.bin");
     std::fs::write(&path, [1, 0, 255]).unwrap();
     let zone = "⇩ Перетащите один файл RDP (до 4 МиБ)";

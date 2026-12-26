@@ -4432,7 +4432,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "ptsr-app"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4452,7 +4452,7 @@ dependencies = [
 
 [[package]]
 name = "ptsr-desktop"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "arboard",
  "eframe",
@@ -4471,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "ptsr-model"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "serde",
  "vt100",
@@ -4480,7 +4480,7 @@ dependencies = [
 
 [[package]]
 name = "ptsr-profiles"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "ptsr-model",
  "ring",
@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "ptsr-rdp"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "ironrdp-blocking",
  "ironrdp-connector",
@@ -4519,7 +4519,7 @@ dependencies = [
 
 [[package]]
 name = "ptsr-ssh"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "ptsr-model",
  "ring",
@@ -4534,7 +4534,7 @@ dependencies = [
 
 [[package]]
 name = "ptsr-terminal"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "anyhow",
  "portable-pty",

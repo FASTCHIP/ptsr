@@ -561,7 +561,8 @@ class ReleaseSelection(unittest.TestCase):
 
     def test_desktop_preview_keeps_all_window_requirements(self):
         for revision in ('desktop-preview.4', 'desktop-preview.4-dev',
-                         'desktop-preview.5', 'desktop-preview.5-dev'):
+                         'desktop-preview.5', 'desktop-preview.5-dev',
+                         'desktop-preview.6', 'desktop-preview.6-dev'):
             with self.subTest(revision=revision):
                 with self.assertRaises(AssertionError):
                     PACK.release_evidence(revision, self.args(), 'a' * 64)

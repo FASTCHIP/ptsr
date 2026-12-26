@@ -1,5 +1,5 @@
 Name:           ptsr
-Version:        0.1.0~alpha.5
+Version:        0.1.0~alpha.6
 Release:        1%{?dist}
 Summary:        PTSR — Personal Terminal for Sessions and Resources
 License:        MIT AND OFL-1.1
@@ -54,6 +54,10 @@ test "$cli_version" = "PTSR $cargo_version ($preview)"
 %{_datadir}/icons/hicolor/256x256/apps/ptsr.png
 
 %changelog
+* Sat Dec 26 2026 FASTCHIP - 0.1.0~alpha.6-1
+- Restore compatibility with Rust 1.94 for RDP clipboard replies.
+- Use canonical local paths in Windows drag-and-drop tests.
+
 * Sat Dec 26 2026 FASTCHIP - 0.1.0~alpha.5-1
 - Update RDP file exchange, printing, reconnect and profile recovery.
 - Check the staged launcher, icon and version during RPM builds.

@@ -355,7 +355,10 @@ impl Cliprdr {
                 }
                 vec![]
             }
-            3 if let Phase::Sending(out) = &mut t.phase => {
+            3 => {
+                let Phase::Sending(out) = &mut t.phase else {
+                    return self.inner.on_message(p);
+                };
                 let accepted = flags == 1 && body.is_empty() && !out.acknowledged;
                 out.acknowledged = true;
                 if !accepted {

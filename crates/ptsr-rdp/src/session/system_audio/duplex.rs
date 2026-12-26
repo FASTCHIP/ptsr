@@ -487,17 +487,21 @@ fn owner_thread_is_lazy_and_survives_other_direction_stop() {
 fn spawn_owner_failure_and_panic_report_failed() {
     for panic in [false, true] {
         let (ui, permit) = once();
-        let (tx, rx) = sync_channel(1);
+        // Do not let the adapter fail before the first poll returns.
+        let (tx, rx) = sync_channel(0);
+        let (owner_tx, owner_rx) = sync_channel(1);
         let start: Start = Arc::new(move |port: Arc<Port>| {
             let tx = tx.clone();
-            port.spawn_owner(move |_| {
-                tx.try_send(()).unwrap();
+            let Some(owner) = port.spawn_owner(move |_| {
+                tx.send(()).unwrap();
                 if panic {
                     panic!("adapter failed");
                 }
                 None::<()>
-            })
-            .is_some()
+            }) else {
+                return false;
+            };
+            owner_tx.try_send(owner).is_ok()
         });
         let Some(Audio::Input(mut source)) = attach(None, Some(permit), start) else {
             panic!()
@@ -505,12 +509,10 @@ fn spawn_owner_failure_and_panic_report_failed() {
         // Start succeeded (the owner thread exists); the opening fails later.
         assert!(matches!(source.poll(&mut [0; 8]), SourceState::Empty));
         rx.recv_timeout(LIMIT).unwrap();
-        for _ in 0..200 {
-            if !source.allowed() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        // Revocation is visible during Stopping. The final state is only
+        // observable once the owner has dropped its activity guard.
+        finish(owner_rx.recv_timeout(LIMIT).unwrap());
+        assert!(!source.allowed());
         assert_eq!(ui.state(), State::Failed);
         assert!(matches!(source.poll(&mut [0; 8]), SourceState::End));
     }

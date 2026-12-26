@@ -7,6 +7,15 @@ mod bar;
 mod local;
 pub(crate) use bar::{Consent, Panel};
 
+#[cfg(all(test, windows))]
+pub(crate) fn drop_fixture() -> tempfile::TempDir {
+    // The test runner's TEMP may use an 8.3 alias or different case. Give
+    // positive examples a real local path, without relaxing the drop policy.
+    let root = std::env::temp_dir().canonicalize().unwrap();
+    let path = root.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+    tempfile::tempdir_in(path).unwrap()
+}
+
 /// Before creating a session; start with FilePolicy::default().
 pub fn permissions(ui: &mut Ui, lang: Language, policy: &mut FilePolicy) {
     ui.checkbox(
