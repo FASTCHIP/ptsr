@@ -29,7 +29,7 @@ INTEGRATION = {
     'protected_preview': {'partial_local_copy_cannot_replace_or_reuse_a_preview'},
 }
 INTEGRATION_SOURCES = tuple(f'crates/ptsr-app/tests/{key}.rs' for key in INTEGRATION)
-APP_TESTS = ['-p', 'ptsr-app', *(arg for key in INTEGRATION for arg in ('--test', key))]
+TEST_SELECTION = ['--workspace', '--lib', *(arg for key in INTEGRATION for arg in ('--test', key))]
 SKIP = ('ptsr-desktop', 'terminal::mouse::tests::right_click_reads_only_private_native_clipboard',
         'ignored, requires qa/windows-private-mouse-clipboard.py')
 
@@ -296,37 +296,39 @@ def check(root, out):
     require(set(pkgs) == set(meta['workspace_members']) and len(set(pkgs.values())) == 7
             and Path(meta['workspace_root']) == root and Path(meta['target_directory']) == target,
             'wrong workspace')
+    # Resolve a single feature graph. The selected integration tests also
+    # build the real desktop executable used by CARGO_BIN_EXE_ptsr.
+    events = run_cargo(root, out, env, 'tests', 'test', *TEST_SELECTION,
+                       '--no-run', '--message-format=json')
+    require(events and events[-1] == {'reason': 'build-finished', 'success': True},
+            'incomplete test build')
     files = {}
     artifacts = {}
-    for label, selection in [('libs', ['--workspace', '--lib']),
-                             ('app', APP_TESTS)]:
-        events = run_cargo(root, out, env, label, 'test', *selection, '--no-run', '--message-format=json')
-        require(events[-1] == {'reason': 'build-finished', 'success': True}, 'incomplete ' + label)
-        for event in events:
-            if event['reason'] != 'compiler-artifact' or not event.get('executable'):
-                continue
-            pkg = pkgs[event['package_id']]
-            t = event['target']
-            path = Path(event['executable'])
-            if label == 'libs':
-                key, kind, src = pkg, 'lib', 'src/lib.rs'
+    for event in events:
+        if event['reason'] != 'compiler-artifact' or not event.get('executable'):
+            continue
+        pkg = pkgs[event['package_id']]
+        t = event['target']
+        path = Path(event['executable'])
+        if t['kind'] == ['lib']:
+            key, kind, src = pkg, 'lib', 'src/lib.rs'
+        else:
+            require(pkg == 'ptsr-app' and 'desktop' in event['features'], 'no desktop app')
+            if t['name'] == 'ptsr':
+                key, kind, src = 'ptsr', 'bin', 'src/main.rs'
             else:
-                require(pkg == 'ptsr-app' and 'desktop' in event['features'], 'no desktop app')
-                if t['name'] == 'ptsr':
-                    key, kind, src = 'ptsr', 'bin', 'src/main.rs'
-                else:
-                    key = t['name']
-                    require(key in INTEGRATION, 'unexpected integration test')
-                    kind, src = 'test', f'tests/{key}.rs'
-            require(key not in files and t['kind'] == [kind]
-                    and Path(t['src_path']) == root / 'crates' / pkg / src
-                    and event['profile']['test'] == (kind != 'bin')
-                    and path == path.resolve() and path.is_file()
-                    and (path == target / 'debug/ptsr' if kind == 'bin'
-                         else path.parent == target / 'debug/deps'), 'wrong artifact: ' + key)
-            files[key] = path
-            artifacts[key] = dict(sha256=sha(path), kind=kind, path=path.relative_to(target).as_posix(),
-                                  source=str(Path(t['src_path']).relative_to(root)), features=event['features'])
+                key = t['name']
+                require(key in INTEGRATION, 'unexpected integration test')
+                kind, src = 'test', f'tests/{key}.rs'
+        require(key not in files and t['kind'] == [kind]
+                and Path(t['src_path']) == root / 'crates' / pkg / src
+                and event['profile']['test'] == (kind != 'bin')
+                and path == path.resolve() and path.is_file()
+                and (path == target / 'debug/ptsr' if kind == 'bin'
+                     else path.parent == target / 'debug/deps'), 'wrong artifact: ' + key)
+        files[key] = path
+        artifacts[key] = dict(sha256=sha(path), kind=kind, path=path.relative_to(target).as_posix(),
+                              source=str(Path(t['src_path']).relative_to(root)), features=event['features'])
     check_targets(set(files), set(pkgs.values()))
     require(len(set(files.values())) == len(files), 'aliased artifact')
     verify_inputs(root, sources, files, artifacts)
@@ -345,7 +347,6 @@ def check(root, out):
     require(outputs.keys() == INTEGRATION.keys(), 'missing integration test output')
     require(tests[SKIP[0]].get(SKIP[1]) == SKIP[2], 'check private clipboard exclusion')
     verify_inputs(root, sources, files, artifacts)
-    # The last Cargo command builds ptsr-app and its normal dependencies.
     desktop = identity['desktop'](root, target, events, before, env)
     verify_inputs(root, sources, files, artifacts)
     preview = outputs['protected_preview']
