@@ -692,6 +692,8 @@ process.stdin.on('data', chunk => {
       const send=meterHold; meterHold=undefined; assert(send); send(); process.stdout.write('released\n');
     }
     else if(line==='metric-stats')process.stdout.write(JSON.stringify({opens:metricOpens,unexpected:metricUnexpected,vfs:vfsRequests})+'\n');
+    // Acknowledge all preceding control lines before the next SFTP request.
+    else if (line === 'sync') process.stdout.write('synced\n');
     else if (line === 'status') process.stdout.write(`${JSON.stringify({ connections, auth, events, files: [...files.keys()], directories:[...dirs], writePending: !!delayedWrite, renamePending: !!delayedRename, cancelStageCloses, removeRequests, deletes, accepts })}\n`);
     else if(deleteFixture && line.startsWith('delete-mutate '))mutateRemovalAt=Number(line.slice(14));
     else if(deleteFixture && line==='delete-stats')process.stdout.write(`${removeRequests} ${deletes} ${removalStats}\n`);

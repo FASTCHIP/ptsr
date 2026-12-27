@@ -135,6 +135,12 @@ impl Fixture {
         self.command(b"status\n");
         self.line()
     }
+    // A write to the control pipe does not order requests on the SSH socket.
+    fn mutate(&mut self, command: &[u8]) {
+        self.command(command);
+        self.command(b"sync\n");
+        assert_eq!(self.line(), "synced");
+    }
     fn command(&mut self, command: &[u8]) {
         self.child
             .stdin
@@ -578,7 +584,7 @@ async fn independent_loopback() {
             result = tokio::time::timeout(Duration::from_secs(5), wait_until_pending) => result.unwrap(),
         }
     }
-    server.command(b"release\n");
+    server.mutate(b"release\n");
     assert!(sftp.read_dir("/cancel").await.unwrap().entries.is_empty());
     assert!(matches!(
         sftp.upload(&source, "/nested", "seed.bin").await,

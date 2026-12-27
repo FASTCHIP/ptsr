@@ -52,13 +52,13 @@ async fn exact_bytes_metadata_deletion_and_channel_binding() {
     let snap = ch.open_text("/edit.conf").await.unwrap();
     assert_eq!(snap.text(), "\u{feff}имя=A\r\n");
     assert_eq!(ch.check_text(&snap).await.unwrap(), SourceState::Unchanged);
-    s.command(b"edit-content\n");
+    s.mutate(b"edit-content\n");
     assert_eq!(ch.check_text(&snap).await.unwrap(), SourceState::Changed);
     let b = ch.open_text("/edit.conf").await.unwrap();
     assert_eq!(b.text(), "\u{feff}имя=B\r\n");
-    s.command(b"edit-mode\n");
+    s.mutate(b"edit-mode\n");
     assert_eq!(ch.check_text(&b).await.unwrap(), SourceState::Changed);
-    s.command(b"edit-delete\n");
+    s.mutate(b"edit-delete\n");
     assert_eq!(ch.check_text(&snap).await.unwrap(), SourceState::Missing);
     assert_eq!(stats(&mut s), [5, 5, 0]);
     ch.close().await.unwrap();
@@ -123,7 +123,7 @@ async fn cancelled_read_closes_handle_and_check_permission_failure_is_not_a_matc
     };
     tokio::select! {_=read.as_mut()=>panic!("fixture should have held first read"),r=tokio::time::timeout(Duration::from_secs(3),wait)=>r.unwrap()};
     drop(read);
-    s.command(b"edit-release\n");
+    s.mutate(b"edit-release\n");
     assert_eq!(
         ch.check_text(&original).await.unwrap(),
         SourceState::Unchanged
@@ -131,7 +131,7 @@ async fn cancelled_read_closes_handle_and_check_permission_failure_is_not_a_matc
     s.command(b"edit-waiting\n");
     assert_eq!(s.line(), "false 1");
     assert_eq!(stats(&mut s), [3, 3, 0]);
-    s.command(b"edit-deny\n");
+    s.mutate(b"edit-deny\n");
     // The control pipe and SFTP are independent. Wait for the next reply on
     // that pipe so the denial is in effect before the first metadata check.
     assert_eq!(stats(&mut s), [3, 3, 0]);
@@ -188,21 +188,21 @@ async fn save_refuses_content_mode_and_deletion_conflicts() {
     let (mut s, session) = start().await;
     let mut ch = session.open_sftp(Default::default()).await.unwrap();
     let mut snap = ch.open_text("/edit.conf").await.unwrap();
-    s.command(b"edit-content\n");
+    s.mutate(b"edit-content\n");
     assert!(matches!(
         ch.save_text(&mut snap, "x\n").await,
         Err(Error::Conflict)
     ));
     assert_eq!(content(&mut s), hex("\u{feff}имя=B\r\n".as_bytes()));
-    s.command(b"edit-restore\n");
+    s.mutate(b"edit-restore\n");
     let mut fresh = ch.open_text("/edit.conf").await.unwrap();
-    s.command(b"edit-mode\n");
+    s.mutate(b"edit-mode\n");
     assert!(matches!(
         ch.save_text(&mut fresh, "y\n").await,
         Err(Error::Conflict)
     ));
-    s.command(b"edit-restore\n");
-    s.command(b"edit-delete\n");
+    s.mutate(b"edit-restore\n");
+    s.mutate(b"edit-delete\n");
     assert!(matches!(
         ch.save_text(&mut fresh, "y\n").await,
         Err(Error::MissingSource)
@@ -221,7 +221,7 @@ async fn save_detects_a_change_after_the_stage_was_written() {
     let (mut s, session) = start().await;
     let mut ch = session.open_sftp(Default::default()).await.unwrap();
     let mut snap = ch.open_text("/edit.conf").await.unwrap();
-    s.command(b"mutate-on-stage-write\n");
+    s.mutate(b"mutate-on-stage-write\n");
     assert!(matches!(
         ch.save_text(&mut snap, "new text\n").await,
         Err(Error::Conflict)
@@ -256,7 +256,7 @@ async fn save_refuses_a_rejected_rename_and_keeps_the_original() {
     let (mut s, session) = start().await;
     let mut ch = session.open_sftp(Default::default()).await.unwrap();
     let mut snap = ch.open_text("/edit.conf").await.unwrap();
-    s.command(b"save-reject\n");
+    s.mutate(b"save-reject\n");
     assert!(matches!(
         ch.save_text(&mut snap, "x\n").await,
         Err(Error::ReplaceUnsupported)
@@ -275,7 +275,7 @@ async fn save_refuses_when_the_stage_metadata_cannot_be_confirmed() {
     let (mut s, session) = start().await;
     let mut ch = session.open_sftp(Default::default()).await.unwrap();
     let mut snap = ch.open_text("/edit.conf").await.unwrap();
-    s.command(b"save-refuse-meta\n");
+    s.mutate(b"save-refuse-meta\n");
     assert!(matches!(
         ch.save_text(&mut snap, "x\n").await,
         Err(Error::Sftp(_))
@@ -293,7 +293,7 @@ async fn save_refuses_when_the_stage_metadata_cannot_be_confirmed() {
 async fn save_refuses_setuid_oversize_and_foreign_snapshots() {
     let (mut s, session) = start().await;
     let mut ch = session.open_sftp(Default::default()).await.unwrap();
-    s.command(b"edit-setuid\n");
+    s.mutate(b"edit-setuid\n");
     let mut snap = ch.open_text("/edit.conf").await.unwrap();
     assert!(matches!(
         ch.save_text(&mut snap, "x\n").await,
@@ -361,7 +361,7 @@ async fn conflict_view_reads_base_local_and_remote_without_writing() {
     let mut snap = ch.open_text("/edit.conf").await.unwrap();
     let base = snap.text().to_owned();
     let local = "имя=локально\r\n";
-    s.command(b"edit-content\n");
+    s.mutate(b"edit-content\n");
     assert!(matches!(
         ch.save_text(&mut snap, local).await,
         Err(Error::Conflict)

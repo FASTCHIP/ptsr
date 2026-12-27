@@ -509,7 +509,16 @@ class Peer:
             self.__exit__(*sys.exc_info())
             raise
         return self
-    def status(self):self.proc.stdin.write(b'status\n');self.proc.stdin.flush();return json.loads(self.line())
+    def query(self, command):
+        self.proc.stdin.write(command.encode() + b'\n')
+        self.proc.stdin.flush()
+        return self.line()
+    def mutate(self, command):
+        # Complete the stdin mutation before the UI sends the next SFTP request.
+        if self.query(command + '\nsync') != 'synced':
+            raise RuntimeError('unconfirmed QA fixture change')
+    def status(self):
+        return json.loads(self.query('status'))
     def __exit__(self, exc_type=None, *_):
         # A failed startup or test remains the primary error. Still reap the
         # fixture and let its reader own stdout until EOF, even on a broken pipe.

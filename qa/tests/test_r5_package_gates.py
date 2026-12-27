@@ -228,6 +228,24 @@ class WindowsEvidence(unittest.TestCase):
 
 
 class NoticeCache(unittest.TestCase):
+    def test_concurrent_publication(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        with tempfile.TemporaryDirectory() as name:
+            dest = Path(name) / 'blob.txt'
+            data = b'QA notice cache fixture\n' * 4096
+            ready = Barrier(5)
+
+            def publish(_):
+                ready.wait(timeout=10)
+                PACK.publish_notice(dest, data)
+                return dest.read_bytes()
+
+            with ThreadPoolExecutor(5) as pool:
+                self.assertEqual(list(pool.map(publish, range(5))), [data] * 5)
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
     def test_open_winner(self):
         with tempfile.TemporaryDirectory() as name:
             dest = Path(name) / 'blob.txt'

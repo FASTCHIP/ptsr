@@ -1,5 +1,6 @@
 """Exercise the private Source0 CLI on a prepared checkout, without rpmbuild."""
 import io
+import re
 import runpy
 from pathlib import Path
 import subprocess
@@ -125,15 +126,25 @@ class SourceArchive(unittest.TestCase):
                     name = f"ptsr-src/{patch['path']}/{file}"
                     self.assertTrue(name in names, name)
             for member in self.manifest['workspace']['members']:
+                # Check literal compile-time inputs independently of the archive allowlist.
+                build = ROOT / member / 'build.rs'
+                if build.is_file():
+                    self.assertIn('ptsr-src/' + build.relative_to(ROOT).as_posix(), names)
                 for src in (ROOT / member / 'src').rglob('*.rs'):
                     name = 'ptsr-src/' + src.relative_to(ROOT).as_posix()
                     reader = tar.extractfile(name)
                     if reader is None:
                         self.fail(name)
                     self.assertEqual(reader.read(), src.read_bytes(), name)
+                    for literal in re.findall(r'include_(?:bytes|str)!\(\s*"([^"]+)"', src.read_text('utf8')):
+                        embedded = (src.parent / literal).resolve()
+                        key = 'ptsr-src/' + embedded.relative_to(ROOT).as_posix()
+                        self.assertIn(key, names, name)
+                        self.assertEqual(tar.extractfile(key).read(), embedded.read_bytes(), key)
             for path in ('Cargo.toml', 'Cargo.lock', 'PREVIEW_BUILD', 'LICENSE',
                          'crates/ptsr-app/Cargo.toml', 'crates/ptsr-model/Cargo.toml',
-                         'crates/ptsr-app/build.rs', 'crates/ptsr-desktop/assets/ptsr.png',
+                         'crates/ptsr-app/build.rs', 'crates/ptsr-app/ptsr.rc',
+                         'crates/ptsr-desktop/assets/ptsr.png', 'crates/ptsr-desktop/assets/ptsr.ico',
                          'packaging/linux/ptsr.desktop', 'crates/ptsr-desktop/assets/fonts/LICENSE-OFL-1.1.txt'):
                 self.assertIn('ptsr-src/' + path, names)
                 self.assertEqual(tar.extractfile('ptsr-src/' + path).read(), (ROOT / path).read_bytes(), path)
