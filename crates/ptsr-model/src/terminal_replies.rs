@@ -31,17 +31,15 @@ impl vt100::Callbacks for TerminalReplies {
         params: &[&[u16]],
         c: char,
     ) {
-        if i1.is_some()
-            || i2.is_some()
-            || c != 'n'
-            || self.full
-            || self.bytes.len() == MAX_REPLY_BYTES
-        {
+        if i1.is_some() || i2.is_some() || self.full || self.bytes.len() == MAX_REPLY_BYTES {
             return;
         }
-        match *params {
-            [&[5]] => self.reply(b"\x1b[0n"),
-            [&[6]] => {
+        match (c, params) {
+            // Primary device attributes (DA1): VT100 without optional capabilities.
+            // ConPTY can send this before the first prompt. Never answer reports.
+            ('c', [] | [[0]]) => self.reply(b"\x1b[?1;0c"),
+            ('n', [[5]]) => self.reply(b"\x1b[0n"),
+            ('n', [[6]]) => {
                 let (y, x) = screen.cursor_position();
                 self.reply(format!("\x1b[{};{}R", u32::from(y) + 1, u32::from(x) + 1).as_bytes());
             }
@@ -52,6 +50,29 @@ impl vt100::Callbacks for TerminalReplies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn primary_device_attributes_reply_only_to_a_query() {
+        let mut p = vt100::Parser::new_with_callbacks(
+            vt100::Parser::DEFAULT_ROWS,
+            vt100::Parser::DEFAULT_COLS,
+            0,
+            TerminalReplies::default(),
+        );
+        p.process(b"\x1b[");
+        assert!(p.callbacks_mut().take().is_empty());
+        p.process(b"c\x1b[0c");
+        assert_eq!(p.callbacks_mut().take(), b"\x1b[?1;0c\x1b[?1;0c");
+        // A report, a secondary query, or a malformed primary query is not DA1.
+        p.process(b"\x1b[?1;0c\x1b[>0c\x1b[1c\x1b[0;0c");
+        assert!(p.callbacks_mut().take().is_empty());
+        p.process(&b"\x1b[c".repeat(500));
+        let replies = p.callbacks_mut().take();
+        assert_eq!(
+            replies,
+            b"\x1b[?1;0c".repeat(MAX_REPLY_BYTES / b"\x1b[?1;0c".len())
+        );
+    }
+
     #[test]
     fn fragmented_cursor_query_reports_rendered_position() {
         let mut p = vt100::Parser::new_with_callbacks(

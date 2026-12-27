@@ -214,16 +214,21 @@ impl PtsrApp {
         self.group_form(ui, lang);
         let mut collapse = false;
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .id(egui::Id::new("session-filter"))
-                    .hint_text(t("Фильтр сессий…", "Filter sessions…"))
-                    .desired_width((ui.available_width() - 62.0).max(35.0)),
-            )
-            .on_hover_text(t(
-                "Имя, узел, логин, папка, #метка; протокол:ssh порт:22",
-                "Name, host, user, folder, #tag; proto:ssh port:22",
-            ));
+            let mut filter = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .id(egui::Id::new("session-filter"))
+                        .hint_text(t("Фильтр сессий…", "Filter sessions…"))
+                        .desired_width((ui.available_width() - 62.0).max(35.0)),
+                )
+                .on_hover_text(t(
+                    "Имя, узел, логин, папка, #метка; протокол:ssh порт:22",
+                    "Name, host, user, folder, #tag; proto:ssh port:22",
+                ));
+            ui.ctx().accesskit_node_builder(filter.id, |node| {
+                node.set_label(t("Фильтр сессий", "Filter sessions"));
+            });
+            crate::forms::plain_text_value(ui, &mut filter, &mut self.query);
             if square(ui, "+", t("Раскрыть все", "Expand all"), true).clicked() {
                 self.folded.clear();
             }

@@ -13,6 +13,8 @@ mod mux_tests;
 mod pane_ui;
 mod peripherals;
 #[cfg(test)]
+mod plain_fields_tests;
+#[cfg(test)]
 mod print_tests;
 pub mod rdp_delivery;
 mod relief;

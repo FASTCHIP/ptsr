@@ -33,6 +33,23 @@ fn default_powershell_draws_its_prompt_and_executes_interactive_input() {
         b"'PTSR_PTY_RESULT_' + (12*17)\r",
     );
 }
+
+fn has_result_line(rendered: &str, marker: &str) -> bool {
+    rendered.lines().any(|line| line.trim_end() == marker)
+}
+
+#[test]
+fn result_is_a_rendered_line_not_command_echo_or_contiguous_pty_bytes() {
+    let mut screen = vt100::Parser::default();
+    let marker = "PTSR_PTY_RESULT_204";
+    screen.process(b"PS> echo PTSR_PTY_RESULT_204\x0d\n");
+    assert!(!has_result_line(&screen.screen().contents(), marker));
+    // A redraw can split the result with cursor movements or style changes.
+    screen.process(b"PTSR_PTY_RESULT_205\x1b[D");
+    screen.process(b"\x1b[32m4\x1b[0m\x0d\n");
+    assert!(has_result_line(&screen.screen().contents(), marker));
+}
+
 fn exercise_shell(shell: LocalShell, commands: &[u8]) {
     let scratch = tempfile::tempdir().unwrap();
     let mut pty = LocalPty::open(
@@ -109,40 +126,51 @@ fn exercise_shell(shell: LocalShell, commands: &[u8]) {
     pty.write_input(commands).unwrap();
     let marker = format!("PTSR_PTY_RESULT_{}", 12 * 17);
     assert!(!String::from_utf8_lossy(commands).contains(&marker));
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut transcript = Vec::new();
-    while !transcript
-        .windows(marker.len())
-        .any(|x| x == marker.as_bytes())
-    {
+    // A redraw can split the result across multiple writes and escape sequences.
+    // Keep serving cursor/attribute queries even while the child is exiting.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut exiting = false;
+    let mut received = 0;
+    loop {
         let remain = deadline.saturating_duration_since(Instant::now());
         assert!(
             !remain.is_zero(),
-            "owned local PTY did not produce the computed marker"
+            "PTY timeout: exiting={exiting}, bytes={received}"
         );
-        let chunk = rx
-            .recv_timeout(remain)
-            .expect("owned local shell stopped before marker");
-        screen.process(&chunk);
-        let answers = screen.callbacks_mut().take();
-        if !answers.is_empty() {
-            pty.write_input(&answers).unwrap();
-        }
-        transcript.extend(chunk);
-        assert!(transcript.len() < 256 * 1024);
-    }
-    #[cfg(windows)]
-    pty.write_input(b"exit 7\r").unwrap();
-    #[cfg(not(windows))]
-    pty.write_input(b"exit 7\n").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        if let Some(code) = pty.try_exit().unwrap() {
+        if exiting && let Some(code) = pty.try_exit().unwrap() {
             assert_eq!(code, 7);
             break;
         }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(20));
+        let wait = if exiting {
+            remain.min(Duration::from_millis(50))
+        } else {
+            remain
+        };
+        match rx.recv_timeout(wait) {
+            Ok(chunk) => {
+                received += chunk.len();
+                assert!(received < 256 * 1024);
+                screen.process(&chunk);
+                let answers = screen.callbacks_mut().take();
+                if !answers.is_empty() {
+                    pty.write_input(&answers).unwrap();
+                }
+                if !exiting && has_result_line(&screen.screen().contents(), &marker) {
+                    pty.write_input(if cfg!(windows) {
+                        b"exit 7\r"
+                    } else {
+                        b"exit 7\n"
+                    })
+                    .unwrap();
+                    exiting = true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                assert!(exiting, "PTY closed before the computed result");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
     pty.close().unwrap();
     pty.close().unwrap();

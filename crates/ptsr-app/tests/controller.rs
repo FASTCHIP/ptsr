@@ -484,10 +484,18 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
     let mut sent = false;
     let mut passed = false;
     let mut connected = false;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !passed {
-        assert!(Instant::now() < deadline);
-        match app.event() {
+    let marker = format!("PTSRAppProof{}", 21 * 11);
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "local shell did not exit in time");
+        match app
+            .rx
+            .as_ref()
+            .unwrap()
+            .recv_timeout(remaining)
+            .expect("local shell event")
+        {
             Event::Bytes { pane: 1, bytes } => {
                 parser.process(&bytes);
                 let reply = parser.callbacks_mut().take();
@@ -514,14 +522,28 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
                     });
                     sent = true;
                 }
-                if sent && drawn.contains(&format!("PTSRAppProof{}", 21 * 11)) {
+                if sent && !passed && drawn.lines().any(|row| row.trim_end() == marker) {
                     passed = true;
+                    app.send(Command::Input {
+                        pane,
+                        bytes: b"exit 9\r".to_vec(),
+                    });
                 }
             }
             Event::State {
+                pane: 1,
                 stage: Stage::Connected,
                 ..
             } => connected = true,
+            Event::State {
+                pane: 1,
+                stage: Stage::Closed,
+                message,
+            } => {
+                assert!(connected && sent && passed);
+                assert!(message.contains('9'));
+                break;
+            }
             Event::State {
                 stage: Stage::Failed,
                 ..
@@ -529,25 +551,6 @@ fn exact_controller_path_to_real_local_shell_and_exit() {
             _ => (),
         }
     }
-    assert!(connected && sent);
-    app.send(Command::Input {
-        pane,
-        bytes: b"exit 9\r".to_vec(),
-    });
-    let Event::State { stage, message, .. } = app.until(|e| {
-        matches!(
-            e,
-            Event::State {
-                pane: 1,
-                stage: Stage::Closed | Stage::Failed,
-                ..
-            }
-        )
-    }) else {
-        unreachable!()
-    };
-    assert_eq!(stage, Stage::Closed);
-    assert!(message.contains('9'));
 }
 #[test]
 fn confirmed_network_destination_cannot_follow_a_queued_profile_edit() {

@@ -58,10 +58,14 @@ impl PtsrApp {
                 {
                     request = Some(remote_parent(&remote.path));
                 }
-                let address = ui.add(
+                let mut address = ui.add(
                     egui::TextEdit::singleline(&mut remote.address)
                         .desired_width((ui.available_width() - 29.0).max(20.0)),
                 );
+                ui.ctx().accesskit_node_builder(address.id, |node| {
+                    node.set_label(t("Путь к папке SFTP", "SFTP directory path"));
+                });
+                crate::forms::plain_text_value(ui, &mut address, &mut remote.address);
                 if address.changed() {
                     remote.edit_address();
                     request = None;

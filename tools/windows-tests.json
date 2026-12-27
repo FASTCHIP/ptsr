@@ -391,6 +391,8 @@
         "app::peripherals::tests::trust_cancel_revokes_the_device_permission": "ok",
         "app::peripherals::tests::trust_escape_revokes_the_device_permission": "ok",
         "app::peripherals::tests::two_panes_same_labels_replace_while_waiting_trust_refusal_and_new_selection": "ok",
+        "app::plain_fields_tests::accessible_session_filter_updates_visible_rows_without_selecting_or_connecting": "ok",
+        "app::plain_fields_tests::accessible_sftp_address_is_not_a_navigation_command": "ok",
         "app::print_tests::accepted_job_can_be_cancelled_in_the_queue_with_its_outcome": "ok",
         "app::print_tests::cancel_waits_for_the_worker_and_a_different_pane_is_not_touched": "ok",
         "app::print_tests::choosing_a_queue_is_discarded_when_another_pane_becomes_active": "ok",
@@ -1098,6 +1100,7 @@
         "print::tests::selection_pins_the_checked_instance_and_rejects_a_changed_one": "ok",
         "print::tests::selection_retries_after_a_failure_keep_the_same_document": "ok",
         "print::tests::selection_too_large_keeps_bytes_and_never_probes_into_a_send": "ok",
+        "rdp_file::tests::accessible_gateway_is_editable_without_writing_a_file": "ok",
         "rdp_file::tests::each_resource_and_gateway_roundtrips_to_its_own_rdp_property": "ok",
         "rdp_file::tests::export_is_opt_in_unicode_no_clobber_and_rejects_line_injection": "ok",
         "rdp_file::tests::import_report_names_only_applied_keys_and_never_their_values": "ok",
@@ -1627,7 +1630,8 @@
         "sync::tests::a_report_starts_empty_and_only_counts_what_was_confirmed": "ok",
         "sync::tests::refusals_are_distinct_so_a_message_cannot_be_ambiguous": "ok",
         "terminal_replies::tests::drain_keeps_only_a_complete_prefix_and_resets_the_budget": "ok",
-        "terminal_replies::tests::fragmented_cursor_query_reports_rendered_position": "ok"
+        "terminal_replies::tests::fragmented_cursor_query_reports_rendered_position": "ok",
+        "terminal_replies::tests::primary_device_attributes_reply_only_to_a_query": "ok"
       },
       "src/lib.rs:ptsr_profiles": {
         "adapter::nla_tests::d9_native_preview_preserves_nla_without_granting_legacy_ntlm": "ok",
@@ -2319,7 +2323,8 @@
       "tests/local_shell.rs:local_shell": {
         "default_powershell_draws_its_prompt_and_executes_interactive_input": "ok",
         "interactive_shell_outputs_computed_value_and_resizes": "ok",
-        "invalid_terminal_size_fails_before_process_creation": "ok"
+        "invalid_terminal_size_fails_before_process_creation": "ok",
+        "result_is_a_rendered_line_not_command_echo_or_contiguous_pty_bytes": "ok"
       },
       "tests/loopback.rs:loopback": {
         "a_cancelled_reconnect_stops_during_the_wait_and_connects_once": "ok",

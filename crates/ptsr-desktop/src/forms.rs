@@ -1817,6 +1817,13 @@ pub(crate) fn field(ui: &mut egui::Ui, label: &str, value: &mut String) -> egui:
             StrokeKind::Inside,
         );
     }
+    plain_text_value(ui, &mut r, value);
+    ui.end_row();
+    r
+}
+
+/// Opt in only for non-secret, single-line edits. Changing text never submits it.
+pub(crate) fn plain_text_value(ui: &egui::Ui, r: &mut egui::Response, value: &mut String) {
     if r.enabled() && ui.is_visible() && ui.clip_rect().intersects(r.rect) {
         use egui::accesskit::{Action, ActionData};
         let mut changed = false;
@@ -1846,8 +1853,6 @@ pub(crate) fn field(ui: &mut egui::Ui, label: &str, value: &mut String) -> egui:
             ui.ctx().request_repaint();
         }
     }
-    ui.end_row();
-    r
 }
 fn theme_name(theme: Theme, lang: Language) -> &'static str {
     match theme {
