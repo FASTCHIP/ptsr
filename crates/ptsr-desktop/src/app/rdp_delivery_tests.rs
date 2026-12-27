@@ -2,8 +2,60 @@ use super::*;
 use crate::rdp_delivery::{Direction::*, Inbox, Receipt, Sample};
 use ptsr_model::rdp::{DriveAccess::*, clipboard::Policy};
 
+use ptsr_model::rdp::clipboard::files::{FileLink, FileView, MemoryFile};
+
 #[test]
-fn file_clip_ui_checked_login_selection_confirmation_and_revocation() {
+fn file_clip_resources_are_one_command_with_independent_grants() {
+    let (mut app, ctx, _events, commands) = fixture_rdp();
+    app.ws.pick("rdp");
+    select(&mut app, &ctx, 0.4, "PTSR  ▾");
+    frame(&mut app, &ctx, 0.5, vec![]);
+    select(&mut app, &ctx, 0.8, "RDP: локальные ресурсы…");
+    frame(&mut app, &ctx, 1.0, vec![]);
+    select(&mut app, &ctx, 1.3, "Файлы с этого компьютера на сервер");
+    select(
+        &mut app,
+        &ctx,
+        1.6,
+        "Принять задание печати с предпросмотром",
+    );
+    assert!(app.ws.tabs.is_empty());
+    select(&mut app, &ctx, 1.9, "Подключить выбранное разово");
+    let id = app.ws.active.unwrap();
+    let mut bundles = commands.try_iter().filter_map(|cmd| match cmd {
+        Command::ConnectResources {
+            pane, resources, ..
+        } if pane == id => Some(resources),
+        Command::PrepareFileClip { .. } | Command::ConnectChecked { .. } => panic!("split login"),
+        _ => None,
+    });
+    let plan = bundles.next().unwrap();
+    assert!(bundles.next().is_none());
+    let link = plan.files.unwrap();
+    assert!(link.policy().send && !link.policy().receive);
+    assert!(
+        plan.playback.is_none()
+            && plan.capture.is_none()
+            && plan.card.is_none()
+            && !plan.allow_drive
+            && !plan.allow_text
+    );
+    app.ws.file_panels.remove(&id);
+    assert!(!link.policy().enabled());
+    let (job, _stage) = plan.print.unwrap();
+    assert!(job.try_send(vec![65]).is_ok());
+}
+
+struct ConnectedFiles {
+    app: PtsrApp,
+    ctx: egui::Context,
+    pane: PaneId,
+    link: FileLink,
+    view: FileView,
+    _events: Sender<Event>,
+    _commands: Receiver<Command>,
+}
+fn connected_files() -> ConnectedFiles {
     use ptsr_model::rdp::clipboard::files::*;
     let (mut app, ctx, tx, commands) = fixture_rdp();
     app.ws.pick("rdp");
@@ -27,36 +79,59 @@ fn file_clip_ui_checked_login_selection_confirmation_and_revocation() {
         matches!(commands.try_recv(), Ok(Command::ConnectChecked { pane: p, .. }) if p == pane)
     );
     connect(&tx, pane);
-    let mut view = FileView {
+    let view = FileView {
         generation: Generation::default(),
         policy: link.policy(),
         state: FileState::Idle,
     };
     assert!(view.policy.send && view.policy.receive);
     link.publish(Some(view.clone()), None);
+    ConnectedFiles {
+        app,
+        ctx,
+        pane,
+        link,
+        view,
+        _events: tx,
+        _commands: commands,
+    }
+}
+fn remote() -> MemoryFile {
+    MemoryFile {
+        name: "remote.bin".into(),
+        bytes: vec![8, 13, 21, 34],
+    }
+}
+fn receive_file() -> ConnectedFiles {
+    use ptsr_model::rdp::clipboard::files::*;
+    let mut f = connected_files();
+    let pane = f.pane;
+    let ConnectedFiles {
+        app,
+        ctx,
+        link,
+        view,
+        ..
+    } = &mut f;
     let item = MemoryFile {
         name: "data.bin".into(),
         bytes: vec![0, 255, 1],
     };
     assert!(app.attach_rdp_file(pane, item));
     assert!(app.take_rdp_attachment(pane).is_none());
-    select(&mut app, &ctx, 2.3, "Выбрать вложение");
+    select(app, ctx, 2.3, "Выбрать вложение");
     assert!(link.decision(false).is_none());
-    select(&mut app, &ctx, 2.6, "Предложить один раз");
+    select(app, ctx, 2.6, "Предложить один раз");
     let FileAction::Offer(file) = link.decision(false).unwrap().action else {
         panic!("expected one selection");
     };
     assert!(file.bytes == [0, 255, 1]);
     assert!(app.take_rdp_attachment(pane).is_none());
-    let remote = || MemoryFile {
-        name: "remote.bin".into(),
-        bytes: vec![8, 13, 21, 34],
-    };
     view.generation = Generation::default();
     view.state = FileState::Offered;
     link.publish(Some(view.clone()), Some(file));
     assert!(app.take_rdp_attachment(pane).is_none());
-    select(&mut app, &ctx, 2.9, "Запросить имя и размер");
+    select(app, ctx, 2.9, "Запросить имя и размер");
     let inspect = link.decision(false).unwrap();
     assert!(matches!(inspect.action, FileAction::Inspect));
     view.state = FileState::Confirm {
@@ -64,22 +139,82 @@ fn file_clip_ui_checked_login_selection_confirmation_and_revocation() {
         size: remote().bytes.len(),
     };
     link.publish(Some(view.clone()), None);
-    select(&mut app, &ctx, 3.2, "Принять в память");
+    select(app, ctx, 3.2, "Принять в память");
     let confirm = link.decision(false).unwrap();
     assert!(matches!(confirm.action, FileAction::Accept));
     assert!(confirm.generation == inspect.generation);
     view.state = FileState::Complete;
-    link.publish(Some(view), Some(remote()));
+    link.publish(Some(view.clone()), Some(remote()));
     assert!(app.take_rdp_attachment(pane).is_none());
-    select(&mut app, &ctx, 3.5, "Забрать в память");
+    select(app, ctx, 3.5, "Забрать в память");
     let collect = link.decision(false).unwrap();
     assert!(matches!(collect.action, FileAction::Collect));
     assert!(app.take_rdp_attachment(pane).is_none());
     link.publish(None, Some(remote()));
-    let out = frame(&mut app, &ctx, 3.6, vec![]);
+    let out = frame(app, ctx, 3.6, vec![]);
     assert!(has_text(&out, "Получено в память"));
     assert!(!has_text(&out, "Выбрать вложение"));
     assert!(!has_text(&out, "Предложить один раз"));
+    f
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn file_clip_chooser_cannot_offer_before_check_read_and_consent() {
+    use ptsr_model::rdp::clipboard::files::FileAction;
+    let ConnectedFiles {
+        mut app,
+        ctx,
+        mut link,
+        _events,
+        _commands,
+        ..
+    } = connected_files();
+    #[cfg(windows)]
+    let root = crate::rdp_delivery::file_clip::drop_fixture();
+    #[cfg(not(windows))]
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("отчёт.bin");
+    std::fs::write(&path, [0, 1, 255]).unwrap();
+    frame(&mut app, &ctx, 2.1, vec![]);
+    select(&mut app, &ctx, 2.4, "Выбрать файл…");
+    frame(&mut app, &ctx, 2.6, vec![]);
+    frame(
+        &mut app,
+        &ctx,
+        2.7,
+        vec![egui::Event::Text(path.display().to_string())],
+    );
+    assert!(link.decision(false).is_none());
+    select(&mut app, &ctx, 3.0, "Проверить файл");
+    for (time, caption) in [(3.2, "Прочитать в память"), (4.5, "Предложить один раз")]
+    {
+        assert!((1..100).any(|n| has_text(
+            &frame(&mut app, &ctx, time + f64::from(n) * 0.01, vec![]),
+            caption
+        )));
+        assert!(link.decision(false).is_none());
+        select(&mut app, &ctx, time + 1.05, caption);
+    }
+    let FileAction::Offer(file) = link.decision(false).unwrap().action else {
+        panic!()
+    };
+    assert_eq!(file.name, "отчёт.bin");
+    assert_eq!(file.bytes, [0, 1, 255]);
+    assert!(link.decision(false).is_none());
+}
+
+#[test]
+fn file_clip_ui_checked_login_selection_confirmation_and_revocation() {
+    let ConnectedFiles {
+        mut app,
+        ctx,
+        pane,
+        mut link,
+        _events,
+        _commands,
+        ..
+    } = receive_file();
     let received = app.take_rdp_attachment(pane).unwrap();
     assert!(received.name == remote().name && received.bytes == remote().bytes);
     assert!(app.take_rdp_attachment(pane).is_none());
@@ -836,4 +971,95 @@ fn resource_loses_consent_on_focus_change_access_change_or_stop() {
     );
     text_access(&tx, pane, true, false, true);
     assert!(app.offer_rdp_sample(pane, ToSession, text()).is_some());
+}
+
+#[test]
+fn file_clip_save_is_explicit_no_overwrite_cancel_and_retry() {
+    let ConnectedFiles {
+        mut app,
+        ctx,
+        pane,
+        mut link,
+        _events,
+        _commands,
+        ..
+    } = receive_file();
+    #[cfg(windows)]
+    let tmp = crate::rdp_delivery::file_clip::drop_fixture();
+    #[cfg(not(windows))]
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("received.bin");
+    assert!(has_text(
+        &frame(&mut app, &ctx, 3.7, vec![]),
+        "Сохранить как…"
+    ));
+    select(&mut app, &ctx, 3.9, "Сохранить как…");
+    let out = frame(&mut app, &ctx, 4.1, vec![]);
+    assert!(has_text(&out, "Сохранить новый файл"));
+    select(&mut app, &ctx, 4.3, "Отмена");
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    select(&mut app, &ctx, 4.6, "Сохранить как…");
+    let type_path = |app: &mut PtsrApp, at: f64, file: &std::path::Path| {
+        let out = frame(app, &ctx, at, vec![]);
+        assert!(has_text(&out, "Сохранить новый файл"));
+        frame(
+            app,
+            &ctx,
+            at + 0.07,
+            vec![egui::Event::Text(file.display().to_string())],
+        );
+    };
+    type_path(&mut app, 4.8, &path);
+    std::fs::write(&path, b"other").unwrap();
+    select(&mut app, &ctx, 5.2, "Сохранить новый файл");
+    assert_eq!(std::fs::read(&path).unwrap(), b"other");
+    assert!(has_text(&frame(&mut app, &ctx, 5.4, vec![]), "Не записано"));
+    select(&mut app, &ctx, 5.7, "Отмена");
+    select(&mut app, &ctx, 6.0, "Сохранить как…");
+    let new_file = tmp.path().join("выбранный.bin");
+    type_path(&mut app, 6.2, &new_file);
+    select(&mut app, &ctx, 6.6, "Сохранить новый файл");
+    assert_eq!(std::fs::read(&new_file).unwrap(), remote().bytes);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+    assert!(app.take_rdp_attachment(pane).is_none());
+    assert!(link.decision(false).is_none());
+}
+#[test]
+fn file_clip_progress_is_pane_scoped_and_changes_after_final_request() {
+    use ptsr_model::rdp::clipboard::files::{FileProgress as P, FileState, Generation};
+    let ConnectedFiles {
+        mut app,
+        ctx,
+        mut link,
+        mut view,
+        _events,
+        _commands,
+        ..
+    } = connected_files();
+    view.state = FileState::Sending;
+    link.publish_progress(Some(view.clone()), None, Some(P::Waiting(135731)));
+    assert!(has_text(
+        &frame(&mut app, &ctx, 2.4, vec![]),
+        "Вставьте файл в удалённой папке"
+    ));
+    link.publish_progress(Some(view.clone()), None, Some(P::Sending(65536, 135731)));
+    assert!(has_text(
+        &frame(&mut app, &ctx, 2.7, vec![]),
+        "65536 / 135731 B"
+    ));
+    view.state = FileState::Idle;
+    view.generation = Generation::default();
+    link.publish_progress(Some(view.clone()), None, Some(P::Served(135731)));
+    assert!(has_text(
+        &frame(&mut app, &ctx, 3.0, vec![]),
+        "Проверьте файл на сервере"
+    ));
+    view.generation = Generation::default();
+    link.publish(Some(view), None);
+    assert!(!has_text(
+        &frame(&mut app, &ctx, 3.3, vec![]),
+        "Проверьте файл на сервере"
+    ));
+    assert!(link.decision(false).is_none());
 }

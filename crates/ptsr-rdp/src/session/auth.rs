@@ -49,10 +49,19 @@ pub fn system_kerberos_available() -> bool {
     package::system_mode_available()
 }
 
+#[cfg(windows)]
+pub use ironrdp_connector::sspi::credssp::windows_card::CardLogin;
+
+pub(super) enum Method {
+    Password(SecretText),
+    #[cfg(windows)]
+    WindowsCard(CardLogin),
+}
+
 pub(super) fn connect(
     tls: Trusted,
     username: &str,
-    secret: SecretText,
+    method: Method,
     resolution: ptsr_model::rdp::Resolution,
     (opts, files): (ptsr_model::rdp::Options, Option<FileLink>),
     device: Option<Rdpdr>,
@@ -61,7 +70,7 @@ pub(super) fn connect(
     let deadline = Instant::now() + AUTH_TIMEOUT;
     if username.is_empty()
         || username.len() > MAX_CREDENTIAL_BYTES
-        || secret.expose().len() > MAX_CREDENTIAL_BYTES
+        || matches!(&method,Method::Password(secret) if tls.card_login || secret.expose().len() > MAX_CREDENTIAL_BYTES)
     {
         return Err(Failure::Provider);
     }
@@ -83,19 +92,35 @@ pub(super) fn connect(
             connector: &mut connector,
             username,
         };
-        authenticate(
-            &mut io,
-            &package::SspiFactory,
-            AuthRequest {
-                mode: opts.nla,
-                host: &tls.host,
-                username,
-                secret,
-                key: tls.public_key,
+        match method {
+            Method::Password(secret) => authenticate(
+                &mut io,
+                &package::SspiFactory,
+                AuthRequest {
+                    mode: opts.nla,
+                    host: &tls.host,
+                    username,
+                    secret,
+                    key: tls.public_key,
+                    deadline,
+                    cancelled: &tls.cancelled,
+                },
+            )?,
+            #[cfg(windows)]
+            Method::WindowsCard(card) => authenticate_card(
+                &mut io,
+                tls.card_login,
+                opts.nla,
                 deadline,
-                cancelled: &tls.cancelled,
-            },
-        )?
+                &tls.cancelled,
+                |attempt| {
+                    if !opts.nla.valid_for(&tls.host, username) {
+                        return Err(Failure::Provider);
+                    }
+                    package::card_provider(attempt, &tls.host, username, tls.public_key, card)
+                },
+            )?,
+        }
     };
     Ok((wire, ready, mechanism))
 }
@@ -151,7 +176,7 @@ fn connector_with_files(
 /// Display Control lives inside DRDYNVC, so the server only offers it when the
 /// client advertises DRDYNVC with that channel registered. Without this the
 /// session still connects, but a resize request has nowhere to go.
-fn dynamic_channels() -> DrdynvcClient {
+pub(super) fn dynamic_channels() -> DrdynvcClient {
     DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_capabilities| Ok(Vec::new())))
 }
@@ -475,6 +500,35 @@ fn authenticate<I: SessionIo>(
     }
     let attempt = package::Attempt::default();
     let provider = factory.open(attempt.clone(), mode, host, username, secret, key);
+    finish_authentication(io, attempt, mode, provider, deadline, cancelled)
+}
+
+#[cfg(any(windows, test))]
+fn authenticate_card<I: SessionIo>(
+    io: &mut I,
+    restricted: bool,
+    mode: ptsr_model::rdp::Nla,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    open: impl FnOnce(package::Attempt) -> Result<Box<dyn package::Provider>, Failure>,
+) -> Result<(crate::Protocol, I::Activated), Failure> {
+    stop_reason(cancelled, deadline)?;
+    if !restricted || mode != ptsr_model::rdp::Nla::SystemKerberosOnly {
+        return Err(Failure::Unconfirmed);
+    }
+    let attempt = package::Attempt::default();
+    let provider = open(attempt.clone());
+    finish_authentication(io, attempt, mode, provider, deadline, cancelled)
+}
+
+fn finish_authentication<I: SessionIo>(
+    io: &mut I,
+    attempt: package::Attempt,
+    mode: ptsr_model::rdp::Nla,
+    provider: Result<Box<dyn package::Provider>, Failure>,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(crate::Protocol, I::Activated), Failure> {
     stop_reason(cancelled, deadline)?;
     let mut provider = provider?;
     let mut evidence = Evidence::default();
@@ -860,6 +914,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn urbdrc_shared_receiver() {
+        use super::super::{PcmSource, SourceState, audin::Audin};
+        use ironrdp_svc::SvcProcessor;
+
+        struct Silent;
+        impl PcmSource for Silent {
+            fn poll(&mut self, _: &mut [i16]) -> SourceState {
+                panic!("no audio during registration")
+            }
+        }
+        let mut dynamic = dynamic_channels();
+        dynamic.attach_dynamic_channel(Audin::new(Box::new(Silent)));
+        let denied = dynamic.process(b"\x10\x07URBDRC\0").unwrap();
+        let denied = denied.last().unwrap().encode_unframed_pdu().unwrap();
+        assert_eq!(denied, [16, 7, 1, 0, 0, 192]);
+        let mut static_channels = ironrdp_svc::StaticChannelSet::new();
+        static_channels.insert(dynamic);
+        let key = static_channels.keys().next().unwrap();
+        static_channels.attach_channel_id_by_key(key, 1004);
+        let mut stage = super::super::ActiveStageBuilder {
+            static_channels,
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 1,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let (usb, control) = super::super::urbdrc::tests::inert_grant();
+        let dynamic = stage.get_svc_processor_mut::<DrdynvcClient>().unwrap();
+        usb.attach(dynamic).unwrap();
+        assert!(dynamic.has_registered_dvc::<DisplayControlClient>());
+        assert!(dynamic.has_registered_dvc::<Audin>());
+        let reply = dynamic.process(b"\x10\x07URBDRC\0").unwrap();
+        let create = reply.last().unwrap().encode_unframed_pdu().unwrap();
+        assert_eq!(create, [16, 7, 0, 0, 0, 0]);
+        let rim = [48, 7, 0, 0, 0, 0, 27, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0];
+        assert!(dynamic.process(&rim).unwrap().is_empty());
+        let mut sent = Vec::new();
+        let mut capture = |bytes: &[u8]| {
+            sent.push(bytes.to_vec());
+            Ok(())
+        };
+        assert!(!usb.pump(&mut stage, &mut capture).unwrap());
+        let dynamic = stage.get_svc_processor_mut::<DrdynvcClient>().unwrap();
+        let version = [
+            48, 7, 2, 0, 0, 64, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(dynamic.process(&version).unwrap().is_empty());
+        control.disconnect();
+        assert!(usb.pump(&mut stage, &mut capture).unwrap());
+        assert_eq!(sent.len(), 2);
+        let expected = [48, 7, 0, 0, 0, 0, 27, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        assert!(sent[0].ends_with(&expected));
+        assert!(sent[1].ends_with(&[64, 7]));
+        let dynamic = stage.get_svc_processor_mut::<DrdynvcClient>().unwrap();
+        assert!(dynamic.has_registered_dvc::<DisplayControlClient>());
+        assert!(dynamic.has_registered_dvc::<Audin>());
+        let rejected = dynamic.process(b"\x10\x08URBDRC\0").unwrap();
+        assert_eq!(
+            rejected[0].encode_unframed_pdu().unwrap(),
+            [16, 8, 1, 0, 0, 192]
+        );
     }
 
     #[test]

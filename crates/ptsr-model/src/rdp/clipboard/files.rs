@@ -19,6 +19,38 @@ impl FilePolicy {
     }
 }
 
+// Preserve the small memory API. Streams are separately authorized and
+// transfer in bounded requests; lengths are not buffer capacities.
+pub const MAX_STREAM: usize = 2 * 1024 * 1024 * 1024;
+pub const MAX_BATCH: usize = 32;
+pub struct StreamSource {
+    pub name: String,
+    pub size: usize,
+    pub input: Box<dyn std::io::Read + Send + Sync>,
+}
+pub type DestinationStream = Box<dyn std::io::Write + Send + Sync>;
+pub type FileList = Vec<(String, usize)>;
+pub fn stream_valid(name: &str, size: usize) -> bool {
+    (1..=MAX_STREAM).contains(&size) && valid(name, 1)
+}
+pub fn checked_list(names: &[(String, usize)]) -> Option<usize> {
+    if !(1..=MAX_BATCH).contains(&names.len()) {
+        return None;
+    }
+    let mut total = 0usize;
+    for (i, (name, size)) in names.iter().enumerate() {
+        if !stream_valid(name, *size)
+            || names[..i]
+                .iter()
+                .any(|(s, _)| s.to_lowercase() == name.to_lowercase())
+        {
+            return None;
+        }
+        total = total.checked_add(*size)?;
+    }
+    (total <= MAX_STREAM).then_some(total)
+}
+
 pub struct MemoryFile {
     pub name: String,
     pub bytes: Vec<u8>,
@@ -56,12 +88,24 @@ impl PartialEq for Generation {
     }
 }
 
+/// Observations made by CLIPRDR, not a remote storage receipt. Never persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileProgress {
+    Waiting(usize),
+    Sending(usize, usize),
+    Receiving(usize, usize),
+    Served(usize),
+    Interrupted,
+}
+
 #[derive(Clone)]
 pub enum FileState {
     Idle,
     Offered,
     Inspecting,
     Confirm { name: String, size: usize },
+    Batch(FileList),
+    Staged { index: usize, size: usize },
     Receiving,
     Sending,
     Complete,
@@ -76,6 +120,12 @@ pub struct FileView {
 
 pub enum FileAction {
     Offer(MemoryFile),
+    Share(Vec<StreamSource>),
+    ReceiveTo {
+        index: usize,
+        sink: DestinationStream,
+    },
+    Saved,
     Inspect,
     Accept,
     Collect,

@@ -31,6 +31,7 @@ pub(crate) struct Desktop {
     pub shrink_only: bool,
     /// Explicit opt-out follows this pane, never the saved profile.
     pub no_drive_or_text: bool,
+    pub joint: bool,
     // An admitted stop also covers automatic retries of this pane. Keep the
     // measured access visible until the worker confirms the stop.
     pub text_stop_requested: bool,
@@ -39,6 +40,7 @@ pub(crate) struct Desktop {
     /// Observer and revocation handle for the one granted peripheral. Present
     /// only on a login the user approved in the peripheral consent dialog.
     pub device: Option<ptsr_model::rdp::peripheral::Control>,
+    pub card: Option<ptsr_model::rdp::card::Control>,
     pub print: Option<PrintJob>,
     print_stage: ptsr_model::rdp::PrintStage,
     print_notice: Option<PrintNotice>,
@@ -139,7 +141,7 @@ impl PrintNotice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrintControl {
     None,
-    Save,
+    Save(bool),
     Choose,
     Revoke,
 }
@@ -258,7 +260,12 @@ impl Desktop {
                 t("байт", "bytes")
             ));
             if clicked(ui, "save", t("Сохранить .prn…", "Save .prn…")) {
-                return PrintControl::Save;
+                return PrintControl::Save(false);
+            }
+            if crate::print::can_export(bytes)
+                && clicked(ui, "export-pdf", t("В PDF…", "Save PDF…"))
+            {
+                return PrintControl::Save(true);
             }
             if clicked(ui, "choose", t("Выбрать принтер…", "Choose printer…")) {
                 return PrintControl::Choose;
@@ -488,8 +495,10 @@ impl Desktop {
             device.finish();
         }
         *self = Self {
+            card: self.card.take().inspect(|c| c.stop()),
             device: self.device.take(),
             no_drive_or_text: self.no_drive_or_text,
+            joint: self.joint,
             print: self.print.take(),
             print_stage: self.print_stage,
             print_notice: self.print_notice,

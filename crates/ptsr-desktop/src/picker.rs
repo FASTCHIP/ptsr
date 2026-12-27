@@ -144,6 +144,26 @@ impl Selection {
         save_as: Option<&str>,
         enabled: bool,
     ) {
+        self.draw(ui, lang, save_as, enabled, false);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn source_ui(&mut self, ui: &mut egui::Ui, lang: Language, focus: bool) {
+        self.draw(ui, lang, None, true, focus);
+    }
+
+    pub(crate) fn destination_ui(&mut self, ui: &mut egui::Ui, lang: Language, focus: bool) {
+        self.draw(ui, lang, Some("received.bin"), true, focus);
+    }
+
+    fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Language,
+        save_as: Option<&str>,
+        enabled: bool,
+        focus: bool,
+    ) {
         let t = |a, b| lang.text(a, b);
         let answer = self.pending.as_mut().and_then(Pending::poll);
         if let Some(result) = answer {
@@ -194,13 +214,15 @@ impl Selection {
         }
         ui.add_enabled_ui(enabled && self.pending.is_none(), |ui| {
             egui::Grid::new("local-file").num_columns(2).show(ui, |ui| {
-                if crate::forms::field(
+                let input = crate::forms::field(
                     ui,
                     t("Абсолютный локальный путь", "Absolute local path"),
                     &mut self.manual,
-                )
-                .changed()
-                {
+                );
+                if focus {
+                    input.request_focus();
+                }
+                if input.changed() {
                     self.native = None;
                 }
             });

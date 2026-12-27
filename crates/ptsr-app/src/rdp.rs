@@ -1,9 +1,17 @@
 //! Own one graphical pane and its transport throughout trust, login and display.
+mod card;
 pub(super) mod clipboard_login;
 mod gateway;
+#[cfg(all(
+    test,
+    debug_assertions,
+    feature = "desktop",
+    any(windows, target_os = "linux")
+))]
+mod usb_test;
 use crate::clipboard::{Bridge, Offered, Peer, System};
 use crate::routing::{Expected, Lane, Op, Reply, SharedStore, cancelled, guard};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 #[cfg(test)]
 use ptsr_model::rdp::display::Layout;
 use ptsr_model::rdp::reconnect::{Decision, Policy};
@@ -571,32 +579,29 @@ impl PendingResize {
             }
             return Ok(());
         }
-        let Some((_, deadline)) = self.target else {
+        let Some((request, deadline)) = self.target else {
             return Ok(());
         };
-        if now >= deadline {
-            self.clear();
-            tell(
-                lane,
-                lane.text(
-                    "Не удалось отправить запрос схемы через Display Control.",
-                    "Could not send the layout request over Display Control.",
-                ),
-            )?;
+        // A reactivation or an earlier in-flight resize may already have
+        // satisfied the viewport. A grid or DPI choice is never discarded.
+        if matches!(request,PendingRequest::Resize(w,h) if desktop.size()==(w,h)) {
+            self.target = None;
             return Ok(());
         }
         match desktop.display_control_ready() {
-            Some(true) => {}
-            Some(false) => return Ok(()),
-            None => {
+            Some(true) if now < deadline => {}
+            Some(false) if now < deadline => return Ok(()),
+            state => {
                 self.clear();
-                tell(
-                    lane,
+                let msg = if state.is_none() {
+                    lane.text("Сервер не согласовал канал Display Control. Доступно локальное масштабирование.","Display Control was not negotiated. Local scaling remains available.")
+                } else {
                     lane.text(
-                        "Не удалось отправить запрос схемы через Display Control.",
-                        "Could not send the layout request over Display Control.",
-                    ),
-                )?;
+                        "Истекло ожидание Display Control. Сохранена прежняя схема экранов.",
+                        "Display Control timed out. The previous layout stays active.",
+                    )
+                };
+                tell(lane, msg)?;
                 return Ok(());
             }
         }
@@ -1095,6 +1100,55 @@ async fn show(
     Ok(screen)
 }
 
+/// Claim and preflight the single lab device away from the async executor.
+#[cfg(any(windows, target_os = "linux"))]
+async fn prepare_usb(
+    lane: &Lane,
+    grant: &mut Option<crate::LoginGrant>,
+) -> Result<Option<ptsr_rdp::session::peripheral::DesktopBinding>> {
+    use crate::LoginGrant::Peripheral;
+    use ptsr_model::rdp::peripheral::Kind;
+    use ptsr_rdp::session::peripheral::DesktopBinding;
+
+    // Generic USB claims still go through the ordinary unsupported/stale checks.
+    let Some(Peripheral {
+        backend,
+        descriptor,
+        permit,
+    }) = grant.take_if(|grant| {
+        matches!(grant, Peripheral { backend, descriptor, .. }
+            if descriptor.kind() == Kind::Usb && backend.usb_catalog().is_some())
+    })
+    else {
+        return Ok(None);
+    };
+    let stop = lane.stop.clone();
+    let binding = task::spawn_blocking(move || {
+        if *stop.borrow() {
+            permit.close();
+        }
+        DesktopBinding::prepare(backend, &descriptor, permit)
+    })
+    .await?
+    .map_err(|reason| anyhow!(reason))?;
+    if *lane.stop.borrow() {
+        bail!("USB cancelled");
+    }
+    Ok(Some(binding))
+}
+
+/// The post-login boundary consumes the prepared grant before any DVC CREATE.
+#[cfg(any(windows, target_os = "linux"))]
+fn install_usb<'a>(
+    binding: Option<ptsr_rdp::session::peripheral::DesktopBinding>,
+    target: impl Into<ptsr_rdp::session::peripheral::InstallTarget<'a>>,
+) -> Result<(), ptsr_model::rdp::peripheral::Refusal> {
+    if let Some(binding) = binding {
+        binding.install(target)?;
+    }
+    Ok(())
+}
+
 /// Validates the backend, the exact descriptor and its one-shot permission
 /// before any socket is opened, then builds the standard RDPDR smart-card
 /// device. Other transports are refused: this build must not invent a channel
@@ -1183,12 +1237,27 @@ impl TargetStore for SavedTarget<'_> {
 
 // None denotes a retryable direct TCP failure only. A selected gateway
 // never enters the direct branch, even on refusal or cancellation.
+#[cfg(test)]
 async fn connect_target<F>(
     lane: &Lane,
     p: &ProfileMeta,
     store: &mut impl TargetStore,
     backend: Arc<dyn gateway::Backend>,
     direct: impl FnOnce(String, u16) -> F,
+) -> Result<Option<(StopSocket, peer::Candidate, String)>>
+where
+    F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
+    connect_with_mode(lane, p, store, backend, direct, false).await
+}
+
+async fn connect_with_mode<F>(
+    lane: &Lane,
+    p: &ProfileMeta,
+    store: &mut impl TargetStore,
+    backend: Arc<dyn gateway::Backend>,
+    direct: impl FnOnce(String, u16) -> F,
+    card_login: bool,
 ) -> Result<Option<(StopSocket, peer::Candidate, String)>>
 where
     F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
@@ -1203,26 +1272,30 @@ where
         move |link, known| {
             use gateway::InspectFault;
             use ptsr_rdp::Error;
-            let candidate =
-                peer::inspect_channel(link, host, known, warn_ip).map_err(|e| match e {
-                    Error::Io(_) => InspectFault::Channel("I/O"),
-                    Error::ServerRefused(code) => InspectFault::TargetRefused(code),
-                    Error::NlaRequired => InspectFault::TargetMode,
-                    Error::CertificateRejected(ref err) => {
-                        InspectFault::Certificate(peer::CertIssue::classify(err))
-                    }
-                    Error::Tls(_) | Error::InvalidPin | Error::UnsupportedKey => {
-                        InspectFault::Target("TLS")
-                    }
-                    _ => InspectFault::Target("RDP"),
-                })?;
+            let candidate = (if card_login {
+                peer::inspect_card_channel(link, host, known)
+            } else {
+                peer::inspect_channel(link, host, known, warn_ip)
+            })
+            .map_err(|e| match e {
+                Error::Io(_) => InspectFault::Channel("I/O"),
+                Error::ServerRefused(code) => InspectFault::TargetRefused(code),
+                Error::NlaRequired => InspectFault::TargetMode,
+                Error::CertificateRejected(ref err) => {
+                    InspectFault::Certificate(peer::CertIssue::classify(err))
+                }
+                Error::Tls(_) | Error::InvalidPin | Error::UnsupportedKey => {
+                    InspectFault::Target("TLS")
+                }
+                _ => InspectFault::Target("RDP"),
+            })?;
             let cert = gateway::TargetCertificate {
                 fingerprint: candidate.fingerprint().to_owned(),
                 name_mismatch: candidate.name_mismatch(),
             };
             Ok((candidate, cert))
         },
-        |store| connect_direct(lane, p, store, direct),
+        |store| connect_direct(lane, p, store, direct, card_login),
     )
     .await
 }
@@ -1257,6 +1330,7 @@ async fn connect_direct<F>(
     p: &ProfileMeta,
     store: &mut impl TargetStore,
     direct: impl FnOnce(String, u16) -> F,
+    card_login: bool,
 ) -> Result<Option<(StopSocket, peer::Candidate, String)>>
 where
     F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
@@ -1282,8 +1356,13 @@ where
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     let socket = StopSocket::Direct(stream.try_clone()?, Arc::default());
-    let inspect =
-        task::spawn_blocking(move || peer::inspect_with_ip_warning(stream, host, known, warn_ip));
+    let inspect = task::spawn_blocking(move || {
+        if card_login {
+            peer::inspect_card_channel(peer::Channel::new(Box::new(stream)), host, known)
+        } else {
+            peer::inspect_with_ip_warning(stream, host, known, warn_ip)
+        }
+    });
     let candidate = bounded(
         lane,
         &socket,
@@ -1306,6 +1385,7 @@ where
                 "Эта версия поддерживает сертификаты RDP с ключом RSA.",
                 "This preview supports RSA RDP certificates."
             ),
+            NlaRequired | ServerRefused(_) if card_login => lane.text("Сервер не согласовал Restricted Admin и NLA. Повтора с паролем нет.", "Restricted Admin and NLA were not negotiated. No password retry."),
             NlaRequired | ServerRefused(_) => lane.text(
                 "Сервер не согласовал поддерживаемый режим NLA (HYBRID).",
                 "The server did not negotiate the supported NLA mode (HYBRID)."
@@ -1343,7 +1423,13 @@ async fn session(
     // A peripheral consent is consumed before any socket or trust prompt: a
     // stale descriptor, revoked permission or backend without a standard
     // transport must fail without touching the network.
+    // Capture before the one-shot device is prepared and removed.
+    let no_resource_requested = grant.as_ref().is_none_or(|g| matches!(g, crate::LoginGrant::Resources(b)
+        if b.files.is_none() && b.print.is_none() && b.card.is_none() && b.audio.is_none() && !b.drive && !b.text));
     let mut grant = grant;
+    let card_login = card::plan(card::requested(grant.as_ref()), &login.profile)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let usb = prepare_usb(lane, &mut grant).await?;
     let mut peripheral = None;
     if matches!(grant, Some(crate::LoginGrant::Peripheral { .. }))
         && let Some(crate::LoginGrant::Peripheral {
@@ -1382,16 +1468,28 @@ async fn session(
     // Refuse a missing resource before opening a socket. Do not retain this
     // drive across prompts: its authority or the resource itself may change.
     prepare_drive(lane, login)?;
-    let profile = login.profile.clone();
-    let connected = connect_target(
+    let mut profile = login.profile.clone();
+    if card_login {
+        profile.rdp_options.nla = Nla::SystemKerberosOnly;
+    }
+    if login.stops.text.load(std::sync::atomic::Ordering::Acquire) {
+        profile.rdp_options.clipboard = Default::default();
+    }
+    let display_only = (profile.rdp_options.rd_gateway.is_some()
+        && no_resource_requested
+        && login.disk.is_none()
+        && !profile.rdp_options.clipboard.advertised())
+    .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let connected = connect_with_mode(
         lane,
         &profile,
         &mut SavedTarget {
             store: &store,
             login,
         },
-        gateway::installed(),
+        gateway::for_attempt(display_only.clone()),
         |host, port| tokio::net::TcpStream::connect((host, port)),
+        card_login,
     )
     .await?;
     let Some((socket, candidate, fp)) = connected else {
@@ -1417,7 +1515,7 @@ async fn session(
         )
         .await
     };
-    let attempt = NlaAttempt::trusted(lane, login.profile.rdp_options.nla, decision)?;
+    let attempt = NlaAttempt::trusted(lane, profile.rdp_options.nla, decision)?;
     let verified = candidate
         .approve(&fp)
         .map_err(|_| anyhow!("RDP certificate approval mismatch"))?
@@ -1427,7 +1525,27 @@ async fn session(
     }
     lane.publish(lane.state(Stage::Authenticating, String::new()))
         .await?;
-    let secret = credential(lane, &store, login, &fp).await?;
+    if let Some(g) = card::requested(grant.as_ref()) {
+        card::plan(Some(g), &login.profile)?;
+    }
+    let identity = if card_login {
+        #[cfg(not(windows))]
+        {
+            return Err(failure(lane, Failure::ProviderUnavailable));
+        }
+        #[cfg(windows)]
+        {
+            trusted(lane, &*guard(&store)?, login, &fp)?;
+            let chosen = card::select(lane, &socket, &profile).await?;
+            trusted(lane, &*guard(&store)?, login, &fp)?;
+            chosen
+        }
+    } else {
+        card::Identity::Standard(credential(lane, &store, login, &fp).await?)
+    };
+    if let Some(g) = card::requested(grant.as_ref()) {
+        card::plan(Some(g), &login.profile)?;
+    }
     let share = prepare_drive(lane, login)?;
     // This is the grant used by prepare_drive after all retry restrictions.
     // Never re-read the profile to describe an already running session.
@@ -1436,7 +1554,9 @@ async fn session(
     let mut p = login.profile.clone();
     // Only the one login that answered the explicit NTLM prompt is authorized.
     // Reconnect starts from the original profile, not from this local copy.
-    if p.rdp_options.nla == Nla::ConfirmNtlm {
+    if card_login {
+        p.rdp_options.nla = Nla::SystemKerberosOnly;
+    } else if p.rdp_options.nla == Nla::ConfirmNtlm {
         p.rdp_options.nla = Nla::Ntlm;
     }
     let stops = login.stops.clone();
@@ -1446,11 +1566,45 @@ async fn session(
     let clipboard = p.rdp_options.clipboard;
     use ptsr_rdp::session::{Audio, Rdpdr};
     let mut files = None;
-    let (device, audio) = if let Some(device) = peripheral {
+    #[cfg(any(windows, target_os = "linux"))]
+    let usb_attempt = usb.is_some();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let usb_attempt = false;
+    let (device, audio) = if usb_attempt {
+        // A DVC-only attempt must not fall through to normal drive or playback.
+        (None, None)
+    } else if let Some(device) = peripheral {
         // A device attempt is isolated from drive, text and audio.
         (Some(device), None)
     } else {
         match grant {
+            Some(crate::LoginGrant::Resources(bundle)) => {
+                let crate::ResourceGrant {
+                    files: link,
+                    print,
+                    audio,
+                    card,
+                    ..
+                } = *bundle;
+                files = link;
+                let device = if let Some(g) = card {
+                    if g.card_login() {
+                        bail!("Incompatible RDP device selection");
+                    }
+                    let device = card::bind(g, &socket)?.context("Missing card grant")?;
+                    Some(
+                        device
+                            .with_resources(share, print)
+                            .context("Invalid device set")?,
+                    )
+                } else if let Some(sink) = print {
+                    Some(Rdpdr::printer_with_drive(sink, share))
+                } else {
+                    share.map(Rdpdr::new)
+                };
+                (device, audio)
+            }
+            Some(crate::LoginGrant::WindowsCard(g)) => (card::bind(g, &socket)?, None),
             Some(crate::LoginGrant::FileClip(link)) => {
                 files = Some(link);
                 (share.map(Rdpdr::new), None)
@@ -1463,6 +1617,16 @@ async fn session(
             Some(crate::LoginGrant::Peripheral { .. }) => {
                 bail!("peripheral consent was not prepared before connect")
             }
+            None if display_only
+                .as_ref()
+                .is_some_and(|g| g.load(std::sync::atomic::Ordering::Acquire)) =>
+            {
+                // No PCM factory, disk, printer, clipboard, smart card or USB.
+                if share.is_some() || clipboard.advertised() {
+                    return Err(gateway::Fault::PolicyUnsupported.into_error(lane));
+                }
+                (None, None)
+            }
             None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
         }
     };
@@ -1474,15 +1638,26 @@ async fn session(
             if *cancel.borrow() {
                 return Err(Failure::Cancelled);
             }
-            Desktop::login_with_file_clip(
-                verified,
-                &user,
-                secret,
-                p.resolution,
-                p.rdp_options,
-                (device, audio),
-                files,
-            )
+            match identity {
+                card::Identity::Standard(secret) => Desktop::login_with_file_clip(
+                    verified,
+                    &user,
+                    secret,
+                    p.resolution,
+                    p.rdp_options,
+                    (device, audio),
+                    files,
+                ),
+                #[cfg(windows)]
+                card::Identity::Windows(card) => Desktop::login_with_card(
+                    verified,
+                    &user,
+                    card,
+                    p.resolution,
+                    p.rdp_options,
+                    device,
+                ),
+            }
         })
     })?;
     let mut desktop = bounded(lane, &socket, login, Duration::from_secs(25))
@@ -1494,6 +1669,8 @@ async fn session(
             )),
             _ => failure(lane, e),
         })?;
+    #[cfg(any(windows, target_os = "linux"))]
+    install_usb(usb, &mut desktop).map_err(|reason| anyhow!(reason))?;
     let layout = desktop.layout();
     let (screen, _active_package) = attempt
         .publish_ready(desktop.mechanism(), |screen| {
@@ -1814,6 +1991,10 @@ pub(crate) async fn run(
 }
 
 trait SessionAttempt {
+    fn retry_allowed(&self) -> bool {
+        true
+    }
+
     fn attempt(
         &mut self,
         lane: &Lane,
@@ -1830,6 +2011,17 @@ struct LiveSession {
 }
 
 impl SessionAttempt for LiveSession {
+    fn retry_allowed(&self) -> bool {
+        !matches!(
+            self.grant,
+            Some(
+                crate::LoginGrant::WindowsCard(_)
+                    | crate::LoginGrant::Peripheral { .. }
+                    | crate::LoginGrant::Resources(_)
+            )
+        )
+    }
+
     async fn attempt(
         &mut self,
         lane: &Lane,
@@ -1857,6 +2049,9 @@ async fn session_loop(
     mut session: impl SessionAttempt,
 ) -> Result<String> {
     let ops = Arc::new(Mutex::new(ops));
+    // Capture once, before the attempt consumes the grant. A retry must not
+    // silently downgrade a card or peripheral connection to a normal one.
+    let retry_allowed = session.retry_allowed();
     let mut policy = Policy::new(ATTEMPTS);
     loop {
         let outcome = session.attempt(lane, login, ops.clone(), &mut policy).await;
@@ -1872,6 +2067,16 @@ async fn session_loop(
                 return Ok(lane.text("Соединение RDP закрыто.", "RDP connection closed."));
             }
             Ok(End::Stop(reason)) | Err(reason) => return Err(reason),
+            Ok(End::Lost(reason)) if !retry_allowed => {
+                return Err(anyhow!(
+                    "{} {}",
+                    reason,
+                    lane.text(
+                        "Одноразовый доступ завершён. Откройте настройки устройства заново.",
+                        "One-shot access ended. Select the device again."
+                    )
+                ));
+            }
             Ok(End::Lost(reason)) => match policy.lost(Instant::now()) {
                 Decision::GiveUp => {
                     return Err(anyhow!(

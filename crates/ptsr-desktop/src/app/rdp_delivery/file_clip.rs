@@ -3,8 +3,10 @@ use super::{Language, PaneId, PtsrApp, Ui};
 use ptsr_model::rdp::clipboard::files::*;
 
 mod bar;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod local;
+#[cfg(any(windows, target_os = "linux"))]
+mod stream;
 pub(crate) use bar::{Consent, Panel};
 
 #[cfg(all(test, windows))]
@@ -94,10 +96,12 @@ impl PtsrApp {
                 }
                 FileState::Confirm { name, size } => {
                     ui.label(format!("{name} · {size} B"));
-                    if clicked(ui, "Принять в память", "Receive in memory") {
+                    if *size <= LIMIT && clicked(ui, "Принять в память", "Receive in memory")
+                    {
                         return Some(FileAction::Accept);
                     }
                 }
+                FileState::Batch(_) | FileState::Staged { .. } => {}
                 FileState::Inspecting | FileState::Receiving | FileState::Sending => {
                     ui.spinner();
                 }

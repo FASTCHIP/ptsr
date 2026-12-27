@@ -17,9 +17,7 @@ pub(crate) fn stock(local: Option<Arc<dyn QueueBackend>>) -> Arc<dyn QueueBacken
 
 type Service = Arc<dyn Fn(String, Option<Cancel>) -> Option<String> + Send + Sync>;
 
-const MAX_TEXT: usize = 32 * 1024;
-const MAX_PAGES: usize = 8;
-const ROWS: usize = 48;
+use super::preview::{MAX_TEXT, layout};
 
 // PrintPage requests one numbered grant at a time. A grant gives the exact
 // UTF-8 byte extent to draw. Closing stdin instead aborts that document.
@@ -130,44 +128,6 @@ fn identity(key: &str) -> Option<QueueInfo> {
         destination: format!("Windows · {port} · {driver}"),
         max_bytes: MAX_TEXT,
     })
-}
-
-fn layout(bytes: &[u8]) -> Option<Vec<&str>> {
-    if bytes.len() > MAX_TEXT {
-        return None;
-    }
-    let bytes = bytes.strip_suffix(&[12]).unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).ok()?;
-    if text.trim().is_empty() {
-        return None;
-    }
-    let mut pages = Vec::new();
-    let mut start = 0;
-    let mut end = 0;
-    for (i, row) in text.split_inclusive('\n').enumerate() {
-        let line = row
-            .strip_suffix("\r\n")
-            .or_else(|| row.strip_suffix('\n'))
-            .unwrap_or(row);
-        let prefix = line.trim_start().to_ascii_uppercase();
-        if i >= MAX_PAGES * ROWS
-            || line.chars().count() > 72
-            || !line
-                .chars()
-                .all(|c| matches!(c, ' '..='~' | 'А'..='я' | 'Ё' | 'ё'))
-            || ["@PJL", "%!", "%PDF-", "^XA", "^XZ"]
-                .iter()
-                .any(|p| prefix.starts_with(p))
-        {
-            return None;
-        }
-        end += row.len();
-        if (i + 1) % ROWS == 0 || end == text.len() {
-            pages.push(&text[start..end]);
-            start = end;
-        }
-    }
-    Some(pages)
 }
 
 struct SystemQueue {

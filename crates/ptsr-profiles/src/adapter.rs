@@ -128,7 +128,7 @@ impl ImportPreview {
     }
 }
 
-fn selected_path(path: &Path) -> Result<()> {
+pub(crate) fn selected_path(path: &Path) -> Result<()> {
     let name = path.file_name().and_then(|s| s.to_str());
     if !path.is_absolute()
         || name.is_none_or(|name| {
@@ -152,7 +152,7 @@ fn selected_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_selected(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_selected(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     selected_path(path)?;
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || crate::storage::reparse(&meta) {

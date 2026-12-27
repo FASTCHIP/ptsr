@@ -7,37 +7,45 @@ pub(crate) struct Consent(Option<ProfileMeta>, FilePolicy);
 
 pub(crate) struct Panel {
     link: FilePanel,
+    destination: Option<Destination>,
     selection: Selection,
     outgoing: Option<MemoryFile>,
     previous: Option<Generation>,
     revision: u64,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     picker: local::Picker,
+    #[cfg(any(windows, target_os = "linux"))]
+    streaming: super::stream::Streaming,
 }
 
 impl From<FilePanel> for Panel {
     fn from(link: FilePanel) -> Self {
         Self {
             link,
+            destination: None,
             selection: Selection::default(),
             outgoing: None,
             previous: None,
             revision: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             picker: local::Picker::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            streaming: Default::default(),
         }
     }
 }
 
 impl Panel {
     pub(crate) fn cancel_local(&mut self) {
+        self.destination = None;
         self.outgoing = None;
         self.selection.clear();
         self.previous = None;
         self.revision += 1;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.picker = local::Picker::default();
+            self.streaming = Default::default();
         }
     }
 
@@ -74,8 +82,8 @@ impl PtsrApp {
         if !view.policy.send || !matches!(view.state, FileState::Idle) {
             return false;
         }
-        #[cfg(windows)]
-        if panel.picker.busy() {
+        #[cfg(any(windows, target_os = "linux"))]
+        if panel.picker.busy() || panel.streaming.busy() {
             return false;
         }
         if panel.outgoing.is_some() || panel.selection.0.is_some() {
@@ -88,7 +96,9 @@ impl PtsrApp {
 
     pub fn take_rdp_attachment(&mut self, pane: PaneId) -> Option<MemoryFile> {
         self.delivery_view(pane)?;
-        self.ws.file_panels.get_mut(&pane)?.link.take()
+        let panel = self.ws.file_panels.get_mut(&pane)?;
+        panel.destination = None;
+        panel.link.take()
     }
 
     pub(crate) fn file_clip_bar(&mut self, ui: &mut Ui, lang: Language) {
@@ -139,19 +149,82 @@ impl PtsrApp {
             if let Some((name, size)) = panel.link.received() {
                 ui.label(lang.text("Получено в память", "Received in memory"));
                 ui.label(format!("{name} · {size} B"));
-                if ui.button(lang.text("Убрать", "Discard")).clicked() {
-                    panel.link.take();
+                let saved = ui
+                    .push_id(("rdp-receive", pane, panel.revision), |ui| {
+                        panel.received_ui(ui, lang)
+                    })
+                    .inner;
+                if saved {
+                    self.ws.notice = lang.text("Файл RDP сохранён.", "RDP file saved.").into();
                 }
                 return;
             }
+            panel.destination = None;
             let Some(view) = panel.link.view() else {
                 panel.cancel_local();
                 ui.label(lang.text("Канал не готов", "Channel not ready"));
                 return;
             };
             panel.sync(&view);
+            let t = |a, b| lang.text(a, b);
+            if let Some(progress) = panel.link.progress(&view.generation) {
+                let label = match progress {
+                    FileProgress::Waiting(size) => format!(
+                        "{} · {size} B",
+                        t(
+                            "Вставьте файл в удалённой папке",
+                            "Paste into a remote folder"
+                        )
+                    ),
+                    FileProgress::Sending(done, total) => format!(
+                        "{}: {done} / {total} B",
+                        t("Отдано каналу", "Served to channel")
+                    ),
+                    FileProgress::Receiving(done, total) => {
+                        format!("{}: {done} / {total} B", t("Принято", "Received"))
+                    }
+                    FileProgress::Served(n) => format!(
+                        "{n} B · {}",
+                        t(
+                            "Все данные запрошены. Проверьте файл на сервере.",
+                            "All bytes requested. Check the remote file."
+                        )
+                    ),
+                    FileProgress::Interrupted => t(
+                        "Обмен прерван или формат не поддерживается. Повторите копирование.",
+                        "Transfer interrupted or unsupported format. Copy again.",
+                    )
+                    .into(),
+                };
+                ui.label(label);
+            } else if matches!(view.state, FileState::Idle) && view.policy.receive {
+                ui.small(t(
+                    "Для приёма скопируйте файлы на сервере (до 32, без папок).",
+                    "To receive, copy up to 32 files on the server (no folders).",
+                ));
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            if ui.is_enabled()
+                && !ui.input(|i| i.focused)
+                && (panel.picker.waiting() || panel.streaming.waiting())
+            {
+                // The system dialog owns focus. No bytes are read by opening it.
+                return;
+            }
             if !ui.is_enabled() || !ui.input(|i| i.focused) {
+                #[cfg(any(windows, target_os = "linux"))]
+                if panel.streaming.has_transfer() {
+                    return;
+                }
                 panel.cancel_local();
+                return;
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            if panel.selection.0.is_none()
+                && panel.outgoing.is_none()
+                && !panel.picker.busy()
+                && panel.streaming.show(ui, lang, &view, &mut panel.link)
+            {
                 return;
             }
             if matches!(view.state, FileState::Idle) && view.policy.send {
@@ -171,7 +244,7 @@ impl PtsrApp {
                     }
                     return;
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 if panel.selection.0.is_none() {
                     let result =
                         ui.push_id((pane, panel.revision), |ui| panel.picker.show(ui, lang));
@@ -194,5 +267,74 @@ impl PtsrApp {
                 }
             }
         });
+    }
+}
+
+#[derive(Default)]
+struct Destination {
+    path: crate::picker::Selection,
+    failed: bool,
+    focus: bool,
+}
+
+impl Panel {
+    fn received_ui(&mut self, ui: &mut Ui, lang: Language) -> bool {
+        let t = |a, b| lang.text(a, b);
+        let Some(dst) = &mut self.destination else {
+            if ui.button(t("Сохранить как…", "Save as…")).clicked() {
+                self.destination = Some(Destination {
+                    focus: true,
+                    ..Default::default()
+                });
+                self.revision += 1;
+            } else if ui.button(t("Убрать", "Discard")).clicked() {
+                self.link.take();
+                self.cancel_local();
+            }
+            return false;
+        };
+        ui.vertical(|ui| {
+            ui.small(t(
+                "Данные с сервера. Выберите новое имя, без перезаписи.",
+                "Remote data. Choose a new name. Existing files are kept.",
+            ));
+            // Never provide a path or extension supplied by the RDP peer to the OS.
+            dst.path
+                .destination_ui(ui, lang, std::mem::take(&mut dst.focus));
+            if dst.failed {
+                crate::forms::warning(
+                    ui,
+                    t(
+                        "Не записано. Проверьте путь или выберите другое имя.",
+                        "Not saved. Check the path or choose another name.",
+                    ),
+                );
+            }
+        });
+        let path = dst.path.path().filter(|p| {
+            p.to_str().and_then(crate::forms::valid_local).as_deref() == Some(p.as_path())
+                && !dst.path.waiting()
+        });
+        if ui.button(t("Отмена", "Cancel")).clicked() {
+            self.destination = None;
+            self.revision += 1;
+        } else if ui
+            .add_enabled(
+                path.is_some(),
+                eframe::egui::Button::new(t("Сохранить новый файл", "Save new file")),
+            )
+            .clicked()
+            && let Some(path) = path
+        {
+            if self
+                .link
+                .export(|bytes| crate::editor::save_new_bounded(&path, bytes, LIMIT).is_ok())
+            {
+                self.cancel_local();
+                return true;
+            }
+            dst.failed = true;
+        }
+        false
     }
 }

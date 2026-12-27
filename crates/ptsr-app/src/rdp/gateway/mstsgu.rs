@@ -9,6 +9,13 @@ use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
+pub(in crate::rdp) fn for_attempt(
+    gate: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Arc<dyn Backend> {
+    scoped_adapter(Iron, gate)
+}
+
+#[cfg(test)]
 pub(in crate::rdp) fn installed() -> Arc<dyn Backend> {
     adapter(Iron)
 }
@@ -92,7 +99,7 @@ impl Provider for Iron {
         let (client, local, proof) =
             GwClient::connect_pinned_with_consent(verified, target, "PTSR", port, consent)
                 .await
-                .map_err(|error| classify(error.kind()))?;
+                .map_err(|error| phase(error.kind(), &error.to_string()))?;
         let policy = client.tunnel_policy().clone();
         let grant = match proof {
             ironrdp_mstsgu::GwSignIn::Http | ironrdp_mstsgu::GwSignIn::Extended => {
@@ -108,6 +115,62 @@ impl Provider for Iron {
     }
 }
 
+// Only allowlisted local stages and numeric status codes reach the UI. Never
+// forward a provider's source chain (HTTP headers, credentials, peer text).
+fn phase(kind: &GwErrorKind, description: &str) -> Fault {
+    let Fault::Channel(fallback) = classify(kind) else {
+        return classify(kind);
+    };
+    // ironrdp-error 0.2.1: Display prefixes the static operation with [..].
+    let ctx = description
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .map(|(op, _)| op);
+    let stage = match ctx.unwrap_or("") {
+        "system gateway Kerberos" => "SSPIKRB",
+        "HTTPRESET" => "HTTPRESET",
+        "HTTPCLOSE" => "HTTPCLOSE",
+        "TLSRECORD" => "TLSRECORD",
+        "HTTPPIPE" => "HTTPPIPE",
+        "HTTPIO" => "HTTPIO",
+        "INREADY" => "INREADY",
+        "OUTREADY" => "OUTREADY",
+        "INEOF" => "INEOF",
+        "OUTEOF" => "OUTEOF",
+        "INPARSE" => "INPARSE",
+        "OUTPARSE" => "OUTPARSE",
+        "INAUTH" => "INAUTH",
+        "OUTAUTH" => "OUTAUTH",
+        "INSTART" => "INSTART",
+        "OUTSTART" => "OUTSTART",
+        "Handshake" => "HELLO",
+        "TunnelDecode" | "Tunnel" => "TUNNEL",
+        "TunnelAuth" => "AUTHORIZE",
+        "ChannelCreate" | "ChannelResp" => "CHANNEL",
+        "extended authentication" | "extended authentication response" => "EXTAUTH",
+        "negotiate initialize security context" => "NEGOTIATE",
+        "ntlm initialize security context" => "NTLM",
+        "create negotiate package" | "acquire negotiate credentials" => "SSPI",
+        "send rdg authentication request" => "HTTPAUTH",
+        "read rdg out seed" | "rdg out data" | "http/1 out handshake" => "OUT",
+        "send rdg in data request" | "rdg in data" | "http/1 in handshake" => "IN",
+        "websocket send" | "websocket read" | "websocket upgrade connection lost" => "WEBSOCKET",
+        "read_packet" | "Stream closed" | "PktHdr" | "decode packet header" => "FRAMING",
+        "drain rdg authentication body" | "drain rdg in authentication body" => "HTTPBODY",
+        _ => match kind {
+            GwErrorKind::HttpStatus(_) => "HTTP",
+            GwErrorKind::GatewayCode(_) => "CONTROL",
+            _ => return Fault::Channel(fallback),
+        },
+    };
+    let code = match kind {
+        GwErrorKind::GatewayCode(n) => Some(*n),
+        GwErrorKind::HttpStatus(n) => Some(u32::from(*n)),
+        _ => None,
+    };
+    Fault::GatewayStep(stage, fallback, code)
+}
+
 pub(super) fn classify(error: &GwErrorKind) -> Fault {
     match error {
         GwErrorKind::InvalidGwTarget => Fault::InvalidRoute,
@@ -120,6 +183,13 @@ pub(super) fn classify(error: &GwErrorKind) -> Fault {
         GwErrorKind::UnsupportedExtendedAuthentication(_) => Fault::UnsupportedAuth,
         GwErrorKind::ConsentDeclined => Fault::ConsentRequired,
         GwErrorKind::GatewayCode(_) => Fault::Channel("MS-TSGU control"),
+        // Stable labels only: native errors may contain arbitrary peer text.
+        GwErrorKind::HttpStatus(_) => Fault::Channel("HTTP"),
+        GwErrorKind::PacketEof => Fault::Channel("MS-TSGU EOF"),
+        GwErrorKind::Encode => Fault::Channel("MS-TSGU encode"),
+        GwErrorKind::Decode => Fault::Channel("MS-TSGU decode"),
+        GwErrorKind::Connect => Fault::Channel("MS-TSGU transport"),
+        GwErrorKind::Custom => Fault::Channel("MS-TSGU provider"),
         _ => Fault::Channel("MS-TSGU"),
     }
 }
@@ -143,10 +213,21 @@ enum Attempt<P: Provider> {
     Spent,
 }
 
-struct Adapter<P: Provider>(Mutex<Attempt<P>>);
+struct Adapter<P: Provider>(
+    Mutex<Attempt<P>>,
+    Option<Arc<std::sync::atomic::AtomicBool>>,
+);
 
+#[cfg(test)]
 pub(super) fn adapter<P: Provider>(provider: P) -> Arc<dyn Backend> {
-    Arc::new(Adapter(Mutex::new(Attempt::Fresh(provider))))
+    scoped_adapter(provider, None)
+}
+
+pub(super) fn scoped_adapter<P: Provider>(
+    provider: P,
+    gate: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Arc<dyn Backend> {
+    Arc::new(Adapter(Mutex::new(Attempt::Fresh(provider)), gate))
 }
 
 impl<P: Provider> Adapter<P> {
@@ -239,8 +320,20 @@ impl<P: Provider> Backend for Adapter<P> {
         }
         // GwClient reports, but does not enforce, these restrictions. Even a
         // present zero value must not be interpreted as permission by default.
+        // MS-TSGU 2.2.5.3.7. Only a caller that can enforce display-only
+        // mode can accept DISABLE_ALL. Do not ignore other policy fields.
         if policy != GwTunnelPolicy::default() {
-            return Err(Fault::PolicyUnsupported);
+            const DISABLE_ALL: u32 = 0x4000_0000;
+            let gate = self
+                .1
+                .as_ref()
+                .filter(|_| {
+                    policy.redirection_flags == Some(DISABLE_ALL)
+                        && policy.idle_timeout_minutes.is_none()
+                        && policy.soh_response.is_none()
+                })
+                .ok_or(Fault::PolicyUnsupported)?;
+            gate.store(true, std::sync::atomic::Ordering::Release);
         }
         if cancel.has_changed().is_err() || *cancel.borrow() {
             return Err(Fault::Cancelled);

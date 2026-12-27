@@ -4,12 +4,16 @@ mod audio_headless;
 #[cfg(test)]
 mod audio_shutdown;
 mod clipboard;
+#[cfg(feature = "desktop")]
+mod d7_provider;
 mod interchange;
 #[cfg(test)]
 mod peripheral_tests;
 mod peripherals;
 #[cfg(feature = "desktop")]
 use peripherals::start_desktop_with_peripherals;
+#[cfg(any(windows, target_os = "linux"))]
+pub use peripherals::start_with_lab_usb;
 use peripherals::{PeripheralSetup, denies_extras, publish_peripheral_offers};
 pub use peripherals::{
     start_desktop_local, start_with_peripheral_backend, start_with_peripheral_backend_policy,
@@ -71,8 +75,18 @@ use ptsr_rdp::session::Audio;
 pub use ptsr_rdp::session::system_audio::Start as AudioStart;
 pub use ptsr_rdp::session::{PcmBlock, PcmSink, PcmSource, PrintSink, ReaderSource, SourceState};
 
+struct ResourceGrant {
+    files: Option<ptsr_model::rdp::clipboard::files::FileLink>,
+    print: Option<Box<dyn PrintSink>>,
+    audio: Option<Audio>,
+    card: Option<ptsr_model::rdp::card::Grant>,
+    drive: bool,
+    text: bool,
+}
 enum LoginGrant {
+    Resources(Box<ResourceGrant>),
     FileClip(ptsr_model::rdp::clipboard::files::FileLink),
+    WindowsCard(ptsr_model::rdp::card::Grant),
     Audio(Audio),
     Printer(Box<dyn PrintSink>),
     Reader(Box<dyn ReaderSource>),
@@ -418,6 +432,77 @@ impl PcmSink for SoundCheck {
     }
 }
 
+fn session_resources(
+    pane: PaneId,
+    target: ProfileMeta,
+    resources: ptsr_model::rdp::SessionResources,
+    backend: Option<AudioStart>,
+) -> std::result::Result<Requested, Box<Event>> {
+    let ptsr_model::rdp::SessionResources {
+        files,
+        print,
+        playback,
+        capture,
+        card,
+        allow_drive,
+        allow_text,
+    } = resources;
+    // One command claims every endpoint. A failed component never silently turns
+    // this into a profile login (which could re-enable stored permissions).
+    if target.protocol != Protocol::Rdp
+        || files.as_ref().is_some_and(|link| !link.policy().enabled())
+        || (allow_text && !target.rdp_options.clipboard.advertised())
+        || card.as_ref().is_some_and(|g| {
+            !g.live()
+                || g.card_login()
+                || g.slot().is_none()
+                || !cfg!(windows)
+                || target.gateway.is_some()
+        })
+    {
+        return Err(Box::new(Event::State {
+            pane,
+            stage: Stage::Failed,
+            message: "Недоступный набор ресурсов / Unavailable resource selection".into(),
+        }));
+    }
+    let audio = if playback.is_some() || capture.is_some() {
+        let cmd = Command::ConnectAudioOnce {
+            pane,
+            target: target.clone(),
+            cols: 0,
+            rows: 0,
+            playback,
+            capture,
+        };
+        let Requested::RdpOnce(_, LoginGrant::Audio(audio)) = system_audio::admit(cmd, backend)?
+        else {
+            unreachable!("audio admission")
+        };
+        Some(audio)
+    } else {
+        None
+    };
+    let print = print.map(|(job, stage)| {
+        Box::new(PrintOnce {
+            job,
+            stage,
+            attempted: false,
+        }) as Box<dyn PrintSink>
+    });
+    Ok(Requested::RdpOnce(
+        target,
+        LoginGrant::Resources(Box::new(ResourceGrant {
+            files,
+            print,
+            audio,
+            card,
+            drive: allow_drive,
+            text: allow_text,
+        })),
+    ))
+}
+
 enum Requested {
     RdpOnce(ProfileMeta, LoginGrant),
     RdpRestricted(ProfileMeta),
@@ -614,6 +699,7 @@ fn drive_with_peripherals(
     peripherals: &PeripheralSetup,
 ) -> Result<()> {
     let mut prepared = None;
+    let mut discovery = None;
     loop {
         let (next, binding) = commands.recv_framed();
         let prior = prepared.take();
@@ -653,7 +739,18 @@ fn drive_with_peripherals(
                         let request = rdp::clipboard_login::bind(prior, pane, target);
                         app.opening(&dispatch, pane, request, cols, rows)
                     }
-                    other => app.command_at(&dispatch, other, binding, peripherals),
+                    Command::SetUsbDiscovery { enabled } => peripherals::set_usb_discovery(
+                        &app.bus,
+                        peripherals,
+                        &mut discovery,
+                        enabled,
+                    ),
+                    other => app.command_at(
+                        &dispatch,
+                        other,
+                        binding,
+                        discovery.as_ref().unwrap_or(peripherals),
+                    ),
                 };
                 if let Some(pane) = opening
                     && !app.panes.contains_key(&pane)
@@ -868,13 +965,17 @@ impl Controller {
         // transport and must also exclude any one-shot device from setup.
         let grant = if restricted { None } else { explicit.or(grant) };
         let deny_extras = denies_extras(restricted, grant.as_ref());
+        let (stop_drive, stop_text, stop_print) = match &grant {
+            Some(LoginGrant::Resources(plan)) => (!plan.drive, !plan.text, plan.print.is_none()),
+            _ => (deny_extras, deny_extras, deny_extras),
+        };
         let stops = Arc::new(rdp::Stops {
             display: dispatch.display(id, graphical),
             #[cfg(test)]
             probe: dispatch.display_probe.clone(),
-            drive: AtomicBool::new(deny_extras),
-            text: AtomicBool::new(deny_extras),
-            printer: AtomicBool::new(deny_extras),
+            drive: AtomicBool::new(stop_drive),
+            text: AtomicBool::new(stop_text),
+            printer: AtomicBool::new(stop_print),
         });
         let worker_stops = stops.clone();
         let task = dispatch.runtime.spawn(async move {
@@ -1062,6 +1163,31 @@ impl Controller {
                 }
                 self.bus.send(forward_reply(&self.forwards))
             }
+            Command::CheckLocalProtection | Command::BackupLocalProfile(_) => {
+                let store = guard(&self.store)?;
+                let language = store.snapshot().settings.language;
+                let msg = match c {
+                    Command::BackupLocalProfile(ref path) => {
+                        if store.backup_profile(path).is_ok() {
+                            language.text(
+                                "Копия профиля создана и проверена.",
+                                "Profile backup created and checked.",
+                            )
+                        } else {
+                            language.text("Копия не подтверждена. Проверьте путь, доступ к хранилищу и новое имя .ptsrbak.","Backup not verified. Check the vault, folder and new .ptsrbak name.")
+                        }
+                    }
+                    _ => {
+                        if store.check_profile_protection().is_ok() {
+                            language.text("Проверка пройдена: хранилище защитило и открыло пробную запись. Документы доступны.","The vault protected and opened a probe. Profile documents are available.")
+                        } else {
+                            language.text("Сбой пробы хранилища или проверки документов. Изменения не внесены в профиль.","Vault or document check failed. The profile was not changed.")
+                        }
+                    }
+                };
+                drop(store);
+                self.bus.send(Event::Notice(msg.into()))
+            }
             Command::ReadSecurityOverview { request } => {
                 let overview = guard(&self.store)?.security_overview().ok();
                 self.bus.send(Event::SecurityOverview { request, overview })
@@ -1198,6 +1324,7 @@ impl Controller {
                 cols,
                 rows,
             } => self.opening(rt, pane, Requested::RdpRestricted(target), cols, rows),
+            Command::SetUsbDiscovery { .. } => bail!("USB discovery requires a desktop controller"),
             Command::QueryPeripheralOffers { request } => {
                 publish_peripheral_offers(&self.bus, peripherals, Some(request))
             }
@@ -1222,6 +1349,20 @@ impl Controller {
                 };
                 self.open_claimed(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
             }
+            Command::ConnectResources {
+                pane,
+                target,
+                cols,
+                rows,
+                resources,
+            } => {
+                let request =
+                    session_resources(pane, target, *resources, self.rdp_setup.audio.clone());
+                match request {
+                    Ok(request) => self.opening(rt, pane, request, cols, rows),
+                    Err(event) => self.bus.send(*event),
+                }
+            }
             Command::ConnectPrintOnce {
                 pane,
                 target,
@@ -1236,6 +1377,16 @@ impl Controller {
                     stage,
                 }));
                 self.opening(rt, pane, Requested::RdpOnce(target, grant), cols, rows)
+            }
+            Command::ConnectWindowsCard {
+                pane,
+                target,
+                cols,
+                rows,
+                grant,
+            } => {
+                let requested = Requested::RdpOnce(target, LoginGrant::WindowsCard(grant));
+                self.opening(rt, pane, requested, cols, rows)
             }
             Command::ConnectReaderOnce {
                 pane,

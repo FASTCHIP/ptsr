@@ -52,7 +52,7 @@ impl Shelf {
     pub(super) fn metadata(&self) -> Vec<MacroMeta> {
         self.book.items.iter().map(|r| r.meta.clone()).collect()
     }
-    fn unchanged(&self, root: &Path) -> Result<()> {
+    pub(super) fn unchanged(&self, root: &Path) -> Result<()> {
         if storage::read_raw(&root.join(FILE))? != self.raw {
             return Err(Error::ChangedOnDisk);
         }

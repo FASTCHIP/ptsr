@@ -8,9 +8,11 @@ use std::{
     sync::mpsc,
     thread,
 };
-const USAGE: &str = "PTSR\n  ptsr [--profile-dir <absolute local directory>]\n  ptsr --recover-draft <absolute protected draft file> <new absolute plaintext file>\n  ptsr --list-drafts <absolute profile directory>\n  ptsr --delete-draft <absolute draft file> --confirm\n  ptsr --list-rdp-pins <absolute profile directory> [--full]\n  ptsr --forget-rdp-pin <absolute profile directory> <host> <port> <SHA256:hex> --confirm\n  ptsr --set-rdp-share <absolute profile directory> <profile id> <absolute folder>\n  ptsr --clear-rdp-share <absolute profile directory> <profile id> --confirm\n  ptsr --diagnostics <absolute profile directory>\n  ptsr --version | --help\n";
+const USAGE: &str = "PTSR\n  ptsr [--profile-dir <absolute local directory>]\n  ptsr --recover-draft <absolute protected draft file> <new absolute plaintext file>\n  ptsr --list-drafts <absolute profile directory>\n  ptsr --delete-draft <absolute draft file> --confirm\n  ptsr --list-rdp-pins <absolute profile directory> [--full]\n  ptsr --forget-rdp-pin <absolute profile directory> <host> <port> <SHA256:hex> --confirm\n  ptsr --set-rdp-share <absolute profile directory> <profile id> <absolute folder>\n  ptsr --clear-rdp-share <absolute profile directory> <profile id> --confirm\n  ptsr --diagnostics <absolute profile directory>\n  ptsr --backup-profile <profile directory> <new .ptsrbak> --confirm\n  ptsr --restore-profile <.ptsrbak> <existing parent directory> --confirm\n  ptsr --version | --help\n";
 enum Action {
     Run(PathBuf),
+    Backup(PathBuf, PathBuf),
+    Restore(PathBuf, PathBuf),
     Recover(PathBuf, PathBuf),
     List(PathBuf),
     Delete(PathBuf),
@@ -157,6 +159,18 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> {
             let p = PathBuf::from(p);
             validate_local_absolute(&p, "profile directory")?;
             Ok(Action::ListPins { dir: p, full: true })
+        }
+        [a, s, d, confirm]
+            if (a == "--backup-profile" || a == "--restore-profile") && confirm == "--confirm" =>
+        {
+            let (s, d) = (PathBuf::from(s), PathBuf::from(d));
+            validate_local_absolute(&s, "source")?;
+            validate_local_absolute(&d, "destination")?;
+            Ok(if a == "--backup-profile" {
+                Action::Backup(s, d)
+            } else {
+                Action::Restore(s, d)
+            })
         }
         // --recover-draft <src> <dst>
         [a, s, d] if a == "--recover-draft" => {
@@ -418,26 +432,42 @@ fn desktop_audio_factory() -> Option<fn() -> AudioDevices> {
     {
         Some(crate::system_audio::native::discover)
     }
-    #[cfg(not(all(windows, feature = "system-audio")))]
+    #[cfg(target_os = "linux")]
+    {
+        Some(crate::system_audio::pipewire::discover)
+    }
+    #[cfg(not(any(target_os = "linux", all(windows, feature = "system-audio"))))]
     {
         None
     }
 }
 
 pub fn desktop_entry(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    desktop_with_factory(args, desktop_audio_factory())
+    desktop_with_factory(
+        args,
+        None::<fn() -> AudioDevices>,
+        desktop_audio_factory(),
+        crate::d7_provider::readers::builtin(),
+    )
 }
 
 pub fn desktop_entry_with_audio_devices(
     args: impl IntoIterator<Item = OsString>,
     devices: AudioDevices,
 ) -> ExitCode {
-    desktop_with_factory(args, Some(move || devices))
+    desktop_with_factory(
+        args,
+        Some(move || devices),
+        None,
+        crate::d7_provider::readers::builtin(),
+    )
 }
 
 fn desktop_with_factory(
     args: impl IntoIterator<Item = OsString>,
     factory: Option<impl FnOnce() -> AudioDevices + Send + 'static>,
+    refresh: Option<fn() -> AudioDevices>,
+    provider: impl ptsr_desktop::ProviderPanel + 'static,
 ) -> ExitCode {
     let action = match parse(args) {
         Ok(a) => a,
@@ -447,6 +477,31 @@ fn desktop_with_factory(
         }
     };
     match action {
+        Action::Backup(src, dst) => match ptsr_profiles::Store::backup_existing_profile(&src, &dst)
+        {
+            Ok(()) => {
+                println!("Protected profile backup created");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("Backup failed. Check source, vault, and new .ptsrbak destination.");
+                ExitCode::FAILURE
+            }
+        },
+        Action::Restore(src, parent) => {
+            match ptsr_profiles::Store::restore_profile(&src, &parent) {
+                Ok(path) => {
+                    println!("{}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(_) => {
+                    eprintln!(
+                        "Restore failed. Check archive, local vault and destination directory."
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Action::Recover(src, dst) => match ptsr_profiles::Store::recover_editor_copy(&src, &dst) {
             Ok(()) => ExitCode::SUCCESS,
             Err(ptsr_profiles::Error::CredentialLocked) => {
@@ -532,7 +587,13 @@ fn desktop_with_factory(
             ExitCode::SUCCESS
         }
         Action::Run(path) => {
-            let (discovery, adapter) = factory.map(AudioDevices::deferred).unzip();
+            let (discovery, adapter, refresh) = if let Some(reload) = refresh {
+                let (initial, adapter, scan) = AudioDevices::refreshable(reload);
+                (Some(initial), Some(adapter), Some(scan))
+            } else {
+                let (initial, adapter) = factory.map(AudioDevices::deferred).unzip();
+                (initial, adapter, None)
+            };
             let (tx, rx, backend) = match secure_dir(&path)
                 .and_then(|_| start_desktop_with_peripherals(&path, adapter))
             {
@@ -544,12 +605,13 @@ fn desktop_with_factory(
                     return ExitCode::FAILURE;
                 }
             };
-            let view = ptsr_desktop::run_with_queues(
+            let view = ptsr_desktop::run_with_refreshable_services(
                 tx,
                 rx,
                 Some(path.join("journals")),
-                discovery,
+                (discovery, refresh),
                 Some(path.join("print-queues")),
+                Some(Box::new(provider)),
             );
             let result = backend.join();
             if let Err(err) = view {
@@ -573,7 +635,10 @@ mod tests {
         let factory: Option<fn() -> AudioDevices> = desktop_audio_factory();
         assert_eq!(
             factory.is_some(),
-            cfg!(all(windows, feature = "system-audio"))
+            cfg!(any(
+                target_os = "linux",
+                all(windows, feature = "system-audio")
+            ))
         );
     }
 

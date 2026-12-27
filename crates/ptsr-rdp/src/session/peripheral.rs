@@ -24,6 +24,16 @@ use std::sync::Arc;
 /// a backend with a device but no standard RDP transport must answer
 /// `NoTransport`, never `Available`.
 pub trait PeripheralBackend: Send + Sync {
+    /// Embedders do not grant the local desktop permission to probe the host.
+    fn allows_usb_discovery(&self) -> bool {
+        false
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn usb_catalog(&self) -> Option<&super::urbdrc::UsbCatalog> {
+        None
+    }
+
     /// Explicit opt-in to Link::SmartCard, not a synthetic exchange.
     fn supports_scard(&self) -> bool {
         false
@@ -46,32 +56,131 @@ pub trait PeripheralBackend: Send + Sync {
 /// policy. Unsupported kinds stay visible with a reason but carry no offered
 /// descriptors.
 pub fn negotiate(backend: Option<&dyn PeripheralBackend>, policy: &PeripheralPolicy) -> Offers {
-    let offers = provider_offers(backend, policy).for_desktop();
-    if offers.support(Kind::SmartCard).is_available()
-        && !backend.is_some_and(PeripheralBackend::supports_scard)
-    {
-        let mut availability = offers.availability();
-        availability.set(Kind::SmartCard, Support::NoTransport);
-        return Offers::new(availability, Catalog::default());
-    }
+    let offers = provider_offers(backend, policy);
     // Enumeration may be cached; a provider can know about removal sooner.
     let Some(backend) = backend else {
         return offers;
     };
+    let mut availability = offers.availability();
+    if offers.support(Kind::SmartCard).is_available() && !backend.supports_scard() {
+        availability.set(Kind::SmartCard, Support::NoTransport);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    let usb = backend.usb_catalog();
     let live: Vec<_> = offers
         .catalog()
         .devices()
         .iter()
-        .filter(|d| backend.present(d))
+        .filter(|d| {
+            #[cfg(any(windows, target_os = "linux"))]
+            if d.kind() == Kind::Usb {
+                return usb.is_some_and(|catalog| catalog.present(d));
+            }
+            backend.present(d)
+        })
         .cloned()
         .collect();
-    if live.len() == offers.catalog().devices().len() {
-        return offers;
+    let live = Offers::new(availability, Catalog::new(offers.catalog().kinds(), live));
+    #[cfg(any(windows, target_os = "linux"))]
+    let live = if backend.allows_usb_discovery() && !policy.blocked(Kind::Usb) {
+        live.with_usb_discovery(usb.is_some())
+    } else {
+        live
+    };
+    #[cfg(any(windows, target_os = "linux"))]
+    if usb.is_some_and(|catalog| catalog.support(Kind::Usb).is_available()) {
+        return live.for_ep0_transport();
     }
-    Offers::new(
-        offers.availability(),
-        Catalog::new(offers.catalog().kinds(), live),
-    )
+    live.for_desktop()
+}
+
+/// A peripheral attempt is isolated even when there is no static RDPDR device.
+/// Take the static channel before login; consume the remainder before pumping.
+pub struct DesktopBinding {
+    reader: Option<super::Rdpdr>,
+    #[cfg(any(windows, target_os = "linux"))]
+    usb: Option<super::urbdrc::UsbDvc>,
+}
+
+/// Closed set: an active desktop, or the isolated, inert cross-crate receiver.
+pub enum InstallTarget<'a> {
+    Desktop(&'a mut super::Desktop),
+    #[cfg(all(debug_assertions, any(windows, target_os = "linux")))]
+    Probe(&'a mut super::urbdrc::probe::Receiver),
+}
+
+impl<'a> From<&'a mut super::Desktop> for InstallTarget<'a> {
+    fn from(desktop: &'a mut super::Desktop) -> Self {
+        Self::Desktop(desktop)
+    }
+}
+
+impl DesktopBinding {
+    pub fn prepare(
+        backend: Arc<dyn PeripheralBackend>,
+        descriptor: &Descriptor,
+        permit: Permit,
+    ) -> Result<Self, Refusal> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if descriptor.kind() == Kind::Usb {
+            return Ok(Self {
+                reader: None,
+                usb: Some(bind_usb(backend.as_ref(), descriptor, permit)?),
+            });
+        }
+        let (descriptor, permit, source) =
+            bind_desktop(backend, descriptor, permit)?.into_smart_card()?;
+        Ok(Self {
+            reader: Some(super::Rdpdr::smartcard(descriptor, permit, source)),
+            #[cfg(any(windows, target_os = "linux"))]
+            usb: None,
+        })
+    }
+
+    pub fn take_rdpdr(&mut self) -> Option<super::Rdpdr> {
+        self.reader.take()
+    }
+
+    pub fn install<'a>(self, desktop: impl Into<InstallTarget<'a>>) -> Result<(), Refusal> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(usb) = self.usb {
+            return match desktop.into() {
+                InstallTarget::Desktop(desktop) => desktop.attach_usb(usb),
+                #[cfg(debug_assertions)]
+                InstallTarget::Probe(receiver) => receiver.stage.attach_usb(usb),
+            };
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = desktop;
+        if self.reader.is_some() {
+            return Err(Refusal::Mismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Separate from RDPDR: keep the original permit inside the DVC for its full life.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn bind_usb(
+    backend: &dyn PeripheralBackend,
+    descriptor: &Descriptor,
+    permit: Permit,
+) -> Result<super::urbdrc::UsbDvc, Refusal> {
+    let support = backend.support(Kind::Usb);
+    let reason = if descriptor.kind() != Kind::Usb || permit.descriptor() != descriptor {
+        Refusal::Mismatch
+    } else if !support.is_available() {
+        support.missing_refusal()
+    } else if let Some(catalog) = backend.usb_catalog() {
+        if backend.present(descriptor) && backend.catalog().contains(descriptor) {
+            return catalog.prepare(descriptor, permit);
+        }
+        Refusal::Unavailable
+    } else {
+        Refusal::Unsupported
+    };
+    permit.deny_with(reason);
+    Err(reason)
 }
 
 fn provider_offers(backend: Option<&dyn PeripheralBackend>, policy: &PeripheralPolicy) -> Offers {

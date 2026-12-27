@@ -1,8 +1,9 @@
 diff --git a/src/gateway_policy.rs b/src/gateway_policy.rs
 new file mode 100644
+index 0000000000000000000000000000000000000000..ebef2becfb2687cd39450e1061ef64a8165498de
 --- /dev/null
 +++ b/src/gateway_policy.rs
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,134 @@
 +//! Strict one-attempt gateway transport. No failure-only validation callback.
 +use core::net::SocketAddr;
 +
@@ -116,6 +117,7 @@ new file mode 100644
 +            verified.local,
 +            &verified.gateway.host,
 +            &target,
++            false, // Paired RDG HTTP, independently verified TLS on both legs.
 +            || async { verified.policy.open_leg(&verified.gateway).await.map(|leg| leg.0) },
 +        )
 +        .await?;
@@ -136,11 +138,63 @@ new file mode 100644
 +    Http,
 +    Extended,
 +}
+\ No newline at end of file
+diff --git a/src/http_auth.rs b/src/http_auth.rs
+index 3a68ea7e72c879f22f5c8d6126b2f370e1255327..095430e57256ce03242d32c94c7ddc15e6b19136 100644
+--- a/src/http_auth.rs
++++ b/src/http_auth.rs
+@@ -29,6 +29,8 @@ pub enum AuthStep {
+ // SSPI state objects are large value types; boxing would add an indirection per call.
+ #[expect(clippy::large_enum_variant, reason = "SSPI state objects are large value types")]
+ enum AuthBackend {
++    #[cfg(windows)]
++    Windows(sspi::credssp::HttpKerberos),
+     Ntlm {
+         ntlm: Ntlm,
+         credentials_handle: Option<AuthIdentityBuffers>,
+@@ -433,7 +435,28 @@ impl GatewayHttpAuth {
+         self.complete
+     }
+ 
++    #[cfg(windows)]
++    pub(crate) fn for_windows_upn(user:&str, pass:&str, spn:String, headers:&[&str]) -> Result<(Option<Self>,AuthStep), Error> {
++        if !iter_auth_challenges(headers.iter().copied()).any(|h| split_auth_challenge(h,"Negotiate")==Some("")) {
++            return Err(Error::new("Kerberos required",GwErrorKind::SignInUnconfirmed));
++        }
++        let session = sspi::credssp::HttpKerberos::new(user,pass,&spn)
++            .map_err(|e| Error::custom("system gateway Kerberos",e))?;
++        let mut auth=Self { backend:AuthBackend::Windows(session), scheme:"Negotiate",target_name:Some(spn),complete:false,allow_basic_fallback:false };
++        let token=auth.initialize(None)?;
++        let header=auth.format_authorization(&token);
++        Ok((Some(auth),AuthStep::Continue(header)))
++    }
++
+     fn initialize(&mut self, input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
++        #[cfg(windows)]
++        if let AuthBackend::Windows(ref mut session) = self.backend {
++            let (out, complete) = session.step(&mut input.unwrap_or_default().to_vec())
++                .map_err(|e| Error::custom("system gateway Kerberos", e))?;
++            self.complete = complete;
++            return Ok(out);
++        }
++
+         let mut input_token = [SecurityBuffer::new(
+             input.map(<[u8]>::to_vec).unwrap_or_default(),
+             BufferType::Token,
+@@ -441,6 +464,8 @@ impl GatewayHttpAuth {
+         let mut output_token = [SecurityBuffer::new(Vec::with_capacity(1024), BufferType::Token)];
+ 
+         let status = match &mut self.backend {
++            #[cfg(windows)]
++            AuthBackend::Windows(_) => unreachable!("handled above"),
+             AuthBackend::Ntlm {
+                 ntlm,
+                 credentials_handle,
 diff --git a/src/lib.rs b/src/lib.rs
+index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a77b32297 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -15,8 +15,12 @@
- #[doc(hidden)]
+@@ -16,6 +16,10 @@ mod macros;
  pub mod http_auth;
  #[cfg(test)]
  mod mock_rpch;
@@ -151,9 +205,7 @@ diff --git a/src/lib.rs b/src/lib.rs
  mod packet_io;
  mod proto;
  #[doc(hidden)]
- pub mod rpc;
-@@ -196,8 +200,10 @@
-     PacketEof,
+@@ -197,6 +201,8 @@ pub enum GwErrorKind {
      UnsupportedFeature,
      UnsupportedExtendedAuthentication(GwExtendedAuthentication),
      ConsentDeclined,
@@ -162,9 +214,7 @@ diff --git a/src/lib.rs b/src/lib.rs
      Custom,
      Encode,
      Decode,
- }
-@@ -234,8 +240,10 @@
-             GwErrorKind::UnsupportedExtendedAuthentication(method) => {
+@@ -235,6 +241,8 @@ impl Display for GwErrorKind {
                  return write!(f, "unsupported extended authentication method {method:?}");
              }
              GwErrorKind::ConsentDeclined => "gateway consent declined",
@@ -173,9 +223,7 @@ diff --git a/src/lib.rs b/src/lib.rs
              GwErrorKind::Custom => "custom",
              GwErrorKind::Encode => "encode",
              GwErrorKind::Decode => "decode",
-         };
-@@ -427,9 +435,13 @@
-             target.clone(),
+@@ -428,7 +436,11 @@ impl GwClient {
              client_name,
              server_port,
              transport,
@@ -188,9 +236,7 @@ diff --git a/src/lib.rs b/src/lib.rs
              consent_callback,
          )
          .await
-         .map(|x| (x, client_addr))
-@@ -447,14 +459,14 @@
-             target,
+@@ -448,12 +460,12 @@ impl GwClient {
              client_name,
              server_port,
              transport,
@@ -205,9 +251,7 @@ diff --git a/src/lib.rs b/src/lib.rs
              consent_callback,
          )
          .await
-     }
-@@ -463,9 +475,9 @@
-         target: GwConnectTarget,
+@@ -464,7 +476,7 @@ impl GwClient {
          client_name: &str,
          server_port: u16,
          transport: GatewayTransport,
@@ -216,9 +260,7 @@ diff --git a/src/lib.rs b/src/lib.rs
          consent_callback: Option<&mut GwConsentCallback<'_>>,
      ) -> Result<GwClient, Error> {
          let mut gw = GwConn {
-             client_name: client_name.to_owned(),
-@@ -479,9 +491,9 @@
-             ConsentFallback::Reject
+@@ -480,7 +492,7 @@ impl GwClient {
          } else {
              ConsentFallback::Accept
          };
@@ -227,9 +269,18 @@ diff --git a/src/lib.rs b/src/lib.rs
          let policy = gw.tunnel_auth().await?;
          gw.channel().await?;
  
-         let (in_tx, in_rx) = tokio::sync::mpsc::channel(4);
-@@ -545,8 +557,11 @@
-                                 let msg = ServiceMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
+@@ -528,7 +540,9 @@ impl GwClient {
+                         let hdr = PktHdr::decode(&mut cur).map_err(|e| custom_err!("Header Decode", e))?;
+ 
+                         let header_length = usize::try_from(hdr.length).map_err(|_| Error::new("PktHdr too big", GwErrorKind::Decode))?;
+-                        assert!(cur.len() >= header_length - hdr.size());
++                        if header_length.checked_sub(hdr.size()) != Some(cur.len()) {
++                            return Err(Error::new("read_packet", GwErrorKind::Decode));
++                        }
+                         match hdr.ty {
+                             PktTy::Keepalive => {
+                                 continue;
+@@ -546,6 +560,9 @@ impl GwClient {
                                  warn!("RD Gateway service message: {}", msg.message);
                              },
                              PktTy::ReauthMessage => {
@@ -239,12 +290,82 @@ diff --git a/src/lib.rs b/src/lib.rs
                                  let msg = ReauthMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
                                  if reauthentication.is_some() {
                                      return Err(Error::new("gateway reauthentication already pending", GwErrorKind::Connect));
-                                 }
+@@ -670,7 +687,7 @@ impl GwConn {
+ 
+         let header_length =
+             usize::try_from(hdr.length).map_err(|_| Error::new("PktHdr too big", GwErrorKind::Decode))?;
+-        if cur.len() != header_length - hdr.size() {
++        if header_length.checked_sub(hdr.size()) != Some(cur.len()) {
+             return Err(Error::new("read_packet", GwErrorKind::PacketEof));
+         }
+ 
+@@ -791,14 +808,14 @@ impl GwConn {
+         };
+         self.send_packet(&req).await?;
+ 
+-        let (_hdr, bytes) = self.read_packet().await?;
++        let (hdr, bytes) = self.read_packet().await?;
++        if hdr.ty != PktTy::TunnelResp { return Err(Error::new("TunnelDecode", GwErrorKind::Decode)); }
+         let mut cur = ReadCursor::new(&bytes);
+-
+         let resp = TunnelRespPkt::decode(&mut cur).map_err(|_| Error::new("TunnelDecode", GwErrorKind::Decode))?;
+         if resp.status_code != 0 {
+             return Err(Error::new("Tunnel", GwErrorKind::GatewayCode(resp.status_code)));
+         }
+-        assert!(cur.eof());
++        if !cur.eof() { return Err(Error::new("TunnelDecode", GwErrorKind::Decode)); }
+         evaluate_consent_message(&resp.consent_msg, consent_callback, default_consent)?;
+         Ok(())
+     }
+@@ -810,7 +827,8 @@ impl GwConn {
+         };
+         self.send_packet(&req).await?;
+ 
+-        let (_hdr, bytes) = self.read_packet().await?;
++        let (hdr, bytes) = self.read_packet().await?;
++        if hdr.ty != PktTy::TunnelAuthResponse { return Err(Error::new("TunnelAuth", GwErrorKind::Decode)); }
+         let mut cur = ReadCursor::new(&bytes);
+         let resp: TunnelAuthRespPkt =
+             TunnelAuthRespPkt::decode(&mut cur).map_err(|_| Error::new("TunnelAuth", GwErrorKind::Decode))?;
+@@ -834,14 +852,14 @@ impl GwConn {
+         self.send_packet(&req).await?;
+ 
+         let (hdr, bytes) = self.read_packet().await?;
+-        assert!(hdr.ty == PktTy::ChannelResp);
++        if hdr.ty != PktTy::ChannelResp { return Err(Error::new("ChannelResp", GwErrorKind::Decode)); }
+         let mut cur: ReadCursor<'_> = ReadCursor::new(&bytes);
+         let resp: ChannelResp =
+             ChannelResp::decode(&mut cur).map_err(|_| Error::new("ChannelResp", GwErrorKind::Decode))?;
+         if resp.error_code() != 0 {
+             return Err(Error::new("ChannelCreate", GwErrorKind::GatewayCode(resp.error_code())));
+         }
+-        assert!(cur.eof());
++        if !cur.eof() { return Err(Error::new("ChannelResp", GwErrorKind::Decode)); }
+         Ok(resp)
+     }
+ }
 diff --git a/src/packet_io.rs b/src/packet_io.rs
+index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a496855a3b 100644
 --- a/src/packet_io.rs
 +++ b/src/packet_io.rs
-@@ -861,9 +861,9 @@
-         None => GatewayTlsUpgrade::CertificateValidation(certificate_validation),
+@@ -141,6 +141,7 @@ struct RdgRequestContext<'a> {
+     connection_id: &'a str,
+     target: &'a GwConnectTarget,
+     websocket_upgrade: bool,
++    require_system: bool,
+ }
+ 
+ /// Session cookies returned by an RD Gateway or its load balancer.
+@@ -312,7 +313,7 @@ pub(crate) async fn open_gateway_transport(
+         port: gateway.port,
+         endpoint: gateway.endpoint,
+     };
+-    open_transport_with_out_stream(stream, client_addr, &gw_host, target, move || async move {
++    open_transport_with_out_stream(stream, client_addr, &gw_host, target, true, move || async move {
+         let (stream, _) = open_gateway_tcp(&in_gateway, proxy.as_ref()).await?;
+         upgrade_gateway_tls(
+             stream,
+@@ -862,11 +863,12 @@ fn select_gateway_tls_upgrade(
      }
  }
  
@@ -254,8 +375,76 @@ diff --git a/src/packet_io.rs b/src/packet_io.rs
      client_addr: core::net::SocketAddr,
      gw_host: &str,
      target: &GwConnectTarget,
-@@ -1059,8 +1059,18 @@
-         _in_conn: in_conn,
++    websocket_upgrade: bool,
+     open_in_stream: F,
+ ) -> Result<(GatewayTransport, core::net::SocketAddr), Error>
+ where
+@@ -902,19 +904,21 @@ where
+         gw_host,
+         connection_id: &connection_id,
+         target,
+-        websocket_upgrade: true,
++        websocket_upgrade,
++        require_system: cfg!(windows) && !websocket_upgrade && target.gw_user.contains('@'),
+     };
+     let authenticated = authenticated_rdg_request(&mut out_sender, &context, &spn, &mut cookies, None).await?;
+     let session_authentication = authenticated.session_authentication;
+     let response = authenticated.response;
+ 
+     match response.status() {
+-        http::StatusCode::SWITCHING_PROTOCOLS => {
++        http::StatusCode::SWITCHING_PROTOCOLS if websocket_upgrade => {
+             let parts = out_conn_jh
+                 .await
+                 .map_err(|e| custom_err!("websocket upgrade join", e))?
+                 .ok_or_else(|| Error::new("websocket upgrade connection lost", GwErrorKind::Connect))?;
+-            let stream = WebSocketStream::from_raw_socket(parts.io.into_inner(), Role::Client, None).await;
++            let raw: GatewayStream = Box::new(BufferedGatewayStream { inner: parts.io.into_inner(), buffered: parts.read_buf.to_vec() });
++            let stream = WebSocketStream::from_raw_socket(raw, Role::Client, None).await;
+             let (sink, stream) = stream.split();
+             Ok((
+                 GatewayTransport {
+@@ -933,6 +937,7 @@ where
+             });
+             let io = open_in_channel(
+                 open_in_stream().await?,
++                context.require_system,
+                 gw_host,
+                 target,
+                 &connection_id,
+@@ -980,6 +985,7 @@ pub(crate) async fn open_test_transport(
+         client_addr,
+         "gateway.test",
+         &target,
++        true,
+         move || async move {
+             let stream: GatewayStream = Box::new(in_stream);
+             Ok(stream)
+@@ -995,6 +1001,7 @@ pub(crate) async fn open_test_transport(
+ )]
+ async fn open_in_channel(
+     in_stream: GatewayStream,
++    require_system: bool,
+     gw_host: &str,
+     target: &GwConnectTarget,
+     connection_id: &str,
+@@ -1022,6 +1029,7 @@ async fn open_in_channel(
+         connection_id,
+         target,
+         websocket_upgrade: false,
++        require_system,
+     };
+     let authenticated =
+         authenticated_rdg_request(&mut in_sender, &context, spn, cookies, Some(session_authentication)).await?;
+@@ -1037,6 +1045,7 @@ async fn open_in_channel(
+     let write_req = build_rdg_request(&context, None, false, cookies, in_body.boxed(), true)?;
+ 
+     let in_response = tokio::spawn(async move {
++        in_sender.ready().await.map_err(|e| custom_err!("INREADY", e))?;
+         let response = in_sender
+             .send_request(write_req)
+             .await
+@@ -1060,6 +1069,16 @@ async fn open_in_channel(
      })
  }
  
@@ -272,9 +461,44 @@ diff --git a/src/packet_io.rs b/src/packet_io.rs
  async fn authenticated_rdg_request(
      sender: &mut hyper::client::conn::http1::SendRequest<RdgBody>,
      context: &RdgRequestContext<'_>,
-     spn: &str,
-@@ -1089,14 +1099,33 @@
-             .map_err(|e| custom_err!("send rdg authentication request", e))?;
+@@ -1083,19 +1102,67 @@ async fn authenticated_rdg_request(
+             empty_rdg_body(),
+             false,
+         )?;
++        // RDG uses a sequence of challenges on the same connection.  A
++        // response head does not mean hyper is ready for the next request.
++        let incoming = context.method == "RDG_IN_DATA";
++        sender.ready().await.map_err(|e| {
++            custom_err!(if incoming { "INREADY" } else { "OUTREADY" }, e)
++        })?;
+         let response = sender
+             .send_request(request)
+             .await
+-            .map_err(|e| custom_err!("send rdg authentication request", e))?;
++            .map_err(|e| {
++                use std::error::Error as _;
++                if let Some(io)=e.source().and_then(|v|v.downcast_ref::<std::io::Error>()) {
++                    let code=match io.kind() {
++                        std::io::ErrorKind::ConnectionReset => "HTTPRESET",
++                        std::io::ErrorKind::UnexpectedEof => "HTTPCLOSE",
++                        std::io::ErrorKind::InvalidData => "TLSRECORD",
++                        std::io::ErrorKind::BrokenPipe => "HTTPPIPE",
++                        _ => "HTTPIO",
++                    };
++                    return custom_err!(code, e);
++                }
++                let code = match (incoming, e.is_incomplete_message(), e.is_parse(), authorization.is_some() || use_basic) {
++                    (true, true, _, _) => "INEOF",
++                    (false, true, _, _) => "OUTEOF",
++                    (true, _, true, _) => "INPARSE",
++                    (false, _, true, _) => "OUTPARSE",
++                    (true, _, _, true) => "INAUTH",
++                    (false, _, _, true) => "OUTAUTH",
++                    (true, _, _, false) => "INSTART",
++                    (false, _, _, false) => "OUTSTART",
++                };
++                custom_err!(code, e)
++            })?;
          cookies.capture(response.headers());
  
          if response.status() != http::StatusCode::UNAUTHORIZED {
@@ -308,4 +532,44 @@ diff --git a/src/packet_io.rs b/src/packet_io.rs
              }
              return Ok(AuthenticatedRdgResponse {
                  response,
-                 session_authentication,
+@@ -1131,7 +1198,8 @@ async fn authenticated_rdg_request(
+         let pass = context.target.gw_pass.clone();
+         let smart_card = context.target.smart_card.clone();
+         let target_name = spn.to_owned();
+-        let step = if requested_session_authentication.is_none()
++        let require_system=context.require_system;
++        let step = if !require_system && requested_session_authentication.is_none()
+             && http_auth.is_none()
+             && smart_card.is_none()
+             && challenges
+@@ -1152,6 +1220,10 @@ async fn authenticated_rdg_request(
+         } else {
+             let (auth, step) = run_http_auth(move || {
+                 let refs: Vec<&str> = challenges.iter().map(String::as_str).collect();
++                #[cfg(windows)]
++                if require_system {
++                    return GatewayHttpAuth::for_windows_upn(&user,&pass,target_name,&refs);
++                }
+                 GatewayHttpAuth::from_challenges(&user, &pass, smart_card.as_deref(), Some(target_name), &refs)
+             })
+             .await?;
+@@ -1196,6 +1268,7 @@ fn build_rdg_request(
+         .uri("/remoteDesktopGateway/")
+         .header(hyper::header::HOST, context.gw_host)
+         .header("Rdg-Connection-Id", context.connection_id)
++        .header(hyper::header::USER_AGENT, "PTSR/1.0 (RDG)")
+         .header(hyper::header::ACCEPT, "*/*")
+         .header(hyper::header::CACHE_CONTROL, "no-cache")
+         .header(hyper::header::PRAGMA, "no-cache");
+@@ -1208,6 +1281,11 @@ fn build_rdg_request(
+             .header(hyper::header::UPGRADE, "websocket")
+             .header(hyper::header::SEC_WEBSOCKET_VERSION, "13")
+             .header(hyper::header::SEC_WEBSOCKET_KEY, generate_key());
++    } else {
++        request = request.header(hyper::header::CONNECTION, "Keep-Alive");
++    }
++    if !content_type {
++        request = request.header(hyper::header::CONTENT_LENGTH, "0");
+     }
+     if use_basic {
+         request = request.header(

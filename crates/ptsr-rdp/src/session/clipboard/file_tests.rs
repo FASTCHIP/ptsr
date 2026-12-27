@@ -205,6 +205,82 @@ fn begin(c: &mut Cliprdr, peer: &mut Peer) -> Vec<u8> {
 }
 
 #[test]
+fn file_stream_indexed_batch_over_memory_limit() {
+    use std::io::{Read, Write};
+    #[derive(Clone, Default)]
+    struct Check(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Write for Check {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(bytes.len() <= BLOCK && bytes.iter().all(|v| *v == 97));
+            self.0
+                .fetch_add(bytes.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (mut send, _) = pair(true, false);
+    let (mut recv, _) = pair(false, true);
+    let files = [("test.txt", 83usize), ("файл.bin", LIMIT + 13)];
+    let src = files
+        .iter()
+        .map(|(name, n)| StreamSource {
+            name: name.to_string(),
+            size: *n,
+            input: Box::new(std::io::repeat(97).take(*n as u64)),
+        })
+        .collect();
+    let offer = one(decide(&mut send, FileAction::Share(src)).unwrap());
+    let ack = step(&mut recv, &offer);
+    assert!(send.process(&ack).unwrap().is_empty());
+    let request = one(decide(&mut recv, FileAction::Inspect).unwrap());
+    let desc = step(&mut send, &request);
+    assert!(recv.process(&desc).unwrap().is_empty());
+    assert!(matches!(recv.file_view().unwrap().state,FileState::Batch(ref v) if v.len()==2));
+    for i in [1, 0] {
+        let count = Check::default();
+        let mut req = one(decide(
+            &mut recv,
+            FileAction::ReceiveTo {
+                index: i,
+                sink: Box::new(count.clone()),
+            },
+        )
+        .unwrap());
+        loop {
+            assert_eq!(read(&req, 12), i as u32);
+            let response = step(&mut send, &req);
+            let more = recv.process(&response).unwrap();
+            if more.is_empty() {
+                break;
+            }
+            req = one(more);
+        }
+        assert_eq!(
+            count.0.load(std::sync::atomic::Ordering::SeqCst),
+            files[i].1
+        );
+        assert!(
+            matches!(recv.file_view().unwrap().state,FileState::Staged{index,size} if index==i && size==files[i].1)
+        );
+        assert!(decide(&mut recv, FileAction::Saved).unwrap().is_empty());
+        assert!(
+            decide(
+                &mut recv,
+                FileAction::ReceiveTo {
+                    index: i,
+                    sink: Box::new(std::io::sink())
+                }
+            )
+            .is_none()
+        );
+    }
+    assert!(matches!(send.file_view().unwrap().state, FileState::Idle));
+    assert!(matches!(recv.file_view().unwrap().state, FileState::Idle));
+}
+
+#[test]
 fn file_stream_both_receivers_compare_exact_bytes_once() {
     let (mut c, mut peer) = pair(true, true);
     offer(&mut c, &mut peer);
@@ -240,3 +316,81 @@ fn file_stream_both_receivers_compare_exact_bytes_once() {
 
 mod generations;
 mod rejection;
+#[test]
+fn explorer_metadata_and_final_block_are_interoperable() {
+    let (mut c, mut peer) = pair(true, true);
+    let mut desc = inspect(&mut c, &mut peer);
+    desc[12..16].copy_from_slice(&0x4064_u32.to_le_bytes());
+    desc[48] = 0x21;
+    assert!(c.process(&desc).unwrap().is_empty());
+    assert!(matches!(
+        c.file_view().unwrap().state,
+        FileState::Confirm { size: 135731, .. }
+    ));
+    decide(&mut c, FileAction::Cancel).unwrap();
+    for attr in [0x10, 0x04, 0x02, 0x400, 0x81, 0x20 | 0x10] {
+        let mut d = inspect(&mut c, &mut peer);
+        d[48..52].copy_from_slice(&u32::to_le_bytes(attr));
+        assert!(c.process(&d).unwrap().is_empty());
+        assert!(decide(&mut c, FileAction::Accept).is_none());
+    }
+    offer(&mut c, &mut peer);
+    for (i, piece) in peer.source.chunks(65536).enumerate() {
+        let ack = step(&mut c, &ask(125 + i as u32, 2, i * 65536, 65536));
+        assert_eq!(ack[2], 1);
+        assert!(ack[12..] == *piece);
+    }
+    assert_eq!(step(&mut c, &ask(411, 2, 0, 8))[2], 2);
+}
+
+#[test]
+fn file_clip_receipts_bound_to_one_attempt_and_no_replay() {
+    let (panel, link) = file_pair(FilePolicy {
+        send: true,
+        receive: true,
+    })
+    .unwrap();
+    let (mut client, mut peer) = pair(true, true);
+    client.panel = Some(link);
+    client.poll_panel(false);
+    let old = panel.view().unwrap().generation;
+    peer.source.truncate(45000);
+    offer(&mut client, &mut peer);
+    client.poll_panel(false);
+    let first = panel.view().unwrap().generation;
+    assert_eq!(panel.progress(&old), None);
+    assert_eq!(
+        panel.progress(&first),
+        Some(FileProgress::Sending(0, 45000))
+    );
+    let p = step(&mut client, &ask(91, 2, 0, 32000));
+    assert!(p[12..] == peer.source[..32000]);
+    client.poll_panel(false);
+    assert_eq!(
+        panel.progress(&first),
+        Some(FileProgress::Sending(32000, 45000))
+    );
+    let p = step(&mut client, &ask(92, 2, 32000, 32000));
+    assert!(p[12..] == peer.source[32000..]);
+    client.poll_panel(false);
+    let end = panel.view().unwrap().generation;
+    assert_eq!(panel.progress(&first), None);
+    assert_eq!(panel.progress(&end), Some(FileProgress::Served(45000)));
+    let q = begin(&mut client, &mut peer);
+    client.poll_panel(false);
+    let active = panel.view().unwrap().generation;
+    assert_eq!(panel.progress(&end), None);
+    assert_eq!(
+        panel.progress(&active),
+        Some(FileProgress::Receiving(0, 45000))
+    );
+    let range = step(&mut client, &step(&mut peer, &q));
+    let id = &range[8..12];
+    client.process(&frame(9, 2, id)).unwrap();
+    client.poll_panel(false);
+    assert_eq!(
+        panel.progress(&panel.view().unwrap().generation),
+        Some(FileProgress::Interrupted)
+    );
+    assert_eq!(panel.progress(&active), None);
+}

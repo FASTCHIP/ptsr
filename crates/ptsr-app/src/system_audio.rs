@@ -1,6 +1,8 @@
 //! One-shot audio admission. Only the opt-in desktop factory discovers devices.
 #[cfg(all(windows, feature = "desktop", feature = "system-audio"))]
 pub(crate) mod native;
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub(crate) mod pipewire;
 use crate::{Command, Event, LoginGrant, Requested, Stage};
 use ptsr_model::rdp::audio::{Device, DeviceList};
 use ptsr_rdp::session::system_audio::{Direction, Port, Start, attach};
@@ -43,6 +45,33 @@ impl AudioDevices {
         (discover, start)
     }
 
+    /// Refresh the catalog only on explicit request. Existing streams own their
+    /// callbacks. Stale device handles are never resolved by ordinal or label.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn refreshable(
+        factory: fn() -> Self,
+    ) -> (
+        ptsr_desktop::AudioDiscovery,
+        Start,
+        ptsr_desktop::AudioRefresh,
+    ) {
+        let routes = Arc::new(std::sync::Mutex::new(None::<Start>));
+        let reader = routes.clone();
+        let start: Start = Arc::new(move |port| {
+            let current = reader.lock().ok().and_then(|v| v.clone());
+            current.is_some_and(|open| open(port))
+        });
+        let rescan: ptsr_desktop::AudioRefresh = Arc::new(move || {
+            let (list, adapter) = factory().split();
+            let Ok(mut slot) = routes.lock() else {
+                return DeviceList::default();
+            };
+            *slot = adapter;
+            list
+        });
+        let first = rescan.clone();
+        (Box::new(move || first()), start, rescan)
+    }
     /// Interleaved stereo, 48 kHz. The callback fills underruns with silence.
     pub fn playback<S: 'static>(
         &mut self,

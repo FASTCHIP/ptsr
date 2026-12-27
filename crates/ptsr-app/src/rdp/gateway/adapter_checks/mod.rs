@@ -145,6 +145,45 @@ async fn closed(peer: &mut DuplexStream) {
 }
 
 #[tokio::test]
+async fn strict_gateway_disables_all_resources_but_permits_plain_display() {
+    for clean in [false, true] {
+        let (lane, halt, mut rx) = fixture(Language::En);
+        let (mut driver, mut peer) = pair();
+        driver.policy.redirection_flags = Some(0x4000_0000);
+        let stages = driver.stages.clone();
+        let direct = Arc::new(AtomicUsize::new(0));
+        let store = FakeStore::new(Some(selected()), None);
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = client(
+            lane.clone(),
+            store.clone(),
+            mstsgu::scoped_adapter(driver, clean.then(|| gate.clone())),
+            Some(selected()),
+            direct.clone(),
+        );
+        sign_in(&lane, &mut rx, &stages, None).await;
+        let expected = if clean {
+            let mut hello = [0; 19];
+            timeout(Duration::from_secs(2), peer.read_exact(&mut hello))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hello[..6], [3, 0, 0, 19, 14, 0xe0]);
+            assert!(gate.load(Ordering::Acquire));
+            halt.send(true).unwrap();
+            Fault::Cancelled
+        } else {
+            Fault::PolicyUnsupported
+        };
+        let err = finish(task).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<Fault>(), Some(&expected));
+        closed(&mut peer).await;
+        assert_eq!(direct.load(Ordering::SeqCst), 0);
+        assert_eq!(store.remembered(), 0);
+    }
+}
+
+#[tokio::test]
 async fn mstsgu_policy_or_banner_stops_before_first_rdp_byte() {
     for case in 0..5 {
         let (mut driver, mut peer) = pair();
@@ -333,6 +372,22 @@ fn d8_diagnostics_unsupported_library_feature() {
 fn mstsgu_gateway_failures_are_not_target_failures() {
     use mstsgu::classify;
     assert_eq!(classify(&GwErrorKind::SignInUnconfirmed), Fault::LoginMode);
+    assert_eq!(
+        classify(&GwErrorKind::PacketEof),
+        Fault::Channel("MS-TSGU EOF")
+    );
+    assert_eq!(
+        classify(&GwErrorKind::HttpStatus(503)),
+        Fault::Channel("HTTP")
+    );
+    assert_eq!(
+        classify(&GwErrorKind::Custom),
+        Fault::Channel("MS-TSGU provider")
+    );
+    assert_eq!(
+        classify(&GwErrorKind::Decode),
+        Fault::Channel("MS-TSGU decode")
+    );
     assert_eq!(classify(&GwErrorKind::HttpStatus(401)), Fault::AuthRefused);
     assert_eq!(classify(&GwErrorKind::HttpStatus(403)), Fault::RouteDenied);
     assert_eq!(

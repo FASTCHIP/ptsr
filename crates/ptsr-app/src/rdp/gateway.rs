@@ -9,6 +9,8 @@ use ptsr_model::rdp::gateway::Gateway;
 mod mstsgu;
 mod progress;
 mod tunnel;
+pub(super) use mstsgu::for_attempt;
+#[cfg(test)]
 pub(super) use mstsgu::installed;
 
 fn next_request() -> u64 {
@@ -70,6 +72,7 @@ pub(super) enum Fault {
     ConsentRequired,
     UnsupportedAuth,
     Channel(&'static str),
+    GatewayStep(&'static str, &'static str, Option<u32>),
     Inspect(InspectFault),
     TargetDenied,
     RouteChanged,
@@ -104,7 +107,7 @@ impl std::fmt::Display for Fault {
             Self::PolicyUnsupported => "Unsupported RD Gateway tunnel policy",
             Self::ConsentRequired => "Additional RD Gateway consent required",
             Self::UnsupportedAuth => "Unsupported RD Gateway authentication method",
-            Self::Channel(_) => "RD Gateway channel interrupted",
+            Self::Channel(_) | Self::GatewayStep(..) => "RD Gateway channel interrupted",
             Self::Inspect(InspectFault::Channel(_)) => {
                 "RD Gateway channel interrupted during target check"
             }

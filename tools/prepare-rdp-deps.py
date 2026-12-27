@@ -29,11 +29,11 @@ LOCK={
 # Pin the patch bytes and the complete output (relative path -> file digest).
 ADAPTERS = {
     'ironrdp-mstsgu': ('mstsgu-gateway-policy.patch',
-                       '0078bdc912a5e67718bc032b9645b9b128f79619e1b33a0ea655cbab0ef48290',
-                       '4e007a7e2b6aaad2822c52493781d8a6f1ca1cbb61fa152b162f0cd72ad0b5f7'),
+                       '4385ee6a518ba474d39c8076a6af80497e40e667d656763823629fd0f06dce9d',
+                       'b5b7e460660f2c83849a24989e7696bad0435b6db8977eca7e93d020c2160ade'),
     'sspi': ('sspi-system-kerberos.patch',
-             '33e5f146e6071d3882f95b49a8046fc24455454422c51de00ef2f65edfa57832',
-             '4b22972729fb195180cb0dd83e5d1770f1d06b93af834291c8aa3a8eb80917f8'),
+             '9fad1f4307f8bc2f89d578c3f26199ffa7afb688eb680fec91ba6bf09ea3d78b',
+             '68cfa85a7c2a3e223443e27d7f8ee450b3227d08b951de1111692e279f3deca4'),
 }
 
 

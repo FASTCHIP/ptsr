@@ -677,3 +677,77 @@ fn d5_receiver_cancel_before_dequeue_and_delivery_failure() {
         assert!(print_of(&h.app, pane).is_none());
     }
 }
+
+#[test]
+fn print_preview_is_local_optional_and_uses_same_pages_as_queue() {
+    for lang in [Language::Ru, Language::En] {
+        let mut h = Harness::new(lang);
+        let (_pane, job, _stage) = h.open();
+        let body = format!("{}Вторая страница", "Текст\r\n".repeat(48));
+        job.try_send(body.into_bytes()).unwrap();
+        drop(job);
+        let t = |a, b| lang.text(a, b);
+        let choose = t("Выбрать принтер…", "Choose printer…");
+        h.wait(choose);
+        h.click(choose);
+        let view = t("Предпросмотр", "Preview");
+        h.wait(view);
+        h.click(view);
+        h.wait(t("Страница 1 из 2", "Page 1 of 2"));
+        h.click(t("Следующая", "Next page"));
+        h.wait("Вторая страница");
+        h.click(t("К очередям", "Back to queues"));
+        h.wait(view);
+        assert!(matches!(print_of(&h.app, _pane), Some(PrintJob::Ready(_))));
+    }
+}
+#[test]
+fn print_pdf_keeps_the_job_on_collision_and_exports_on_explicit_save() {
+    for lang in [Language::Ru, Language::En] {
+        let t = |r, e| lang.text(r, e);
+        #[cfg(windows)]
+        let root = crate::rdp_delivery::file_clip::drop_fixture();
+        #[cfg(not(windows))]
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("already.pdf");
+        std::fs::write(&old, b"test").unwrap();
+        let new = root.path().join("test.pdf");
+        let mut h = Harness::new(lang);
+        let (pane, job, _stage) = h.open();
+        let body = format!(
+            "{}Вторая страница: Ёж 42 (A) / B",
+            "Строка 17\r\n".repeat(48)
+        );
+        job.try_send(body.as_bytes().to_vec()).unwrap();
+        drop(job);
+        let button = t("В PDF…", "Save PDF…");
+        h.wait(t("Выбрать принтер…", "Choose printer…"));
+        assert!(has_text(&h.draw(0.1, vec![]), button));
+        h.click(button);
+        let save = t("Сохранить новый файл", "Save new file");
+        for path in [&old, &new] {
+            if let Some(Dialog::SavePrint { selection, .. }) = &mut h.app.dialog {
+                selection.inject(path.to_path_buf());
+            } else {
+                panic!("no dialog")
+            }
+            h.click(save);
+            if path == &old {
+                assert_eq!(std::fs::read(path).unwrap(), b"test");
+                assert!(matches!(print_of(&h.app, pane), Some(PrintJob::Ready(_))));
+                assert!(!new.exists());
+            }
+        }
+        let result = std::fs::read(&new).unwrap();
+        assert!(result.starts_with(b"%PDF-1.4"));
+        assert!(result.ends_with(b"%%EOF\n"));
+        assert!(result.windows(8).any(|s| s == b"/Count 2"));
+        assert!(print_of(&h.app, pane).is_none());
+        let (next, j, _s) = h.open();
+        j.try_send(b"%PDF-1.7 untrusted".to_vec()).unwrap();
+        drop(j);
+        h.wait(t("Выбрать принтер…", "Choose printer…"));
+        assert!(!has_text(&h.draw(0.1, vec![]), button));
+        assert!(matches!(print_of(&h.app, next), Some(PrintJob::Ready(_))));
+    }
+}

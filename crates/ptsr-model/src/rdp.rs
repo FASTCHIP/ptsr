@@ -1,5 +1,18 @@
 //! Graphical sessions have a separate input type and a one-slot, non-serializable screen.
 pub mod audio;
+
+/// One exact login. These non-cloneable capability endpoints never enter a profile.
+#[derive(Default)]
+pub struct SessionResources {
+    pub files: Option<clipboard::files::FileLink>,
+    pub print: Option<(std::sync::mpsc::SyncSender<Vec<u8>>, PrintStageSender)>,
+    pub playback: Option<audio::Permit>,
+    pub capture: Option<audio::Permit>,
+    pub card: Option<card::Grant>,
+    pub allow_drive: bool,
+    pub allow_text: bool,
+}
+pub mod card;
 pub mod clipboard;
 pub mod display;
 pub mod file;

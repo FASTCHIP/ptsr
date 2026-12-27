@@ -58,6 +58,14 @@
       "LICENSE-MIT": {
         "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
       }
+    },
+    "27dcd95622fcb37884034026583a14c320aa0e80": {
+      "LICENSE-APACHE": {
+        "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "LICENSE-MIT": {
+        "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+      }
     }
   },
   "DoumanAsh/clipboard-win": {

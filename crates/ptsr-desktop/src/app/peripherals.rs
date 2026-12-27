@@ -59,9 +59,10 @@ pub(super) fn consent(
     ui: &mut egui::Ui,
     lang: Language,
     profile: &ProfileMeta,
-    offers: &Offers,
+    ws: &mut crate::state::Workspace,
     selected: &mut Option<Descriptor>,
 ) -> bool {
+    let offers = &ws.peripheral_offers;
     let t = |a, b| lang.text(a, b);
     if selected
         .as_ref()
@@ -74,11 +75,17 @@ pub(super) fn consent(
     let screen = ui.ctx().content_rect();
     ui.set_width((screen.width() - 48.).clamp(350., 560.));
     let height = (screen.height() - 106.).clamp(90., 460.);
-    egui::ScrollArea::vertical()
+    let discovery = egui::ScrollArea::vertical()
         .id_salt(("peripheral-offers", &profile.id))
         .auto_shrink([false, true])
         .max_height(height)
-        .show(ui, |ui| device_list(ui, lang, profile, offers, selected));
+        .show(ui, |ui| device_list(ui, lang, profile, offers, selected))
+        .inner;
+    if let Some(enabled) = discovery {
+        *selected = None;
+        ws.send(ptsr_model::Command::SetUsbDiscovery { enabled });
+        return false;
+    }
     ui.separator();
     ui.horizontal(|ui| {
         let button = ui.add_enabled(
@@ -108,7 +115,7 @@ fn device_list(
     profile: &ProfileMeta,
     offers: &Offers,
     selected: &mut Option<Descriptor>,
-) {
+) -> Option<bool> {
     let t = |a, b| lang.text(a, b);
     ui.heading(t("Периферия RDP", "RDP peripherals"));
     ui.label(format!(
@@ -130,13 +137,38 @@ fn device_list(
             ui.strong(kind_label(lang, kind));
             ui.small(support_note(lang, support));
         });
+        if kind == Kind::Usb
+            && let Some(running) = offers.usb_discovery()
+        {
+            let caption = if running {
+                t("Остановить поиск USB", "Stop USB discovery")
+            } else {
+                t("Найти USB (PTSR EP0)", "Find USB (PTSR EP0)")
+            };
+            if super::dialogs::security_clicked(&ui.button(caption)) {
+                return Some(!running);
+            }
+            ui.small(t("Поиск на этом ПК до остановки или блокировки окна. Только 1209:0001 (EP0) и 1209:0002 (Bulk). Доступ — отдельно.",
+                "Scan this PC until stopped or locked. Only 1209:0001 (EP0) and 1209:0002 (Bulk). Consent is separate."));
+        }
         if support != Support::Available {
             continue;
         }
+        if kind == Kind::Usb {
+            ui.small(t(
+                "PTSR EP0: только чтение. PTSR Bulk: сервер сможет читать и записывать данные выбранного устройства. После замены выберите заново.",
+                "PTSR EP0 only reads descriptors, status and configuration. PTSR Bulk lets the server read and write the selected device. Select again after replacement.",
+            ));
+        }
         if kind == Kind::SmartCard {
             ui.small(t(
-                "Передаётся только имя считывателя; карта, PIN и операции с картой не поддерживаются.",
-                "Only the reader name is redirected; card, PIN and card operations are not supported.",
+                "Здесь передаётся только имя считывателя; карта, PIN и операции с картой не поддерживаются.",
+                "Only the reader name is redirected here; card, PIN and card operations are not supported.",
+            ));
+            #[cfg(windows)]
+            ui.small(t(
+                "Для токена PC/SC откройте «RDP: смарт-карты Windows…».",
+                "For a PC/SC token, open RDP: Windows smart cards…",
             ));
         }
         let mut devices = offers.catalog().for_kind(kind).peekable();
@@ -156,6 +188,7 @@ fn device_list(
             });
         }
     }
+    None
 }
 
 /// Live state, refusal cause and revocation for the granted device in one pane.
@@ -387,6 +420,11 @@ mod tests {
                     "карта, PIN и операции с картой не поддерживаются",
                     "card, PIN and card operations are not supported"
                 )
+            ));
+            #[cfg(windows)]
+            assert!(has_text(
+                &dialog,
+                lang.text("RDP: смарт-карты Windows…", "RDP: Windows smart cards…")
             ));
             assert!(!has_text(&dialog, &label(lang, &usb())));
             assert!(!has_text(&dialog, &label(lang, &token())));
@@ -640,6 +678,82 @@ mod tests {
     }
 
     #[test]
+    fn idle_lock_revokes_active_usb_and_pending_card_across_tabs() {
+        use crate::app::Dialog;
+        use crate::state::RdpOnce;
+        let (mut app, ctx, events, commands) = fixture_rdp();
+        let device = Descriptor::ep0_fixture(45).unwrap();
+        let devices = offered(Availability::all(Support::Available), vec![device.clone()])
+            .for_ep0_transport();
+        let (_, permit) = connect_device(
+            &mut app,
+            &ctx,
+            &events,
+            &commands,
+            Language::En,
+            devices,
+            &device,
+        );
+        assert!(permit.advance(State::Granted) && permit.advance(State::Announced));
+        app.ws.pick("rdp");
+        let target = app.ws.profile().unwrap().clone();
+        app.ws.confirm_rdp_once(
+            target.clone(),
+            RdpOnce::WindowsCard {
+                login: false,
+                slot: ptsr_model::rdp::card::Slot::new("Synthetic reader", 1),
+            },
+        );
+        let Command::ConnectWindowsCard { grant, .. } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(grant.live());
+        app.dialog = Some(Dialog::PrintOnce(target));
+        app.idle_lock = Some(crate::app::idle_lock::Timer::one_minute_for_test());
+        frame(&mut app, &ctx, 61., vec![]);
+        assert!(!grant.live());
+        assert!(!grant.announce());
+        assert_eq!(permit.state(), State::Closed);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn d6_usb_scan_button_is_not_a_device_grant() {
+        let (mut app, ctx, events, commands) = fixture_rdp();
+        app.ws.snapshot.settings.language = Language::En;
+        let available = || offered(Availability::all(Support::NoTransport), vec![]);
+        events
+            .send(Event::PeripheralOffers {
+                request: 0,
+                offers: available().with_usb_discovery(false),
+            })
+            .unwrap();
+        frame(&mut app, &ctx, 0.1, vec![]);
+        app.ws.pick("rdp");
+        let out = open_dialog(&mut app, &ctx, &commands, Language::En, 0.3);
+        assert!(has_text(&out, "Find USB (PTSR EP0)"));
+        assert!(commands.try_recv().is_err());
+        click_text(&mut app, &ctx, 1., "Find USB (PTSR EP0)");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SetUsbDiscovery { enabled: true })
+        ));
+        events
+            .send(Event::PeripheralOffers {
+                request: 0,
+                offers: available().with_usb_discovery(true),
+            })
+            .unwrap();
+        frame(&mut app, &ctx, 1.3, vec![]);
+        click_text(&mut app, &ctx, 1.5, "Stop USB discovery");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SetUsbDiscovery { enabled: false })
+        ));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn d6_auto_retry_ends_only_the_previous_pane_grant() {
         let (mut app, ctx, events, commands) = fixture_rdp();
         let offered = offered(
@@ -709,6 +823,57 @@ mod tests {
             message: String::new(),
         });
         assert_eq!(neighbor.state(), State::Open);
+    }
+
+    #[test]
+    fn d6_usb_requires_new_selection_after_same_name_hotplug() {
+        let (mut app, ctx, events, commands) = fixture_rdp();
+        let lang = Language::En;
+        app.ws.snapshot.settings.language = lang;
+        let old = Descriptor::ep0_fixture(0x80000001).unwrap();
+        let new = Descriptor::ep0_fixture(0x80000002).unwrap();
+        let publish = |d: &Descriptor| {
+            events
+                .send(Event::PeripheralOffers {
+                    request: 0,
+                    offers: offered(
+                        Availability::new(
+                            Support::Available,
+                            Support::NoBackend,
+                            Support::NoTransport,
+                        ),
+                        vec![d.clone()],
+                    )
+                    .for_ep0_transport(),
+                })
+                .unwrap();
+        };
+        publish(&old);
+        frame(&mut app, &ctx, 0.1, vec![]);
+        app.ws.pick("rdp");
+        let dialog = open_dialog(&mut app, &ctx, &commands, lang, 0.3);
+        assert!(has_text(&dialog, "PTSR EP0 only"));
+        click_text(&mut app, &ctx, 1.0, allow(lang));
+        click_text(&mut app, &ctx, 1.3, &label(lang, &old));
+        assert!(commands.try_recv().is_err());
+        publish(&new);
+        frame(&mut app, &ctx, 1.5, vec![]);
+        click_text(&mut app, &ctx, 1.8, allow(lang));
+        assert!(commands.try_recv().is_err());
+        click_text(&mut app, &ctx, 2.1, &label(lang, &new));
+        click_text(&mut app, &ctx, 2.4, allow(lang));
+        let Command::ConnectPeripheralOnce {
+            descriptor, permit, ..
+        } = commands.try_recv().unwrap()
+        else {
+            panic!("expected one USB grant")
+        };
+        assert_eq!(descriptor, new);
+        assert_eq!(permit.descriptor(), &new);
+        assert!(permit.pending() && commands.try_recv().is_err());
+        frame(&mut app, &ctx, 2.6, vec![]);
+        click_text(&mut app, &ctx, 2.9, "Disconnect peripheral");
+        assert_eq!(permit.state(), State::Closed);
     }
 
     #[test]

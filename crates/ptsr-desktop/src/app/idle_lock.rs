@@ -41,6 +41,15 @@ pub(super) struct Timer {
 }
 
 impl Timer {
+    #[cfg(test)]
+    pub(super) fn one_minute_for_test() -> Self {
+        let mut setup = Setup {
+            minutes: 1,
+            ..Default::default()
+        };
+        Self::arm(&mut setup, 0.).unwrap()
+    }
+
     fn arm(form: &mut Setup, now: f64) -> Result<Self, ring::error::Unspecified> {
         let mut salt = [0; 16];
         SystemRandom::new().fill(&mut salt)?;
@@ -245,17 +254,51 @@ impl PtsrApp {
             // Consent must not cross a lock boundary. Leave pending reads,
             // submitted saves and delivery failures intact.
             match &mut self.dialog {
-                Some(Dialog::WindowLock(_)) => self.dialog = None,
+                Some(
+                    Dialog::WindowLock(_)
+                    | Dialog::LocalResources(_)
+                    | Dialog::WindowsCard(_)
+                    | Dialog::Peripheral { .. }
+                    | Dialog::PrintOnce(_)
+                    | Dialog::SavePrint { .. }
+                    | Dialog::ChoosePrinter { .. }
+                    | Dialog::ReaderOnce(_)
+                    | Dialog::AudioOnce { .. }
+                    | Dialog::DuplexOnce(_)
+                    | Dialog::ToneOnce(_)
+                    | Dialog::SoundOnce(_),
+                ) => self.dialog = None,
                 Some(Dialog::Security(form)) => {
                     if matches!(form.stop, crate::forms::LiveStop::Confirm { .. }) {
                         form.stop = crate::forms::LiveStop::Idle;
                     }
+                    form.backup_path.clear();
+                    form.show_backup = false;
                     form.refresh_held = false;
                 }
                 _ => {}
             }
             if let crate::state::SecurityState::Ready { confirming, .. } = &mut self.ws.security {
                 *confirming = None;
+            }
+            for tab in &self.ws.tabs {
+                if let crate::state::Content::Desktop(view) = &tab.content {
+                    if let Some(input) = &view.input_audio {
+                        input.stop();
+                    }
+                    if let Some(output) = &view.output_audio {
+                        output.stop();
+                    }
+                    if let Some(card) = &view.card {
+                        card.stop();
+                    }
+                    if let Some(device) = &view.device {
+                        device.finish();
+                    }
+                }
+            }
+            if self.ws.peripheral_offers.usb_discovery().is_some() {
+                self.ws.send(Command::SetUsbDiscovery { enabled: false });
             }
             self.challenge_secret = Secret::default();
             self.shown_interactive = None;

@@ -131,10 +131,12 @@ impl PtsrApp {
             Dialog::WindowLock(_) => "window-lock-settings",
             Dialog::ChoosePrinter { .. } => "print-queue-picker",
             Dialog::Peripheral { .. } => "rdp-peripheral-consent",
+            Dialog::LocalResources(_) => "rdp-resources",
+            Dialog::WindowsCard(_) => "rdp-windows-card",
             _ => "ptsr-dialog",
         };
         let result = egui::Modal::new(egui::Id::new(modal_id)).show(ctx, |ui| {
-            ui.set_min_width(350.0);
+            if matches!(dialog,Dialog::WindowsCard(_) | Dialog::LocalResources(_)) {ui.set_width((ctx.content_rect().width()-48.).clamp(168.,430.));} else {ui.set_min_width(350.0);}
             let folder_editable = |ui: &mut egui::Ui| {
                 let editable = self.ws.ready && !self.ws.offline;
                 if !editable {
@@ -162,13 +164,18 @@ impl PtsrApp {
                             form.share_read_refused();
                         }
                     }
-                    form.ui(
+                    let provider = self.provider.as_mut()
+                        .filter(|_| self.ws.ready && !self.ws.offline && self.ws.challenges.is_empty())
+                        .map(|panel| crate::d7_actions::ProfilePanel {
+                            panel: panel.as_mut(), selected: self.ws.profile(), revision: self.ws.book_epoch,
+                        });
+                    form.ui_with_provider(
                         ui,
                         lang,
                         &self.ws.snapshot.accounts,
                         &self.ws.snapshot.profiles,
-                        &self.ws.share,
-                        &self.ws.drive,
+                        (&self.ws.share, &self.ws.drive),
+                        provider,
                     )
                     .map_or(DialogAction::Stay, |command| match command {
                         // The grant write goes through the workspace, which marks
@@ -401,13 +408,17 @@ impl PtsrApp {
                         ui,
                         lang,
                         profile,
-                        &self.ws.peripheral_offers,
+                        &mut self.ws,
                         selected,
                     ) {
                         DialogAction::ConnectOnce
                     } else {
                         DialogAction::Stay
                     }
+                }
+                Dialog::LocalResources(form)=>if form.ui(self,ui,lang){DialogAction::ConnectOnce}else{DialogAction::Stay},
+                Dialog::WindowsCard(choice)=>{
+                    if choice.ui(ui,lang,self.ws.profile(), self.ws.book_epoch,self.ws.ready&&!self.ws.offline&&self.ws.challenges.is_empty()){DialogAction::ConnectOnce}else{DialogAction::Stay}
                 }
                 Dialog::ReaderOnce(profile) => {
                     ui.heading(t("Проверка считывателя RDP", "RDP reader check"));
@@ -585,21 +596,27 @@ impl PtsrApp {
                                     )),
                                     None => ui.label(&tab.title),
                                 };
-                                selection.ui(ui, lang, bytes.len())
+                                selection.job_ui(ui, lang, bytes)
                             }).inner;
                         if submit {
                             DialogAction::SubmitPrint
                         } else { DialogAction::Stay }
                     } else { DialogAction::Close }
                 }
-                Dialog::SavePrint { selection, failed, .. } => {
-                    ui.heading(t("Новый файл .prn", "New .prn file"));
-                    ui.label(t("Данные сервера не проверены. Перезапись запрещена.", "Untrusted server data. Existing files cannot be replaced."));
-                    selection.ui(ui, lang, Some("job.prn"), true);
-                    if *failed {
-                        warning(ui, t("Не записано. Выберите новое имя .prn в локальной папке.", "Not saved. Choose a new .prn name in a local folder."));
+                Dialog::SavePrint { selection, failed, pdf, .. } => {
+                    let ext = if *pdf { "pdf" } else { "prn" };
+                    if *pdf {
+                        ui.heading(t("Сохранить текст в PDF", "Save text to PDF"));
+                        ui.label(t("Страницы как в предпросмотре. Принтер не используется. Перезапись запрещена.", "Same pages as preview. No printer is used. Existing files are kept."));
+                    } else {
+                        ui.heading(t("Новый файл .prn", "New .prn file"));
+                        ui.label(t("Данные сервера не проверены. Перезапись запрещена.", "Untrusted server data. Existing files cannot be replaced."));
                     }
-                    let path = selection.path().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("prn")));
+                    selection.ui(ui, lang, Some(if *pdf {"job.pdf"}else{"job.prn"}), true);
+                    if *failed {
+                        warning(ui, if *pdf {t("PDF не записан. Выберите новое имя .pdf в локальной папке.", "PDF not saved. Choose a new .pdf name in a local folder.")}else{t("Не записано. Выберите новое имя .prn в локальной папке.", "Not saved. Choose a new .prn name in a local folder.")});
+                    }
+                    let path = selection.path().filter(|p| !selection.waiting() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)));
                     if ui.add_enabled(path.is_some(), Button::new(t("Сохранить новый файл", "Save new file"))).clicked()
                         && let Some(path) = path {
                         DialogAction::WritePrint(path)
@@ -1023,14 +1040,14 @@ impl PtsrApp {
                 ui.button(dismiss)
             };
             // A centered modal may start a resize frame with the old height.
-            if matches!(dialog, Dialog::Security(_) | Dialog::Peripheral { .. })
+            if matches!(dialog, Dialog::WindowsCard(_) | Dialog::Security(_) | Dialog::Peripheral { .. })
                 && ctx.current_pass_index() == 0
                 && !ctx.content_rect().contains_rect(dismiss.rect)
                 && ui.min_rect().height() <= ctx.content_rect().height()
             {
                 ctx.request_discard("recenter consent dialog");
             }
-            let close = if matches!(dialog, Dialog::Security(_) | Dialog::Peripheral { .. }) {
+            let close = if matches!(dialog, Dialog::WindowsCard(_) | Dialog::Security(_) | Dialog::Peripheral { .. }) {
                 security_clicked(&dismiss)
             } else {
                 dismiss.clicked()
@@ -1193,6 +1210,12 @@ impl PtsrApp {
                 self.focus_terminal = true;
             }
             DialogAction::ConnectOnce => match dialog {
+                Dialog::LocalResources(form) => (*form).connect(self),
+                Dialog::WindowsCard(choice) => {
+                    if let Some((profile, once)) = (*choice).take(self.ws.book_epoch) {
+                        self.ws.confirm_rdp_once(profile, once);
+                    }
+                }
                 Dialog::PrintOnce(target) => self
                     .ws
                     .confirm_rdp_once(target, crate::state::RdpOnce::Print),
@@ -1272,13 +1295,30 @@ impl PtsrApp {
                 }
             }
             DialogAction::WritePrint(path) => {
-                if let Dialog::SavePrint { pane, failed, .. } = &mut dialog
+                if let Dialog::SavePrint {
+                    pane,
+                    failed,
+                    pdf,
+                    selection,
+                } = &mut dialog
+                    && !selection.waiting()
+                    && selection.path().as_ref() == Some(&path)
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(if *pdf { "pdf" } else { "prn" }))
                     && self.ws.active == Some(*pane)
                     && let Some(tab) = self.ws.tab_mut(*pane)
                     && let crate::state::Content::Desktop(desktop) = &mut tab.content
                     && let Some(crate::rdp_view::PrintJob::Ready(bytes)) = &desktop.print
                 {
-                    if crate::editor::save_new_bounded(&path, bytes, 1024 * 1024).is_ok() {
+                    let written = if *pdf {
+                        crate::print::pdf::render(bytes).is_some_and(|doc| {
+                            crate::editor::save_new_bounded(&path, &doc, 1024 * 1024).is_ok()
+                        })
+                    } else {
+                        crate::editor::save_new_bounded(&path, bytes, 1024 * 1024).is_ok()
+                    };
+                    if written {
                         desktop.print = None;
                         self.ws.notice = t(
                             "Задание сохранено в новый файл.",
@@ -1841,7 +1881,7 @@ impl PtsrApp {
         let stop = &mut form.stop;
         use crate::state::{SecurityChange, SecurityState};
         let t = |a, b| lang.text(a, b);
-        ui.heading(t("Центр безопасности", "Security center"));
+        let heading = ui.heading(t("Центр безопасности", "Security center"));
         let profiles_changed = t(
             "Профили изменились. Обновите сводку.",
             "Profiles changed. Refresh the overview.",
@@ -1878,6 +1918,51 @@ impl PtsrApp {
                         ..
                     }
             );
+        if can_edit && form.show_backup {
+            ui.heading(t(
+                "Проверка защиты и резервная копия",
+                "Protection check and profile backup",
+            ));
+            let mut next = None;
+            if security_clicked(&ui.button(t("Назад к сводке", "Back to overview"))) {
+                form.show_backup = false;
+                form.backup_path.clear();
+                return DialogAction::Stay;
+            }
+            ui.small(t("Проверка использует пробную запись, не пароли. В Linux возможно создание ключа в Secret Service.","Checks a probe, not saved passwords. May create a key in Secret Service on Linux."));
+            if security_clicked(&ui.add_enabled(
+                can_edit,
+                Button::new(t("Проверить хранилище", "Check vault")),
+            )) {
+                next = Some(Command::CheckLocalProtection);
+            }
+            ui.small(t("Локальная копия: подключения, защищённые записи, макросы, настройки, раскладка, туннели и каталог ключей. Без самих ключей, доверия, разрешений и черновиков.","Local copy: profiles, protected records, macros, settings, layout, forwards and key list. No key files, trust pins, grants or drafts."));
+            ui.label(t(
+                "Новое имя файла с полным путём (.ptsrbak)",
+                "New absolute file path (.ptsrbak)",
+            ));
+            ui.add_enabled(
+                can_edit,
+                egui::TextEdit::singleline(&mut form.backup_path)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(4096),
+            );
+            let path = crate::forms::valid_local(&form.backup_path)
+                .filter(|p| p.extension().and_then(|v| v.to_str()) == Some("ptsrbak"));
+            if security_clicked(&ui.add_enabled(
+                can_edit && path.is_some(),
+                Button::new(t("Создать локальную копию", "Create local backup")),
+            )) && let Some(path) = path
+            {
+                next = Some(Command::BackupLocalProfile(path));
+            }
+            ui.small(t(
+                "Восстановление — в новую папку с исходным хранилищем:",
+                "Restore to a new folder using the original vault:",
+            ));
+            ui.monospace("ptsr --restore-profile <.ptsrbak> <folder> --confirm");
+            return next.map_or(DialogAction::Stay, DialogAction::Send);
+        }
         ui.push_id("input-timer", |ui| {
             if let Some(minutes) = settings.draft_idle_minutes {
                 ui.label(format!(
@@ -2357,6 +2442,15 @@ impl PtsrApp {
                 form.refresh_held = down && (clicked || consumed);
                 if clicked && !(consumed && refresh.clicked_by(egui::PointerButton::Primary)) {
                     form.read_busy = !self.ws.center_read(Workspace::load_security);
+                }
+                if can_edit
+                    && security_clicked(&ui.button(t("Копия…", "Backup…")).on_hover_text(t(
+                        "Проверка защиты и резервная копия",
+                        "Protection check and profile backup",
+                    )))
+                {
+                    form.show_backup = true;
+                    heading.scroll_to_me(Some(egui::Align::Min));
                 }
             });
         });

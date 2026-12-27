@@ -12,7 +12,12 @@ use std::{
 };
 
 pub(crate) enum RdpOnce {
+    Resources(Box<crate::app::resources::Selection>),
     FileClip(ptsr_model::rdp::clipboard::files::FilePolicy),
+    WindowsCard {
+        login: bool,
+        slot: Option<ptsr_model::rdp::card::Slot>,
+    },
     Peripheral(ptsr_model::rdp::peripheral::Descriptor),
     Audio {
         playback: bool,
@@ -1214,9 +1219,13 @@ impl Workspace {
         if let Some(tab) = self.tab(pane)
             && tab.can_authenticate()
             && let Content::Desktop(view) = &tab.content
-            && let Some(device) = &view.device
         {
-            device.finish();
+            if let Some(device) = &view.device {
+                device.finish();
+            }
+            if let Some(card) = &view.card {
+                card.stop();
+            }
         }
     }
     pub fn confirm_rdp_once(&mut self, target: ProfileMeta, once: RdpOnce) {
@@ -1443,6 +1452,10 @@ impl Workspace {
         let Content::Desktop(view) = &self.tabs[index].content else {
             return;
         };
+        if view.card.is_some() {
+            self.notice=self.snapshot.settings.language.text("Для новой попытки снова выберите «RDP: смарт-карты Windows». Переход на пароль отключён.","Choose RDP: Windows smart cards again. No password fallback.").into();
+            return;
+        }
         // Only print_controls can distinguish an empty receiver from one
         // that is disconnected and drained. Never replace either a queued
         // or a collected job, even on a previously confirmed retry.
@@ -1453,7 +1466,8 @@ impl Workspace {
             device.finish();
         }
         // Manual retries may tighten the pane policy, never relax it.
-        let mode = (approved.is_some() || view.no_drive_or_text).then_some(RdpOnce::NoDriveOrText);
+        let mode = (approved.is_some() || view.no_drive_or_text || view.joint)
+            .then_some(RdpOnce::NoDriveOrText);
         let Some(replacement) = self.queue_tab(Some(&profile), SshLogin::Standard, mode) else {
             return;
         };
@@ -1557,12 +1571,71 @@ impl Workspace {
         let mut tone = None;
         let mut reader_requested = std::sync::Weak::new();
         let mut file_panel = None;
+        let mut card = None;
         let mut device = None;
-        let no_drive_or_text =
-            matches!(once, Some(RdpOnce::NoDriveOrText | RdpOnce::Peripheral(_)));
+        let joint = matches!(once, Some(RdpOnce::Resources(_)));
+        let no_drive_or_text = matches!(
+            once,
+            Some(RdpOnce::NoDriveOrText | RdpOnce::Peripheral(_) | RdpOnce::WindowsCard { .. })
+        );
         let command = if let Some(once) = once {
             let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
             match once {
+                RdpOnce::Resources(plan) => {
+                    let mut bundle = ptsr_model::rdp::SessionResources {
+                        allow_drive: plan.drive,
+                        allow_text: plan.text,
+                        ..Default::default()
+                    };
+                    if plan.files.enabled() {
+                        let (panel, link) =
+                            ptsr_model::rdp::clipboard::files::file_pair(plan.files)?;
+                        file_panel = Some(panel);
+                        bundle.files = Some(link);
+                    }
+                    if plan.print {
+                        let (job, rx) = std::sync::mpsc::sync_channel(1);
+                        let (stage, stage_rx) = ptsr_model::rdp::print_stages();
+                        print = Some(crate::rdp_view::PrintJob::Waiting(
+                            crate::rdp_view::PrintWaiting::new(rx, stage_rx),
+                        ));
+                        bundle.print = Some((job, stage));
+                    }
+                    if let Some(slot) = plan.card {
+                        let (control, grant) =
+                            ptsr_model::rdp::card::Grant::once(false, Some(slot))?;
+                        card = Some(control);
+                        bundle.card = Some(grant);
+                    }
+                    if plan.playback || plan.capture {
+                        let selected = ptsr_model::rdp::audio::select_devices(
+                            pane,
+                            target.clone(),
+                            (cols, rows),
+                            plan.playback,
+                            plan.capture,
+                            plan.devices,
+                        )?;
+                        output = selected.output;
+                        input = selected.input;
+                        audio_choice = Some((plan.playback, plan.capture));
+                        let Command::ConnectAudioOnce {
+                            playback, capture, ..
+                        } = selected.command
+                        else {
+                            return None;
+                        };
+                        bundle.playback = playback;
+                        bundle.capture = capture;
+                    }
+                    Command::ConnectResources {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        resources: Box::new(bundle),
+                    }
+                }
                 RdpOnce::FileClip(policy) => {
                     let (panel, link) = ptsr_model::rdp::clipboard::files::file_pair(policy)?;
                     if !self.send(Command::PrepareFileClip {
@@ -1614,6 +1687,17 @@ impl Workspace {
                         rows,
                         descriptor,
                         permit,
+                    }
+                }
+                RdpOnce::WindowsCard { login, slot } => {
+                    let (control, grant) = ptsr_model::rdp::card::Grant::once(login, slot)?;
+                    card = Some(control);
+                    Command::ConnectWindowsCard {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        grant,
                     }
                 }
                 RdpOnce::Reader => {
@@ -1705,8 +1789,10 @@ impl Workspace {
                 desktop.audio_choice = audio_choice;
                 desktop.tone = tone;
                 desktop.no_drive_or_text = no_drive_or_text;
+                desktop.joint = joint;
                 desktop.reader_requested = reader_requested;
                 desktop.device = device;
+                desktop.card = card;
                 Content::Desktop(Box::new(desktop))
             } else {
                 Content::Terminal(Box::new(crate::vt::Terminal::new(

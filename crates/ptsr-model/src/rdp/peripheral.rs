@@ -162,6 +162,13 @@ impl Descriptor {
         )
     }
 
+    pub fn ep0_fixture(id: u32) -> Option<Self> {
+        Self::usb(id, "PTSR EP0 fixture", 0x1209, 1, 0xff)
+    }
+    pub fn bulk_pair(id: u32) -> Option<Self> {
+        Self::usb(id, "PTSR Bulk IN + OUT", 0x1209, 2, 0xff)
+    }
+
     pub fn smart_card(id: u32, name: &str, reader: &str) -> Option<Self> {
         Self::new(
             id,
@@ -350,6 +357,9 @@ impl Availability {
 pub struct Offers {
     availability: Availability,
     catalog: Catalog,
+    ep0_transport: bool,
+    // None for embedders without a controllable host watcher.
+    usb_discovery: Option<bool>,
 }
 
 impl Offers {
@@ -363,7 +373,30 @@ impl Offers {
         Self {
             availability,
             catalog,
+            ep0_transport: false,
+            usb_discovery: None,
         }
+    }
+
+    pub fn with_usb_discovery(mut self, running: bool) -> Self {
+        if self.support(Kind::Usb) != Support::PolicyBlocked {
+            self.usb_discovery = Some(running);
+        }
+        self
+    }
+
+    pub fn usb_discovery(&self) -> Option<bool> {
+        self.usb_discovery
+    }
+
+    /// A generic provider claim, even with an identical label, is insufficient.
+    pub fn for_ep0_transport(mut self) -> Self {
+        self.ep0_transport = self.support(Kind::Usb).is_available()
+            && self.catalog.for_kind(Kind::Usb).all(|d| {
+                Descriptor::ep0_fixture(d.id()).as_ref() == Some(d)
+                    || Descriptor::bulk_pair(d.id()).as_ref() == Some(d)
+            });
+        self.for_desktop()
     }
 
     pub fn availability(&self) -> Availability {
@@ -373,11 +406,17 @@ impl Offers {
     /// Intersect provider claims with the standard transports wired to desktop login.
     pub fn for_desktop(mut self) -> Self {
         for kind in [Kind::Usb, Kind::Token] {
+            if kind == Kind::Usb && self.ep0_transport {
+                continue;
+            }
             if self.support(kind).is_available() {
                 self.availability.set(kind, Support::NoTransport);
             }
         }
-        Self::new(self.availability, self.catalog)
+        let mut filtered = Self::new(self.availability, self.catalog);
+        filtered.ep0_transport = self.ep0_transport;
+        filtered.usb_discovery = self.usb_discovery;
+        filtered
     }
 
     pub fn catalog(&self) -> &Catalog {

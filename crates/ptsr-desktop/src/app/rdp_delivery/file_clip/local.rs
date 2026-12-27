@@ -1,14 +1,24 @@
-//! Windows native drops. Only the local picker ever holds a path.
+//! Local selection and native drops. Only the local picker ever holds a path.
 use super::*;
 use eframe::egui::{Event, Rect};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::Read,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Mutex, mpsc},
 };
 
+#[cfg(windows)]
+use std::{
+    fs::OpenOptions,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{Candidate, inspect, inspect_bound, plain};
+
+#[cfg(windows)]
 fn plain(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
@@ -27,9 +37,12 @@ fn plain(path: &Path) -> bool {
             .is_some_and(|n| valid(n, 1) && !n.to_ascii_lowercase().ends_with(".lnk"))
 }
 
+#[cfg(windows)]
 const OPEN_REPARSE: u32 = 0x0020_0000;
+#[cfg(windows)]
 const DEVICE_REPARSE_OFFLINE: u32 = 0x40 | 0x400 | 0x1000;
 
+#[cfg(windows)]
 pub(super) struct Candidate {
     path: PathBuf,
     held: File,
@@ -38,11 +51,17 @@ pub(super) struct Candidate {
     _parents: Vec<File>,
 }
 
+#[cfg(windows)]
 fn same_path(path: &Path) -> Option<bool> {
     Some(path.canonicalize().ok()?.to_str()?.strip_prefix(r"\\?\")? == path.to_str()?)
 }
 
+#[cfg(windows)]
 fn inspect(path: &Path) -> Option<Candidate> {
+    inspect_bound(path, LIMIT)
+}
+#[cfg(windows)]
+fn inspect_bound(path: &Path, bound: usize) -> Option<Candidate> {
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     if !plain(path) {
         return None;
@@ -81,7 +100,7 @@ fn inspect(path: &Path) -> Option<Candidate> {
         .ok()?;
     let meta = held.metadata().ok()?;
     let size = usize::try_from(meta.len()).ok()?;
-    if !valid(name, size) {
+    if size > bound || !stream_valid(name, size) {
         return None;
     }
     let candidate = Candidate {
@@ -95,6 +114,7 @@ fn inspect(path: &Path) -> Option<Candidate> {
     same_path(path)?.then_some(candidate)
 }
 
+#[cfg(windows)]
 impl Candidate {
     fn check(&self, file: &File) -> Option<()> {
         let meta = file.metadata().ok()?;
@@ -112,6 +132,19 @@ impl Candidate {
         .then_some(())
     }
 
+    fn validate_open(&self, file: &File) -> Option<()> {
+        self.check(file)
+    }
+    fn open_stream(&self) -> Option<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(OPEN_REPARSE)
+            .open(&self.path)
+            .ok()?;
+        self.check(&file)?;
+        same_path(&self.path)?.then_some(file)
+    }
     fn read(self) -> Option<MemoryFile> {
         let file = OpenOptions::new()
             .read(true)
@@ -134,11 +167,70 @@ impl Candidate {
     }
 }
 
+struct Guarded {
+    item: Candidate,
+    file: File,
+}
+impl Read for Guarded {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let check = |s: &Guarded| {
+            s.item
+                .validate_open(&s.file)
+                .ok_or(std::io::ErrorKind::InvalidData)
+        };
+        check(self)?;
+        let n = self.file.read(out)?;
+        check(self)?;
+        Ok(n)
+    }
+}
+// Check the selected file identity at permission time and again for every read.
+pub(super) fn group(paths: Vec<PathBuf>) -> Option<Batch> {
+    if !(1..=MAX_BATCH).contains(&paths.len()) {
+        return None;
+    }
+    let candidates = paths
+        .iter()
+        .map(|p| inspect_bound(p, MAX_STREAM))
+        .collect::<Option<Vec<_>>>()?;
+    let batch = Batch(candidates);
+    checked_list(&batch.names()?)?;
+    Some(batch)
+}
+pub(super) struct Batch(Vec<Candidate>);
+impl Batch {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.0.iter().map(|i| i.path.as_path())
+    }
+    fn names(&self) -> Option<FileList> {
+        self.0
+            .iter()
+            .map(|i| Some((i.path.file_name()?.to_str()?.to_owned(), i.size)))
+            .collect()
+    }
+    pub(super) fn open(self) -> Option<Vec<StreamSource>> {
+        let names = self.names()?;
+        self.0
+            .into_iter()
+            .zip(names)
+            .map(|(item, (name, size))| {
+                let file = item.open_stream()?;
+                Some(StreamSource {
+                    name,
+                    size,
+                    input: Box::new(Guarded { item, file }),
+                })
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub(super) enum Picker {
     #[default]
     Initial,
     Visible(Rect),
+    Choose(Box<crate::picker::Selection>, bool),
     Checking(mpsc::Receiver<Option<Candidate>>),
     Pending(Candidate),
     Reading(mpsc::Receiver<Option<MemoryFile>>),
@@ -149,7 +241,7 @@ impl Picker {
     pub(super) fn busy(&self) -> bool {
         matches!(
             self,
-            Self::Checking(_) | Self::Pending(_) | Self::Reading(_)
+            Self::Choose(..) | Self::Checking(_) | Self::Pending(_) | Self::Reading(_)
         )
     }
 
@@ -167,9 +259,28 @@ impl Picker {
         rx
     }
 
+    pub(super) fn waiting(&self) -> bool {
+        matches!(self, Self::Choose(path,_) if path.waiting())
+    }
+
+    fn stage_local(path: PathBuf) -> Self {
+        if plain(&path) {
+            Self::Checking(Self::start(move || inspect(&path)))
+        } else {
+            Self::Failed
+        }
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui, lang: Language) -> Option<MemoryFile> {
         match self {
             Self::Initial | Self::Visible(_) => {
+                if ui
+                    .button(lang.text("Выбрать файл…", "Choose file…"))
+                    .clicked()
+                {
+                    *self = Self::Choose(Box::default(), true);
+                    return None;
+                }
                 let zone = ui.label(lang.text(
                     "⇩ Перетащите один файл RDP (до 4 МиБ)",
                     "⇩ Drop one RDP file (up to 4 MiB)",
@@ -204,14 +315,26 @@ impl Picker {
                         .cloned()
                 });
                 if let Some(path) = path {
-                    *self = if plain(&path) {
-                        Self::Checking(Self::start(move || inspect(&path)))
-                    } else {
-                        Self::Failed
-                    };
+                    *self = Self::stage_local(path);
                     ui.ctx().request_repaint();
                 }
                 return None;
+            }
+            Self::Choose(picker, focus) => {
+                ui.vertical(|ui| picker.source_ui(ui, lang, std::mem::take(focus)));
+                let path = picker.path().filter(|p| plain(p));
+                if ui
+                    .add_enabled(
+                        path.is_some(),
+                        eframe::egui::Button::new(lang.text("Проверить файл", "Check file")),
+                    )
+                    .clicked()
+                    && let Some(path) = path
+                {
+                    *self = Self::stage_local(path);
+                    ui.ctx().request_repaint();
+                    return None;
+                }
             }
             Self::Checking(rx) => {
                 ui.spinner();
@@ -256,6 +379,7 @@ impl Picker {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn file_clip_local_rejects_non_files_and_oversize() {
     for rejected in [
@@ -290,6 +414,7 @@ fn file_clip_local_rejects_non_files_and_oversize() {
     assert!(inspect(&path).is_some());
 }
 
+#[cfg(windows)]
 #[test]
 fn file_clip_local_rejects_replacement_between_drop_and_read() {
     let own = drop_fixture();

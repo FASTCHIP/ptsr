@@ -12,6 +12,13 @@
 //! reports it for the same queue and job id.
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+pub(crate) mod cups;
+pub(crate) mod pdf;
+mod preview;
+pub(crate) fn can_export(data: &[u8]) -> bool {
+    preview::layout(data).is_some()
+}
 mod queue;
 pub(crate) mod spool;
 #[cfg(any(windows, test))]
@@ -144,6 +151,7 @@ pub(crate) struct Selection {
     checking: Option<CheckInFlight>,
     checked: Option<Checked>,
     consent: bool,
+    preview: Option<usize>,
     failure: Option<SelectionFailure>,
 }
 
@@ -172,6 +180,7 @@ impl Selection {
             checking: None,
             checked: None,
             consent: false,
+            preview: None,
             failure: None,
         }
     }
@@ -315,6 +324,8 @@ impl Selection {
                             "Виртуальный принтер: очередь в памяти, не ранее чем через 5 с — новый файл .prn в указанной папке. Не системная печать. Не закрывайте приложение до завершения.",
                             "Virtual printer: in-memory queue, then a new .prn file in this folder after at least 5 s. No system printing. Keep the application open until completion.",
                         ));
+                    } else if queue.text_only() && info.id.as_str().starts_with("cups:") {
+                        ui.small(t("Локальная очередь CUPS: текст будет преобразован в PDF. Проверьте назначение, включая сетевые принтеры.","Local CUPS queue: text is converted to PDF. Verify the destination, including network printers."));
                     } else if queue.text_only() {
                         ui.small(t(
                             "Windows USB · Системная печать UTF-8 (ASCII и русские буквы): до 8 страниц по 48 строк, до 72 знаков в строке, LF/CRLF, возможен конечный FF. Не RAW.",
@@ -532,7 +543,6 @@ impl Selection {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn awaiting_reply(&self) -> bool {
         self.loading.is_some() || self.verifying.is_some()
     }

@@ -408,6 +408,26 @@ fn controller_same_labels_count_each_adapter_open_and_share_no_state() {
 }
 
 #[test]
+#[cfg(any(windows, target_os = "linux"))]
+fn d6_usb_opt_in_is_desktop_only_and_respects_policy() {
+    let (_, mut setup) = peripherals::desktop_adapters(None);
+    let offers = peripherals::peripheral_offers(&setup);
+    assert_eq!(offers.usb_discovery(), Some(false));
+    assert_eq!(offers.support(Kind::Usb), Support::NoTransport);
+    setup.policy.block(Kind::Usb);
+    assert_eq!(peripherals::peripheral_offers(&setup).usb_discovery(), None);
+    let (tx, _) = std::sync::mpsc::sync_channel(2);
+    let mut watch = None;
+    assert!(peripherals::set_usb_discovery(&Bus(tx), &setup, &mut watch, true).is_err());
+    assert!(watch.is_none());
+    let backend = Arc::new(FakeBackend::new(vec![]));
+    assert_eq!(
+        peripherals::peripheral_offers(&self::setup(backend)).usb_discovery(),
+        None
+    );
+}
+
+#[test]
 fn desktop_launch_registers_one_synthetic_reader_and_never_offers_usb_or_token() {
     let home = tempfile::tempdir().unwrap();
     let profile = saved_empty_username_profile(home.path());

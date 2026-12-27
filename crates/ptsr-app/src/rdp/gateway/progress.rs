@@ -74,6 +74,17 @@ pub(super) fn fault(lane: &Lane, fault: Fault) -> String {
             "Провайдер отклонил вход на RD Gateway. Цель не открывалась, NLA не начиналась.",
             "RD Gateway sign-in provider refused authorization. Target was not opened and NLA did not start.",
         ),
+        Fault::GatewayStep(stage, category, code) => {
+            let status = match code {
+                Some(n) if category == "HTTP" => format!(" HTTP {n}"),
+                Some(n) => format!(" 0x{n:08X}"),
+                None => String::new(),
+            };
+            lane.text(
+                &format!("Канал RD Gateway прерван [GW:{stage}]{status} ({category})."),
+                &format!("RD Gateway channel interrupted [GW:{stage}]{status} ({category})."),
+            )
+        }
         Fault::Channel(stage) => lane.text(
             &format!("Канал RD Gateway прерван на этапе {stage}."),
             &format!("RD Gateway channel interrupted at {stage}."),

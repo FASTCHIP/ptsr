@@ -300,6 +300,108 @@ fn auth_request<'a>(mode: Nla, deadline: Instant, cancelled: &'a AtomicBool) -> 
 }
 
 #[test]
+fn d7_credentialless_encoder_produces_only_empty_fields() {
+    use ironrdp_connector::sspi::{
+        AuthIdentityBuffers, CredentialsBuffers,
+        credssp::{CredSspMode, write_ts_credentials},
+    };
+    // Synthetic identity marker, no password or key material. The positive
+    // control must carry the marker; the one-shot encoding must not.
+    let source = CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
+        user: "AB".into(),
+        ..Default::default()
+    });
+    let plain = write_ts_credentials(&source, CredSspMode::WithCredentials).unwrap();
+    assert!(plain.windows(4).any(|p| p == [65, 0, 66, 0]));
+    let card = write_ts_credentials(&source, CredSspMode::CredentialLess).unwrap();
+    // Independent MS-CSSP TSPasswordCreds: zero-length domain, user and password.
+    assert_eq!(
+        card.as_slice(),
+        &[
+            0x30, 0x17, 0xa0, 3, 2, 1, 1, 0xa1, 0x10, 4, 0x0e, 0x30, 0x0c, 0xa0, 2, 4, 0, 0xa1, 2,
+            4, 0, 0xa2, 2, 4, 0
+        ]
+    );
+}
+
+#[test]
+fn d7_card_path_only_after_restricted_mode_and_strict_kerberos() {
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    for (flag, mode) in [
+        (false, Nla::SystemKerberosOnly),
+        (true, Nla::Ntlm),
+        (true, Nla::ConfirmNtlm),
+        (true, Nla::KerberosOnly { kdc_port: 1088 }),
+    ] {
+        let mut io = FakeIo::success();
+        let result = authenticate_card(
+            &mut io,
+            flag,
+            mode,
+            deadline,
+            &AtomicBool::new(false),
+            |_| panic!("credential prompt before policy"),
+        );
+        assert_eq!(result, Err(Failure::Unconfirmed));
+        assert!(io.sent.is_empty() && io.activated == 0);
+    }
+    let mut io = FakeIo::success();
+    let cancelled = AtomicBool::new(true);
+    let result = authenticate_card(
+        &mut io,
+        true,
+        Nla::SystemKerberosOnly,
+        deadline,
+        &cancelled,
+        |_| panic!("late prompt"),
+    );
+    assert_eq!(result, Err(Failure::Cancelled));
+    assert!(io.sent.is_empty());
+}
+#[test]
+fn d7_card_activation_needs_completed_matching_attempt_no_password_retry() {
+    let mode = Nla::SystemKerberosOnly;
+    for confirmed in [
+        package::Confirmed::Kerberos,
+        package::Confirmed::Ntlm,
+        package::Confirmed::Unknown,
+    ] {
+        let mut io = FakeIo::success();
+        let factory = ScriptFactory::new(vec![Ok(Script {
+            confirmed,
+            kdc: false,
+        })]);
+        let result = authenticate_card(
+            &mut io,
+            true,
+            mode,
+            Instant::now() + AUTH_TIMEOUT,
+            &AtomicBool::new(false),
+            |id| {
+                factory.open(
+                    id,
+                    mode,
+                    "desk.lab.invalid",
+                    "test@lab.invalid",
+                    SecretText::new(String::new()),
+                    vec![1; 32],
+                )
+            },
+        );
+        assert_eq!(factory.opened.load(Ordering::Acquire), 1);
+        assert!(io.kdc.is_empty());
+        if confirmed == package::Confirmed::Kerberos {
+            assert_eq!(result, Ok((crate::Protocol::Kerberos, ())));
+            assert_eq!(io.activated, 1);
+        } else {
+            assert_eq!(result, Err(Failure::Unconfirmed));
+            assert_eq!(io.activated, 0);
+            assert!(io.sent.iter().all(|m| m.auth_info.is_none()));
+        }
+    }
+}
+
+#[test]
 fn d9_late_confirmation_must_not_send_final() {
     let factory = ScriptFactory::new(vec![Ok(Script {
         confirmed: package::Confirmed::Kerberos,

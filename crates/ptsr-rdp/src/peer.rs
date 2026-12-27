@@ -132,6 +132,7 @@ pub struct Candidate {
     fingerprint: String,
 }
 pub struct Trusted {
+    pub(super) card_login: bool,
     /// Stops the separate KDC transport when the owner interrupts this socket.
     pub(super) cancelled: Arc<std::sync::atomic::AtomicBool>,
     pub(super) wire: StreamOwned<ClientConnection, Channel>,
@@ -275,8 +276,24 @@ pub fn inspect_channel(
     known: Option<String>,
     ip_warning: bool,
 ) -> Result<Candidate, Error> {
-    let (conn, confirm, mismatch) = negotiate_tls(&mut socket, &host, known, ip_warning)?;
+    let (conn, confirm, mismatch) = negotiate_tls(&mut socket, &host, known, ip_warning, false)?;
     candidate(conn, socket, host, confirm, mismatch)
+}
+
+/// Separate one-shot transport. Never accept TLS-only, an IP exception, or
+/// ordinary HYBRID without explicit Restricted Admin support.
+pub fn inspect_card_channel(
+    mut socket: Channel,
+    host: String,
+    known: Option<String>,
+) -> Result<Candidate, Error> {
+    let (conn, confirm, mismatch) = negotiate_tls(&mut socket, &host, known, false, true)?;
+    if mismatch {
+        return Err(Error::InvalidPin);
+    }
+    let mut result = candidate(conn, socket, host, confirm, false)?;
+    result.socket.card_login = true;
+    Ok(result)
 }
 
 fn negotiate_tls(
@@ -284,13 +301,18 @@ fn negotiate_tls(
     host: &str,
     known: Option<String>,
     ip_warning: bool,
+    card: bool,
 ) -> Result<(ClientConnection, [u8; CONFIRM_SIZE], bool), Error> {
     let mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::InvalidPin)?;
     socket.set_read_timeout(Some(Duration::from_secs(8)))?;
     socket.set_write_timeout(Some(Duration::from_secs(8)))?;
-    let (mode, confirm) =
-        negotiate_request(socket, SecurityProtocol::SSL | SecurityProtocol::HYBRID)?;
+    let advertised = SecurityProtocol::SSL | SecurityProtocol::HYBRID;
+    let (mode, confirm) = if card {
+        crate::negotiate_mode(socket, advertised, true)?
+    } else {
+        negotiate_request(socket, advertised)?
+    };
     if mode != NlaMode::Hybrid {
         return Err(Error::NlaRequired);
     }
@@ -366,6 +388,7 @@ fn candidate(
         mismatch,
         fingerprint: fp,
         socket: Trusted {
+            card_login: false,
             cancelled: Arc::default(),
             wire: StreamOwned::new(conn, socket),
             confirm,

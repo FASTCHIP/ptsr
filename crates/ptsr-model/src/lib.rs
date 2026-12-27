@@ -744,6 +744,10 @@ pub enum Command {
         cols: u16,
         rows: u16,
     },
+    /// Start or stop explicit USB discovery. This does not grant a device.
+    SetUsbDiscovery {
+        enabled: bool,
+    },
     /// Refresh the catalog without granting access.
     QueryPeripheralOffers {
         request: u64,
@@ -756,6 +760,21 @@ pub enum Command {
         rows: u16,
         descriptor: rdp::peripheral::Descriptor,
         permit: rdp::peripheral::Permit,
+    },
+    /// Separate one-shot action; no profile defaults are changed.
+    ConnectResources {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        resources: Box<rdp::SessionResources>,
+    },
+    ConnectWindowsCard {
+        pane: PaneId,
+        target: ProfileMeta,
+        cols: u16,
+        rows: u16,
+        grant: rdp::card::Grant,
     },
     /// Offer only the fixed virtual reader for this attempt. A request is not a receipt.
     ConnectReaderOnce {
@@ -853,6 +872,8 @@ pub enum Command {
         request: u64,
         accept: bool,
     },
+    CheckLocalProtection,
+    BackupLocalProfile(PathBuf),
     ReadSecurityOverview {
         request: u64,
     },
@@ -1566,8 +1587,11 @@ impl fmt::Debug for Command {
             Self::ConnectPrintOnce { .. } => "ConnectPrintOnce",
             Self::PrepareFileClip { .. } => "PrepareFileClip",
             Self::ConnectRdpRestricted { .. } => "ConnectRdpRestricted",
+            Self::SetUsbDiscovery { .. } => "SetUsbDiscovery",
             Self::QueryPeripheralOffers { .. } => "QueryPeripheralOffers",
             Self::ConnectPeripheralOnce { .. } => "ConnectPeripheralOnce",
+            Self::ConnectResources { .. } => "ConnectResources",
+            Self::ConnectWindowsCard { .. } => "ConnectWindowsCard",
             Self::ConnectReaderOnce { .. } => "ConnectReaderOnce",
             Self::ConnectToneOnce { .. } => "ConnectToneOnce",
             Self::ConnectDuplexOnce { .. } => "ConnectDuplexOnce",
@@ -1615,6 +1639,8 @@ impl fmt::Debug for Command {
             Self::CompareDirs { .. } => "CompareDirs",
             Self::CheckPair { .. } => "CheckPair",
             Self::SyncLocal { .. } => "SyncLocal",
+            Self::CheckLocalProtection => "CheckLocalProtection",
+            Self::BackupLocalProfile(_) => "BackupLocalProfile",
             Self::ReadSecurityOverview { .. } => "ReadSecurityOverview",
             Self::RevokeRdpDrives { .. } => "RevokeRdpDrives",
             Self::RevokeRdpText { .. } => "RevokeRdpText",

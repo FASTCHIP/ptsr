@@ -297,8 +297,9 @@ impl PtsrApp {
                 }
             }
             match desktop.print_controls(ui, lang, blocked, pane) {
-                crate::rdp_view::PrintControl::Save => {
+                crate::rdp_view::PrintControl::Save(pdf) => {
                     self.dialog = Some(Dialog::SavePrint {
+                        pdf,
                         pane,
                         selection: Default::default(),
                         failed: false,

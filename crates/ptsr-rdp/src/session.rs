@@ -1,6 +1,15 @@
 //! An owned RDP desktop on the already-approved TLS socket.
 mod audin;
 mod auth;
+#[cfg(windows)]
+mod card;
+#[cfg(windows)]
+pub use auth::CardLogin;
+#[cfg(windows)]
+pub use card::inserted_readers;
+mod devices;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod urbdrc;
 pub use auth::system_kerberos_available;
 pub mod clipboard;
 mod desktop;
@@ -180,7 +189,7 @@ struct DesktopState {
     mechanism: crate::Protocol,
     topology: display::Topology,
     display_event: Option<DisplayEvent>,
-    stage: ActiveStage,
+    stage: devices::Channels,
     image: DecodedImage,
     input: input::Encoder,
     pointer: input::PointerState,
@@ -346,10 +355,50 @@ impl Desktop {
         channels: (Option<Rdpdr>, Option<Audio>),
         files: Option<ptsr_model::rdp::clipboard::files::FileLink>,
     ) -> Result<Self, Failure> {
+        Self::open_session(
+            tls,
+            username,
+            auth::Method::Password(secret),
+            resolution,
+            options,
+            channels,
+            files,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn login_with_card(
+        tls: Trusted,
+        username: &str,
+        card: CardLogin,
+        resolution: ptsr_model::rdp::Resolution,
+        options: ptsr_model::rdp::Options,
+        device: Option<Rdpdr>,
+    ) -> Result<Self, Failure> {
+        Self::open_session(
+            tls,
+            username,
+            auth::Method::WindowsCard(card),
+            resolution,
+            options,
+            (device, None),
+            None,
+        )
+    }
+
+    fn open_session(
+        tls: Trusted,
+        username: &str,
+        method: auth::Method,
+        resolution: ptsr_model::rdp::Resolution,
+        options: ptsr_model::rdp::Options,
+        channels: (Option<Rdpdr>, Option<Audio>),
+        files: Option<ptsr_model::rdp::clipboard::files::FileLink>,
+    ) -> Result<Self, Failure> {
         let (wire, ready, mechanism) = auth::connect(
             tls,
             username,
-            secret,
+            method,
             resolution,
             (options, files),
             channels.0,
@@ -396,7 +445,7 @@ impl Desktop {
             mechanism,
             topology: display::Topology::new(layout),
             display_event: None,
-            stage,
+            stage: devices::Channels::new(stage),
             image: DecodedImage::new(PixelFormat::RgbA32, width, height),
             input,
             pointer: input::PointerState::default(),
@@ -484,8 +533,62 @@ impl Desktop {
         LayoutRequest::Waiting
     }
 
+    #[cfg(windows)]
+    fn flush_card(&mut self) -> Result<(), Failure> {
+        let Some(channel) = self.state.stage.get_svc_processor_mut::<Rdpdr>() else {
+            return Ok(());
+        };
+        let frames = channel.poll_card();
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let messages = frames.into_iter().map(SvcMessage::from).collect();
+        let bytes = self
+            .state
+            .stage
+            .process_svc_processor_messages(SvcProcessorMessages::<Rdpdr>::new(messages))
+            .map_err(|_| Failure::Transport)?;
+        if self
+            .state
+            .stage
+            .get_svc_processor_mut::<Rdpdr>()
+            .is_some_and(|c| c.card_live())
+        {
+            self.frames
+                .wire
+                .send(&bytes)
+                .map_err(|_| Failure::Transport)?;
+        }
+        Ok(())
+    }
+
+    /// Install one consented fixture before processing the server's DVC CREATE.
+    /// No extra static channel, automatic selection or login-time discovery.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn attach_usb(
+        &mut self,
+        usb: urbdrc::UsbDvc,
+    ) -> Result<(), ptsr_model::rdp::peripheral::Refusal> {
+        use ptsr_model::rdp::peripheral::Refusal;
+        if self.closed {
+            return Err(Refusal::Denied);
+        }
+        self.state.stage.attach_usb(usb)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn send_usb(&mut self) -> Result<(), Failure> {
+        self.state
+            .stage
+            .send_usb(|bytes| self.frames.wire.send(bytes).map_err(|_| Failure::Transport))
+    }
+
     // Pump only after processing the inbound DVC state and sending its replies.
     fn send_audio_input(&mut self) -> Result<(), Failure> {
+        #[cfg(windows)]
+        self.flush_card()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        self.send_usb()?;
         let Some(mut channel) = self.state.stage.get_dvc_mut::<audin::Audin>() else {
             return Ok(());
         };
@@ -868,7 +971,7 @@ impl Desktop {
         };
         let result = write_frames(&mut writer, frames);
         if result.is_err() {
-            self.stop_clipboard_files();
+            self.finish_channels();
         }
         result
     }
@@ -880,6 +983,12 @@ impl Desktop {
     }
 
     fn finish_channels(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        self.state.stage.release_usb();
+        #[cfg(windows)]
+        if let Some(channel) = self.state.stage.get_svc_processor_mut::<Rdpdr>() {
+            channel.stop_card();
+        }
         self.stop_clipboard_files();
         if let Some(mut channel) = self.state.stage.get_dvc_mut::<audin::Audin>() {
             channel.processor_mut().finish();

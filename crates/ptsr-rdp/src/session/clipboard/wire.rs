@@ -1,4 +1,4 @@
-use ptsr_model::rdp::clipboard::files::{MemoryFile, valid};
+use ptsr_model::rdp::clipboard::files::{FileList, MAX_BATCH, checked_list};
 
 pub const SIZE: u32 = 1;
 pub const RANGE: u32 = 2;
@@ -41,43 +41,65 @@ pub fn format(body: &[u8]) -> Option<u32> {
     Some(id)
 }
 
-// cItems followed by one 592-byte FILEDESCRIPTORW. Require explicit
-// FD_ATTRIBUTES | FD_FILESIZE and only a normal, non-reparse file.
-pub fn descriptor(file: &MemoryFile) -> Vec<u8> {
-    let mut body = vec![0; 596];
-    body[0] = 1;
-    body[4] = 0x44;
-    body[40] = 0x80;
-    body[72..76].copy_from_slice(&(file.bytes.len() as u32).to_le_bytes());
-    let (units, _) = body[76..].as_chunks_mut::<2>();
-    for (out, unit) in units.iter_mut().zip(file.name.encode_utf16()) {
-        out.copy_from_slice(&unit.to_le_bytes());
+// The remote name is display data only; never use it as a local path.
+pub fn descriptors(files: &[(String, usize)]) -> Vec<u8> {
+    let mut body = (files.len() as u32).to_le_bytes().to_vec();
+    for (name, size) in files {
+        let mut row = [0u8; 592];
+        row[0] = 0x44;
+        row[36] = 0x80;
+        row[68..72].copy_from_slice(&(*size as u32).to_le_bytes());
+        for (out, unit) in row[72..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(name.encode_utf16())
+        {
+            out.copy_from_slice(&unit.to_le_bytes());
+        }
+        body.extend_from_slice(&row);
     }
     packet(5, 1, &body)
 }
-
-pub fn metadata(body: &[u8]) -> Option<(String, usize)> {
-    if body.len() != 596
-        || word(body, 0) != 1
-        || word(body, 4) != 0x44
-        || word(body, 40) != 0x80
-        || word(body, 68) != 0
-    {
+pub fn metadata_list(body: &[u8]) -> Option<FileList> {
+    if body.len() < 4 {
         return None;
     }
-    let size = word(body, 72) as usize;
-    let units: Vec<_> = body[76..]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect();
-    let end = units.iter().position(|u| *u == 0)?;
-    if units[end..].iter().any(|u| *u != 0) {
+    let count = word(body, 0) as usize;
+    if !(1..=MAX_BATCH).contains(&count) || body.len() != 4 + count * 592 {
         return None;
     }
-    let name = String::from_utf16(&units[..end]).ok()?;
-    valid(&name, size).then_some((name, size))
+    let mut rows = Vec::with_capacity(count);
+    for row in body[4..].as_chunks::<592>().0 {
+        if word(row, 0) & 0x44 != 0x44
+            || word(row, 0) & !0x8000_407c != 0
+            || !matches!(word(row, 36), 0x80 | 0x01 | 0x20 | 0x21)
+            || word(row, 64) != 0
+        {
+            return None;
+        }
+        let units: Vec<_> = row[72..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let end = units.iter().position(|v| *v == 0)?;
+        if units[end..].iter().any(|u| *u != 0) {
+            return None;
+        }
+        rows.push((
+            String::from_utf16(&units[..end]).ok()?,
+            word(row, 68) as usize,
+        ));
+    }
+    checked_list(&rows)?;
+    Some(rows)
+}
+pub fn indexed(index: usize, id: u32, kind: u32, offset: usize, count: usize) -> Vec<u8> {
+    let mut msg = request(id, kind, offset, count);
+    msg[12..16].copy_from_slice(&(index as u32).to_le_bytes());
+    msg
 }
 
 pub fn request(id: u32, kind: u32, offset: usize, count: usize) -> Vec<u8> {

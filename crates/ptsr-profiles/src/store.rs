@@ -10,6 +10,7 @@ use std::{
 
 use crate::{Error, Result, data::*, storage, vault::Credential};
 
+mod backup;
 mod macros;
 mod rdp;
 mod recovery;

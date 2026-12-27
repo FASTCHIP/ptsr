@@ -1384,22 +1384,25 @@ enum State {
 }
 
 enum Peripheral {
-    Printer(Printer),
     Reader(Reader),
+    #[cfg(windows)]
+    Card(Box<super::card::Bridge>),
 }
 
 impl Peripheral {
     fn capability(&self) -> u16 {
         match self {
-            Self::Printer(_) => CAP_PRINTER_TYPE,
             Self::Reader(_) => CAP_SMARTCARD_TYPE,
+            #[cfg(windows)]
+            Self::Card(_) => CAP_SMARTCARD_TYPE,
         }
     }
 
     fn available(&self) -> bool {
         match self {
-            Self::Printer(_) => true,
             Self::Reader(reader) => reader.available(),
+            #[cfg(windows)]
+            Self::Card(card) => card.available(),
         }
     }
 }
@@ -1407,6 +1410,7 @@ impl Peripheral {
 /// Обработчик клиентской стороны `rdpdr`.
 pub struct Rdpdr {
     drive: Option<Box<Drive>>,
+    printer: Option<Printer>,
     peripheral: Option<Peripheral>,
     state: State,
     client_name: String,
@@ -1425,7 +1429,37 @@ impl Rdpdr {
     }
     /// Keep the admitted drive and its existing access policy, not a reopened path.
     pub fn printer_with_drive(sink: Box<dyn super::PrintSink>, drive: Option<Drive>) -> Self {
-        Self::with_devices(drive, Some(Peripheral::Printer(Printer::new(sink))))
+        let mut ch = Self::with_devices(drive, None);
+        ch.printer = Some(Printer::new(sink));
+        ch
+    }
+    #[cfg(windows)]
+    pub fn windows_card(
+        grant: ptsr_model::rdp::card::Grant,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, super::Failure> {
+        let bridge = super::card::Bridge::open(grant, stop)?;
+        Ok(Self::with_devices(
+            None,
+            Some(Peripheral::Card(Box::new(bridge))),
+        ))
+    }
+    #[cfg(windows)]
+    pub(super) fn poll_card(&mut self) -> Vec<Vec<u8>> {
+        match &mut self.peripheral {
+            Some(Peripheral::Card(c)) => c.poll(),
+            _ => Vec::new(),
+        }
+    }
+    #[cfg(windows)]
+    pub(super) fn stop_card(&mut self) {
+        if let Some(Peripheral::Card(c)) = &mut self.peripheral {
+            c.close();
+        }
+    }
+    #[cfg(windows)]
+    pub(super) fn card_live(&self) -> bool {
+        matches!(&self.peripheral,Some(Peripheral::Card(c)) if c.available())
     }
     pub fn reader(source: Box<dyn super::ReaderSource>) -> Self {
         Self::with_devices(None, Some(Peripheral::Reader(Reader::new(source))))
@@ -1454,6 +1488,7 @@ impl Rdpdr {
     fn with_devices(drive: Option<Drive>, peripheral: Option<Peripheral>) -> Self {
         Self {
             drive: drive.map(Box::new),
+            printer: None,
             peripheral,
             state: State::WaitAnnounce,
             client_name: String::from("ptsr"),
@@ -1463,6 +1498,24 @@ impl Rdpdr {
     }
 
     /// Имя компьютера в ClientNameRequest: короткое, без имени хоста.
+    /// Attach additional authorized channels before the first PDU. Device IDs
+    /// and lifetime stay independent; do not replace or re-arm a live grant.
+    pub fn with_resources(
+        mut self,
+        drive: Option<Drive>,
+        print: Option<Box<dyn super::PrintSink>>,
+    ) -> Option<Self> {
+        if self.state != State::WaitAnnounce
+            || self.drive.is_some()
+            || self.printer.is_some()
+            || self.peripheral.is_none()
+        {
+            return None;
+        }
+        self.drive = drive.map(Box::new);
+        self.printer = print.map(Printer::new);
+        Some(self)
+    }
     pub fn with_client_name(mut self, name: &str) -> Self {
         self.client_name = name.to_owned();
         self
@@ -1514,21 +1567,24 @@ impl Rdpdr {
     /// CREATE/WRITE that arrive afterwards are denied, while the drive (if any)
     /// keeps its handles and permissions.
     pub fn stop_printer(&mut self) {
-        if let Some(Peripheral::Printer(p)) = &mut self.peripheral {
+        if let Some(p) = &mut self.printer {
             p.revoke();
-            self.peripheral = None;
+            self.printer = None;
         }
     }
 
     /// Whether a printer grant is still present in this channel.
     pub fn has_printer(&self) -> bool {
-        matches!(self.peripheral, Some(Peripheral::Printer(_)))
+        self.printer.is_some()
     }
 
     /// Общий набор возможностей и по одному на каждое устройство.
     fn capability_response(&self) -> Vec<u8> {
         let peripheral = self.peripheral.as_ref().filter(|device| device.available());
-        let count = 1 + u16::from(self.drive.is_some()) + u16::from(peripheral.is_some());
+        let count = 1
+            + u16::from(self.drive.is_some())
+            + u16::from(peripheral.is_some())
+            + u16::from(self.has_printer());
         let mut out =
             Vec::with_capacity(8 + usize::from(GENERAL_CAPSET_BODY + count * CAPSET_HEADER_LEN));
         out.extend_from_slice(&rdpdr::COMPONENT_CORE.to_le_bytes());
@@ -1543,9 +1599,13 @@ impl Rdpdr {
         out.extend_from_slice(&1u16.to_le_bytes()); // protocolMajorVersion
         out.extend_from_slice(&0x000Cu16.to_le_bytes()); // protocolMinorVersion (RDP6X)
         let mut io = if self.drive.is_some() { IO_CODE_1 } else { 0 };
+        if self.has_printer() {
+            io |= 0x15;
+        }
         io |= match peripheral {
-            Some(Peripheral::Printer(_)) => 0x15, // CREATE, CLOSE and WRITE
-            Some(Peripheral::Reader(_)) => 0x80,  // DEVICE_CONTROL
+            Some(Peripheral::Reader(_)) => 0x80, // DEVICE_CONTROL
+            #[cfg(windows)]
+            Some(Peripheral::Card(_)) => 0x80,
             None => 0,
         };
         out.extend_from_slice(&io.to_le_bytes());
@@ -1562,6 +1622,9 @@ impl Rdpdr {
         if self.drive.is_some() {
             append(CAP_DRIVE_TYPE, DRIVE_CAPABILITY_VERSION_02);
         }
+        if self.has_printer() {
+            append(CAP_PRINTER_TYPE, 1);
+        }
         if let Some(device) = peripheral {
             append(device.capability(), 1);
         }
@@ -1569,13 +1632,21 @@ impl Rdpdr {
     }
 
     fn announce_devices(&mut self) -> Vec<u8> {
-        let mut devices = Vec::with_capacity(2);
+        let mut devices = Vec::with_capacity(3);
         if let Some(drive) = self.drive() {
             devices.push(drive.announce());
         }
+        if self.has_printer() {
+            devices.push(printer::announce());
+        }
         if let Some(device) = &mut self.peripheral {
             match device {
-                Peripheral::Printer(_) => devices.push(printer::announce()),
+                #[cfg(windows)]
+                Peripheral::Card(card) => {
+                    if card.announce() {
+                        devices.push(reader::announce());
+                    }
+                }
                 Peripheral::Reader(reader) => {
                     if reader.announce() {
                         devices.push(reader::announce());
@@ -1612,16 +1683,21 @@ impl Rdpdr {
     ) -> Vec<u8> {
         // A file and a print job may have the same FileId. Never retry an IRP
         // on a different device when the selected service denies it.
-        let (status, payload) = match (self.state, &mut self.drive, &mut self.peripheral) {
-            (State::Ready, Some(drive), _) if device_id == drive.device_id() => {
+        let (status, payload) = match (
+            self.state,
+            &mut self.drive,
+            &mut self.peripheral,
+            &mut self.printer,
+        ) {
+            (State::Ready, Some(drive), _, _) if device_id == drive.device_id() => {
                 drive.service(major_function, minor_function, file_id, body)
             }
-            (State::Ready, _, Some(Peripheral::Reader(reader)))
+            (State::Ready, _, Some(Peripheral::Reader(reader)), _)
                 if device_id == reader::DEVICE && major_function == rdpdr::IRP_DEVICE_CONTROL =>
             {
                 reader.service(minor_function, file_id, body)
             }
-            (State::Ready, _, Some(Peripheral::Printer(p))) if device_id == printer::DEVICE => {
+            (State::Ready, _, _, Some(p)) if device_id == printer::DEVICE => {
                 p.service(major_function, minor_function, file_id, body)
             }
             _ => {
@@ -1682,7 +1758,7 @@ impl SvcProcessor for Rdpdr {
     fn process(&mut self, payload: &[u8]) -> ironrdp_pdu::PduResult<Vec<SvcMessage>> {
         let Ok(pdu) = rdpdr::decode(payload) else {
             // A broken IRP must not turn a partial print job into a successful CLOSE.
-            if let Some(Peripheral::Printer(p)) = &mut self.peripheral {
+            if let Some(p) = &mut self.printer {
                 p.confirm(false);
             }
             return Ok(Vec::new());
@@ -1705,9 +1781,17 @@ impl SvcProcessor for Rdpdr {
                 if let Some(drive) = self.drive_mut() {
                     drive.restart();
                 }
+                if let Some(p) = &mut self.printer {
+                    p.confirm(false);
+                }
                 match &mut self.peripheral {
-                    Some(Peripheral::Printer(p)) => p.confirm(false),
                     Some(Peripheral::Reader(reader)) if restarted => reader.reset(),
+                    #[cfg(windows)]
+                    Some(Peripheral::Card(c)) => {
+                        if restarted {
+                            c.close();
+                        }
+                    }
                     Some(Peripheral::Reader(_)) | None => {}
                 }
                 out.push(rdpdr::encode(&Pdu::ClientIdConfirm {
@@ -1738,38 +1822,49 @@ impl SvcProcessor for Rdpdr {
                     .as_ref()
                     .filter(|device| device.available())
                     .map(Peripheral::capability);
-                let wait_for_logon = match server_capabilities(&body, required) {
-                    CapsCheck::Accepted(wait_for_logon) => wait_for_logon,
-                    CapsCheck::MissingRequired { wait_for_logon, .. } if matches!(&self.peripheral, Some(Peripheral::Reader(reader)) if reader.is_permitted()) =>
-                    {
-                        if let Some(Peripheral::Reader(reader)) = &mut self.peripheral {
-                            reader.refuse(Refusal::ServerDenied);
+                // Check the complete capability vector before mutating any grant.
+                let reader_check = server_capabilities(&body, required);
+                let printer_check = if self.printer.is_some() {
+                    Some(server_capabilities(&body, Some(CAP_PRINTER_TYPE)))
+                } else {
+                    None
+                };
+                if matches!(printer_check, Some(CapsCheck::Malformed)) {
+                    return Ok(Vec::new());
+                }
+                let wait_for_logon = match reader_check {
+                    CapsCheck::Accepted(wait) => wait,
+                    CapsCheck::MissingRequired { wait_for_logon, .. } => {
+                        match &mut self.peripheral {
+                            #[cfg(windows)]
+                            Some(Peripheral::Card(c)) => c.close(),
+                            Some(Peripheral::Reader(reader)) if reader.is_permitted() => {
+                                reader.refuse(Refusal::ServerDenied)
+                            }
+                            _ => return Ok(Vec::new()),
                         }
-                        wait_for_logon
-                    }
-                    CapsCheck::MissingRequired {
-                        wait_for_logon,
-                        drive_v2,
-                    } => {
-                        let Some(Peripheral::Printer(p)) = &mut self.peripheral else {
-                            return Ok(Vec::new());
-                        };
-                        if self.server_caps != ServerCaps::Missing {
-                            return Ok(Vec::new());
-                        }
-                        // Only an explicitly offered, already admitted drive can
-                        // proceed independently. Do not advertise PRN1 or allow
-                        // a late device reply to resurrect this grant.
-                        if !drive_v2 || self.drive.is_none() {
-                            p.capability_missing();
-                            return Ok(Vec::new());
-                        }
-                        p.unsupported();
-                        self.peripheral = None;
                         wait_for_logon
                     }
                     CapsCheck::Malformed => return Ok(Vec::new()),
                 };
+                if let Some(CapsCheck::MissingRequired { drive_v2, .. }) = printer_check {
+                    if self.server_caps != ServerCaps::Missing {
+                        return Ok(Vec::new());
+                    }
+                    let Some(p) = &mut self.printer else {
+                        return Ok(Vec::new());
+                    };
+                    let reader_active = self.peripheral.as_ref().is_some_and(Peripheral::available);
+                    if (!drive_v2 || self.drive.is_none()) && !reader_active {
+                        p.capability_missing();
+                        return Ok(Vec::new());
+                    }
+                    if !drive_v2 {
+                        self.drive = None;
+                    }
+                    p.unsupported();
+                    self.printer = None;
+                }
                 out.push(self.capability_response());
                 if self.server_caps == ServerCaps::Missing {
                     self.server_caps = if wait_for_logon {
@@ -1794,6 +1889,20 @@ impl SvcProcessor for Rdpdr {
                 body,
                 ..
             } => {
+                #[cfg(windows)]
+                if self.state == State::Ready
+                    && device_id == reader::DEVICE
+                    && file_id == 0
+                    && minor_function == 0
+                    && major_function == rdpdr::IRP_DEVICE_CONTROL
+                    && let Some(Peripheral::Card(c)) = &mut self.peripheral
+                {
+                    return Ok(c
+                        .receive(completion_id, &body)
+                        .into_iter()
+                        .map(SvcMessage::from)
+                        .collect());
+                }
                 out.push(self.io_request(
                     device_id,
                     file_id,
@@ -1810,12 +1919,16 @@ impl SvcProcessor for Rdpdr {
                 if let Some(Peripheral::Reader(reader)) = &mut self.peripheral {
                     reader.confirm(result_code == STATUS_SUCCESS);
                 }
+                #[cfg(windows)]
+                if let Some(Peripheral::Card(c)) = &mut self.peripheral {
+                    c.confirm(result_code == STATUS_SUCCESS);
+                }
             }
             Pdu::DeviceReply {
                 device_id: printer::DEVICE,
                 result_code,
             } if self.state == State::Ready => {
-                if let Some(Peripheral::Printer(p)) = &mut self.peripheral {
+                if let Some(p) = &mut self.printer {
                     if result_code == STATUS_SUCCESS {
                         p.confirm(true);
                     } else {
@@ -4723,6 +4836,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn smartcard_drive_and_print_are_independent_on_one_channel() {
+        struct Sink;
+        impl super::super::PrintSink for Sink {
+            fn accept(&mut self, _: &[u8]) -> bool {
+                panic!("not submitted")
+            }
+        }
+        for with_print in [true, false] {
+            let drive = Drive::configured(PathBuf::new(), "P:", None).unwrap();
+            let expected = drive.announce();
+            let mut channel = Rdpdr::reader(Box::new(PermitReader))
+                .with_resources(Some(drive), Some(Box::new(Sink)))
+                .unwrap();
+            channel.process(&server_announce()).unwrap();
+            channel.process(&confirm_id()).unwrap();
+            let mut caps = server_capability_card();
+            caps[4] = 3 + u8::from(with_print);
+            caps.extend_from_slice(&[4, 0, 8, 0, 2, 0, 0, 0]);
+            if with_print {
+                caps.extend_from_slice(&[2, 0, 8, 0, 1, 0, 0, 0]);
+            }
+            let replies = channel.process(&caps).unwrap();
+            let mut wanted = vec![expected];
+            if with_print {
+                wanted.push(printer::announce());
+            }
+            wanted.push(reader::announce());
+            assert_eq!(capability_count(&replies), Some(3 + u16::from(with_print)));
+            assert_eq!(announce_devices(&replies), wanted);
+            assert_eq!(channel.has_printer(), with_print);
+            channel.stop_printer();
+            assert!(channel.drive().is_some() && channel.peripheral.is_some());
+            assert!(!channel.has_printer());
+        }
+    }
     fn server_capability_card() -> Vec<u8> {
         let mut caps = server_capability();
         caps[4] = 2;
@@ -5085,6 +5234,252 @@ mod tests {
         );
         let (device, _, status, _) = scard_completion(&handler.process(&after).unwrap());
         assert_eq!((device, status), (reader::DEVICE, STATUS_INVALID_HANDLE));
+    }
+
+    #[cfg(windows)]
+    mod windows_card {
+        use super::super::super::card::fixture::{self, Probe};
+        use super::*;
+        use ptsr_model::rdp::card::{Control, State as Access};
+        fn channel() -> (Rdpdr, Control, Probe) {
+            let (bridge, ctrl, probe) = fixture::make();
+            let handler = Rdpdr::with_devices(None, Some(Peripheral::Card(Box::new(bridge))));
+            (handler, ctrl, probe)
+        }
+        fn request(h: &mut Rdpdr, id: u32, body: &[u8]) -> Vec<SvcMessage> {
+            h.process(&irp_device(
+                reader::DEVICE,
+                rdpdr::IRP_DEVICE_CONTROL,
+                0,
+                0,
+                id,
+                body,
+            ))
+            .unwrap()
+        }
+        fn open() -> (Rdpdr, Control, Probe) {
+            let (mut h, c, p) = channel();
+            h.process(&server_announce()).unwrap();
+            h.process(&confirm_id()).unwrap();
+            let reply = h.process(&server_capability_card()).unwrap();
+            assert_eq!(announce_devices(&reply), [reader::announce()]);
+            assert!(c.state() == Access::Announced);
+            assert_eq!(
+                scard_completion(&request(&mut h, 8, &scard_start())).2,
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(p.calls.load(Ordering::Acquire), 0);
+            device_reply(&mut h, reader::DEVICE, 0);
+            assert!(c.state() == Access::Accepted);
+            let (dev, id, status, buf) = scard_completion(&request(&mut h, 9, &scard_start()));
+            assert_eq!(
+                (dev, id, status, word(&buf, 20), word(&buf, 36)),
+                (reader::DEVICE, 9, 0, Some(0), Some(1))
+            );
+            (h, c, p)
+        }
+        fn connect(name: u8, share: u32) -> Vec<u8> {
+            scard_request(
+                0x0009_00b0,
+                &[
+                    0x20000,
+                    4,
+                    0x20004,
+                    share,
+                    3,
+                    2,
+                    0,
+                    2,
+                    u32::from(name),
+                    4,
+                    1,
+                ],
+            )
+        }
+        fn list(h: &mut Rdpdr, id: u32) -> Vec<u8> {
+            let (dev, cid, status, buf) = scard_completion(&request(h, id, &scard_list(1)));
+            assert_eq!(
+                (dev, cid, status, word(&buf, 20)),
+                (reader::DEVICE, id, 0, Some(0))
+            );
+            assert_eq!(&buf[36..42], &[65, 0, 0, 0, 0, 0]);
+            buf
+        }
+        #[test]
+        fn selected_token_metadata_only_and_software_signature_round_trip() {
+            use ring::signature::{ED25519, UnparsedPublicKey};
+            let (mut h, control, probe) = open();
+            assert!(!control.exchanged());
+            let groups = scard_request(0x0009_0024, &[4, 0x20000, 0, 96, 4, 1]);
+            let result = scard_completion(&request(&mut h, 10, &groups)).3;
+            assert_eq!(word(&result, 20), Some(0));
+            let wanted = utf16("SCard$DefaultReaders");
+            assert!(result.windows(wanted.len()).any(|x| x == wanted));
+            let metadata = |name: u8| {
+                scard_request(
+                    0x0009_0108,
+                    &[4, 0x20000, 0x20004, 4, 1, 2, 0, 2, u32::from(name)],
+                )
+            };
+            let calls = probe.calls.load(Ordering::Acquire);
+            assert_ne!(
+                word(
+                    &scard_completion(&request(&mut h, 11, &metadata(b'B'))).3,
+                    20
+                ),
+                Some(0)
+            );
+            assert_eq!(probe.calls.load(Ordering::Acquire), calls);
+            let details = scard_completion(&request(&mut h, 12, &metadata(b'A'))).3;
+            assert_eq!(
+                (word(&details, 20), word(&details, 24)),
+                (Some(0), Some(0x20))
+            );
+            assert!(request(&mut h, 13, &connect(b'A', 2)).is_empty());
+            assert_eq!(h.poll_card().len(), 1);
+            // Non-production protocol: the OS double alone owns an ephemeral signing key.
+            // This test checks a complete binary response through the actual RDPDR service.
+            let bytes = *b"PTSR receipt 026";
+            let mut words = vec![
+                4, 0x20000, 4, 0x20004, 2, 0, 0, 16, 0x20008, 0, 0, 128, 4, 1, 4, 7, 16,
+            ];
+            words.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b)),
+            );
+            let cmd = scard_request(0x0009_00d0, &words);
+            let (_, cid, st, answer) = scard_completion(&request(&mut h, 14, &cmd));
+            assert_eq!(
+                (cid, st, word(&answer, 20), word(&answer, 36)),
+                (14, 0, Some(0), Some(66))
+            );
+            assert!(control.exchanged());
+            let sig = &answer[40..104];
+            assert_eq!(answer[104..106], [0x90, 0]);
+            let key = UnparsedPublicKey::new(&ED25519, probe.public.get().unwrap());
+            key.verify(&bytes, sig).unwrap();
+            assert!(key.verify(b"PTSR receipt 027", sig).is_err());
+            let calls = probe.calls.load(Ordering::Acquire);
+            control.stop();
+            assert!(!control.exchanged());
+            assert_ne!(scard_completion(&request(&mut h, 15, &cmd)).2, 0);
+            assert_eq!(calls, probe.calls.load(Ordering::Acquire));
+        }
+        #[test]
+        fn d7_approved_reader_roundtrip_and_deferred_connect() {
+            let (mut h, control, p) = open();
+            let before = list(&mut h, 10);
+            assert!(request(&mut h, 11, &connect(b'A', 2)).is_empty());
+            let replies = h.poll_card();
+            assert_eq!(replies.len(), 1);
+            let (dev, id, status, buf) = completion(&replies[0]);
+            assert_eq!(
+                (dev, id, status, word(&buf, 20)),
+                (reader::DEVICE, 11, 0, Some(0))
+            );
+            assert!(h.poll_card().is_empty());
+            assert_eq!(before, list(&mut h, 12));
+            // Fixed, meaningless bytes; this backend has no contact with Windows.
+            let transfer = scard_request(
+                0x0009_00d0,
+                &[
+                    4,
+                    0x20000,
+                    4,
+                    0x20004,
+                    2,
+                    0,
+                    0,
+                    4,
+                    0x20008,
+                    0,
+                    0,
+                    32,
+                    4,
+                    1,
+                    4,
+                    7,
+                    4,
+                    0xddcc_bbaa,
+                ],
+            );
+            let (_, id, status, buf) = scard_completion(&request(&mut h, 13, &transfer));
+            assert_eq!((id, status, word(&buf, 20)), (13, 0, Some(0)));
+            assert!(buf.windows(4).any(|s| s == [0x11, 0x22, 0x33, 0x44]));
+            assert_eq!(p.calls.load(Ordering::Acquire), 5);
+            let release = scard_request(0x0009_0018, &[4, 0x20000, 4, 1]);
+            assert_eq!(
+                word(&scard_completion(&request(&mut h, 14, &release)).3, 20),
+                Some(0)
+            );
+            assert_ne!(
+                word(
+                    &scard_completion(&request(&mut h, 15, &scard_list(1))).3,
+                    20
+                ),
+                Some(0)
+            );
+            control.stop();
+            assert!(!h.card_live());
+        }
+        #[test]
+        fn d7_only_chosen_reader_no_direct_mode_and_no_stale_result() {
+            for i in 0..6 {
+                let (mut h, c, p) = open();
+                for body in [connect(b'B', 2), connect(b'A', 3)] {
+                    let (_, _, status, buf) = scard_completion(&request(&mut h, 10, &body));
+                    assert_eq!(status, 0);
+                    assert!(word(&buf, 20).is_some_and(|s| s != 0));
+                }
+                let mut short = connect(b'A', 2);
+                short.pop();
+                assert!(request(&mut h, 11, &short).is_empty());
+                assert_eq!(p.calls.load(Ordering::Acquire), 1);
+                p.wrong_id.store(i == 4, Ordering::Release);
+                assert!(request(&mut h, 12, &connect(b'A', 2)).is_empty());
+                match i {
+                    0 => c.stop(),
+                    1 => p.absent.store(true, Ordering::Release),
+                    2 => p.stop.store(true, Ordering::Release),
+                    3 => {
+                        h.process(&server_announce()).unwrap();
+                    }
+                    4 => (),
+                    _ => assert!(request(&mut h, 12, &scard_list(1)).is_empty()),
+                }
+                assert!(h.poll_card().is_empty() && !h.card_live());
+                if i == 1 {
+                    assert!(c.state() == Access::Removed);
+                }
+                p.absent.store(false, Ordering::Release);
+                device_reply(&mut h, reader::DEVICE, 0);
+                let _ = request(&mut h, 13, &scard_list(1));
+                assert_eq!(p.calls.load(Ordering::Acquire), 2);
+            }
+        }
+        #[test]
+        fn d7_missing_capability_or_rejected_device_never_opens_card() {
+            for missing in [false, true] {
+                let (mut h, c, p) = channel();
+                h.process(&server_announce()).unwrap();
+                h.process(&confirm_id()).unwrap();
+                let caps = if missing {
+                    server_capability()
+                } else {
+                    server_capability_card()
+                };
+                h.process(&caps).unwrap();
+                if !missing {
+                    device_reply(&mut h, reader::DEVICE, 1);
+                }
+                assert!(c.state() == Access::Denied);
+                let _ = request(&mut h, 10, &scard_start());
+                assert_eq!(p.calls.load(Ordering::Acquire), 0);
+            }
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ struct Slot {
     decision: Option<FileCommand>,
     accepted: Option<(Generation, String, usize)>,
     collecting: bool,
+    progress: Option<FileProgress>,
     collected: Option<MemoryFile>,
 }
 
@@ -45,6 +46,12 @@ impl Drop for FileLink {
 }
 
 impl FilePanel {
+    pub fn progress(&self, generation: &Generation) -> Option<FileProgress> {
+        let s = self.0.lock().ok()?;
+        s.view.as_ref().filter(|v| &v.generation == generation)?;
+        s.progress
+    }
+
     pub fn view(&self) -> Option<FileView> {
         self.0.lock().ok()?.view.clone()
     }
@@ -85,6 +92,25 @@ impl FilePanel {
         Some((file.name.clone(), file.bytes.len()))
     }
 
+    /// Consume only after successful publication. The view and SVC cannot
+    /// substitute another file during the save. No disk I/O under this lock.
+    pub fn export(&mut self, write: impl FnOnce(&[u8]) -> bool) -> bool {
+        let Some(file) = self.take() else {
+            return false;
+        };
+        if write(&file.bytes) {
+            return true;
+        }
+        if let Ok(mut s) = self.0.lock()
+            && !s.stopped
+            && s.collected.is_none()
+        {
+            s.collected = Some(file);
+            s.view = None;
+        }
+        false
+    }
+
     pub fn take(&mut self) -> Option<MemoryFile> {
         self.0.lock().ok()?.collected.take()
     }
@@ -108,6 +134,15 @@ impl FileLink {
     }
 
     pub fn publish(&mut self, view: Option<FileView>, collected: Option<MemoryFile>) {
+        self.publish_progress(view, collected, None);
+    }
+
+    pub fn publish_progress(
+        &mut self,
+        view: Option<FileView>,
+        collected: Option<MemoryFile>,
+        progress: Option<FileProgress>,
+    ) {
         if let Ok(mut s) = self.1.lock()
             && !s.stopped
             && s.decision.is_none()
@@ -126,6 +161,7 @@ impl FileLink {
                 s.accepted = None;
             }
             s.view = if s.collected.is_none() { view } else { None };
+            s.progress = progress;
         }
     }
 }
