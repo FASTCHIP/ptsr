@@ -236,6 +236,11 @@ def cargo_errors(events, errors):
                          (b'signal 9', 'killed by signal 9'), (b'out of memory', 'out of memory')):
         if text in output:
             notes.add(reason)
+    # Cargo 1.94 can panic before invoking rustc if required-features needs
+    # a package missing from the offline cache. Only expose its name/version.
+    for package in re.findall(rb'^packages downloaded: failed to download `([A-Za-z0-9_-]+ v[0-9][0-9a-zA-Z.+-]*)`\r?$',
+                              errors, re.M):
+        notes.add('missing cached package: ' + package.decode('ascii'))
     # Cargo can fail before rustc emits a JSON event (resolution, cache,
     # lockfile or filesystem errors). Do not dump build-script output.
     if not notes:

@@ -14,6 +14,17 @@ ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / 'tools/linux-source-archive.py'
 
 
+class LinuxCargoErrors(unittest.TestCase):
+    def test_missing_offline_dependency_before_rustc(self):
+        describe = runpy.run_path(str(ROOT / 'tools/check-linux-ci.py'))['cargo_errors']
+        # Cargo 1.94 panics here without emitting a compiler-message event.
+        stderr = (b"thread 'main' panicked at /private/cargo/mod.rs:1202:14:\n"
+                  b'packages downloaded: failed to download `windows v0.62.2`\n'
+                  b'Caused by:\n    attempting to make an HTTP request, but --frozen was specified\n')
+        self.assertEqual(describe(b'', stderr), 'missing cached package: windows v0.62.2')
+        self.assertNotIn('private', describe(b'', stderr.replace(b'windows', b'/private/crate')))
+
+
 class SourceArchive(unittest.TestCase):
     def cli(self, *args, error=None, tool=TOOL):
         proc = subprocess.run([sys.executable, '-I', '-B', tool, *args], cwd=self.tmp,
