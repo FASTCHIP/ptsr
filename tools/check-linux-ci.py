@@ -198,6 +198,64 @@ def publish_report(root, out, identity, files, raw, report, *, diagnostics_raw):
             raise
 
 
+def cargo_errors(events, errors):
+    # Keep raw output private. Report only rustc codes, project spans and
+    # known failure classes, never source excerpts or linker command lines.
+    notes = set()
+    for line in events.splitlines():
+        if b'compiler-message' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get('reason') != 'compiler-message':
+            continue
+        msg = event.get('message')
+        if not isinstance(msg, dict) or msg.get('level') != 'error':
+            continue
+        code = (msg.get('code') or {}).get('code', '')
+        code = code if re.fullmatch(r'E[0-9]{4}', code) else 'rustc'
+        target = event.get('target', {}).get('name', '')
+        target = target if re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', target) else 'unknown'
+        locations = []
+        for span in msg.get('spans', []):
+            name = span.get('file_name', '').replace('\\', '/')
+            if (span.get('is_primary') and isinstance(span.get('line_start'), int)
+                    and re.fullmatch(r'crates/ptsr-[a-z-]+/[a-zA-Z0-9_/-]+\.rs', name)):
+                locations.append(f"{name}:{span['line_start']}")
+        notes.add(' '.join([target, code, *locations[:2]]))
+    # Inspect diagnostics, not the dependency paths in compiler-artifact events.
+    output = errors.lower() + b'\n'.join(line.lower() for line in events.splitlines()
+                                       if b'compiler-message' in line)
+    for lib in re.findall(rb'(?:cannot find|unable to find library for) -l([A-Za-z0-9_+.-]{1,60})', output):
+        notes.add('missing library: ' + lib.decode('ascii'))
+    for text, reason in ((b'no space left on device', 'out of disk space'),
+                         (b'linking with', 'link failed'), (b'undefined reference', 'undefined reference'),
+                         (b'undefined symbol', 'undefined symbol'), (b'sigkill', 'killed by SIGKILL'),
+                         (b'signal 9', 'killed by signal 9'), (b'out of memory', 'out of memory')):
+        if text in output:
+            notes.add(reason)
+    return '; '.join(sorted(notes)[:10]) or 'no structured compiler diagnostic'
+
+
+def run_cargo(root, out, env, label, *args):
+    log = out / (label + '.jsonl')
+    errors = out / (label + '.err')
+    with log.open('xb') as stdout, errors.open('xb') as stderr:
+        result = sp.run(['cargo', *args, '--frozen'], cwd=root, env=env,
+                        stdin=sp.DEVNULL, stdout=stdout, stderr=stderr, timeout=900)
+    data = log.read_bytes()
+    if result.returncode:
+        try:
+            detail = cargo_errors(data, errors.read_bytes())
+        except (OSError, ValueError, TypeError, AttributeError):
+            detail = 'unreadable compiler diagnostic'
+        print(f'Cargo {label} exit={result.returncode}: {detail}', file=sys.stderr, flush=True)
+        result.check_returncode()
+    return [json.loads(line) for line in data.splitlines()]
+
+
 def check(root, out):
     require(sys.platform == 'linux' and sys.flags.isolated and os.getuid() != 0,
             'use python3 -I as a non-root Linux user')
@@ -220,14 +278,7 @@ def check(root, out):
     before = identity['source_id'](root)
     sources = input_hashes(root)
 
-    def cargo(label, *args):
-        with (out / (label + '.err')).open('xb') as err:
-            data = sp.run(['cargo', *args, '--frozen'], cwd=root, env=env, check=True,
-                          stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=err, timeout=900).stdout
-        (out / (label + '.jsonl')).write_bytes(data)
-        return [json.loads(line) for line in data.splitlines()]
-
-    meta, = cargo('metadata', 'metadata', '--format-version', '1', '--no-deps')
+    meta, = run_cargo(root, out, env, 'metadata', 'metadata', '--format-version', '1', '--no-deps')
     pkgs = {p['id']: p['name'] for p in meta['packages']}
     require(set(pkgs) == set(meta['workspace_members']) and len(set(pkgs.values())) == 7
             and Path(meta['workspace_root']) == root and Path(meta['target_directory']) == target,
@@ -236,7 +287,7 @@ def check(root, out):
     artifacts = {}
     for label, selection in [('libs', ['--workspace', '--lib']),
                              ('app', APP_TESTS)]:
-        events = cargo(label, 'test', *selection, '--no-run', '--message-format=json')
+        events = run_cargo(root, out, env, label, 'test', *selection, '--no-run', '--message-format=json')
         require(events[-1] == {'reason': 'build-finished', 'success': True}, 'incomplete ' + label)
         for event in events:
             if event['reason'] != 'compiler-artifact' or not event.get('executable'):
