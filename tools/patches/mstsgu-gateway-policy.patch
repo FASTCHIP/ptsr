@@ -1,13 +1,13 @@
 diff --git a/src/gateway_policy.rs b/src/gateway_policy.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ebef2becfb2687cd39450e1061ef64a8165498de
+index 0000000000000000000000000000000000000000..d2e29e65c0ea9b8b14392b92352e70a0ff6a4d9a
 --- /dev/null
 +++ b/src/gateway_policy.rs
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,138 @@
 +//! Strict one-attempt gateway transport. No failure-only validation callback.
 +use core::net::SocketAddr;
 +
-+use super::packet_io::{self, GatewayEndpoint, GatewayStream};
++use super::packet_io::{self, GatewayEndpoint};
 +use super::{CertificateValidation, Error, GwClient, GwConnectTarget, GwConsentCallback, GwErrorKind};
 +
 +fn rejected() -> Error {
@@ -48,7 +48,7 @@ index 0000000000000000000000000000000000000000..ebef2becfb2687cd39450e1061ef64a8
 +        Ok((stream, hex.to_owned()))
 +    }
 +
-+    async fn open_leg(&self, gateway: &GatewayEndpoint) -> Result<(GatewayStream, SocketAddr, String), Error> {
++    async fn open_leg(&self, gateway: &GatewayEndpoint) -> Result<(packet_io::HttpLeg, SocketAddr, String), Error> {
 +        // Do not bypass a configured proxy or inherit an unverified proxy upgrade.
 +        if packet_io::proxy_from_environment(gateway)?.is_some() {
 +            return Err(Error::new("pinned gateway proxy", GwErrorKind::UnsupportedFeature));
@@ -65,7 +65,11 @@ index 0000000000000000000000000000000000000000..ebef2becfb2687cd39450e1061ef64a8
 +            let leaf = tls.get_ref().1.peer_certificates()?.first()?;
 +            Some((self.fingerprint)(leaf.as_ref()))
 +        })?;
-+        Ok((Box::new(tls), local, hex))
++        // Keep the leaf from this exact successful handshake. Only the verified
++        // stream and its own certificate may move into the HTTP exchange.
++        let leaf = tls.get_ref().1.peer_certificates().and_then(|chain| chain.first())
++            .ok_or_else(rejected)?.as_ref().to_vec();
++        Ok((packet_io::HttpLeg::pinned(Box::new(tls), leaf), local, hex))
 +    }
 +}
 +
@@ -74,7 +78,7 @@ index 0000000000000000000000000000000000000000..ebef2becfb2687cd39450e1061ef64a8
 +    endpoint: String,
 +    gateway: GatewayEndpoint,
 +    policy: GwPinPolicy,
-+    stream: GatewayStream,
++    stream: packet_io::HttpLeg,
 +    local: SocketAddr,
 +    observed: String,
 +}
@@ -138,9 +142,8 @@ index 0000000000000000000000000000000000000000..ebef2becfb2687cd39450e1061ef64a8
 +    Http,
 +    Extended,
 +}
-\ No newline at end of file
 diff --git a/src/http_auth.rs b/src/http_auth.rs
-index 3a68ea7e72c879f22f5c8d6126b2f370e1255327..095430e57256ce03242d32c94c7ddc15e6b19136 100644
+index 3a68ea7e72c879f22f5c8d6126b2f370e1255327..32a3923da42697000013abdecf9c5d8033fb6ad3 100644
 --- a/src/http_auth.rs
 +++ b/src/http_auth.rs
 @@ -29,6 +29,8 @@ pub enum AuthStep {
@@ -157,11 +160,11 @@ index 3a68ea7e72c879f22f5c8d6126b2f370e1255327..095430e57256ce03242d32c94c7ddc15
      }
  
 +    #[cfg(windows)]
-+    pub(crate) fn for_windows_upn(user:&str, pass:&str, spn:String, headers:&[&str]) -> Result<(Option<Self>,AuthStep), Error> {
++    pub(crate) fn for_windows_upn(user:&str, pass:&str, spn:String, headers:&[&str], leaf_der: &[u8]) -> Result<(Option<Self>,AuthStep), Error> {
 +        if !iter_auth_challenges(headers.iter().copied()).any(|h| split_auth_challenge(h,"Negotiate")==Some("")) {
 +            return Err(Error::new("Kerberos required",GwErrorKind::SignInUnconfirmed));
 +        }
-+        let session = sspi::credssp::HttpKerberos::new(user,pass,&spn)
++        let session = sspi::credssp::HttpKerberos::new(user,pass,&spn,leaf_der)
 +            .map_err(|e| Error::custom("system gateway Kerberos",e))?;
 +        let mut auth=Self { backend:AuthBackend::Windows(session), scheme:"Negotiate",target_name:Some(spn),complete:false,allow_basic_fallback:false };
 +        let token=auth.initialize(None)?;
@@ -191,7 +194,7 @@ index 3a68ea7e72c879f22f5c8d6126b2f370e1255327..095430e57256ce03242d32c94c7ddc15
                  ntlm,
                  credentials_handle,
 diff --git a/src/lib.rs b/src/lib.rs
-index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a77b32297 100644
+index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..f49a496a5a7b5bef2ce9f33974887223cf13e320 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -16,6 +16,10 @@ mod macros;
@@ -205,6 +208,15 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
  mod packet_io;
  mod proto;
  #[doc(hidden)]
+@@ -115,7 +119,7 @@ pub struct GwConnectTarget {
+ 
+ /// Policy parameters reported by the gateway during [tunnel authorization][MS-TSGU 2.2.10.17].
+ ///
+-/// IronRDP exposes these values but does not enforce device redirection restrictions or client-side idle timeouts.
++/// Device restrictions must be enforced by the caller. The HTTP relay enforces negotiated idle timeouts.
+ ///
+ /// [MS-TSGU 2.2.10.17]: https://winprotocoldocs-bhdugrdyduf5h2e4.b02.azurefd.net/MS-TSGU/%5bMS-TSGU%5d.pdf#page=70
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
 @@ -197,6 +201,8 @@ pub enum GwErrorKind {
      UnsupportedFeature,
      UnsupportedExtendedAuthentication(GwExtendedAuthentication),
@@ -223,7 +235,15 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
              GwErrorKind::Custom => "custom",
              GwErrorKind::Encode => "encode",
              GwErrorKind::Decode => "decode",
-@@ -428,7 +436,11 @@ impl GwClient {
+@@ -290,6 +298,7 @@ pub struct GwClient {
+     rx_bufs: Vec<Bytes>,
+     tx: PollSender<Bytes>,
+     policy: GwTunnelPolicy,
++    idle_minutes: Option<u32>,
+     session_authentication: GwSessionAuthentication,
+ }
+ 
+@@ -428,7 +437,11 @@ impl GwClient {
              client_name,
              server_port,
              transport,
@@ -236,7 +256,7 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
              consent_callback,
          )
          .await
-@@ -448,12 +460,12 @@ impl GwClient {
+@@ -448,12 +461,12 @@ impl GwClient {
              client_name,
              server_port,
              transport,
@@ -251,7 +271,7 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
              consent_callback,
          )
          .await
-@@ -464,7 +476,7 @@ impl GwClient {
+@@ -464,7 +477,7 @@ impl GwClient {
          client_name: &str,
          server_port: u16,
          transport: GatewayTransport,
@@ -260,16 +280,32 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
          consent_callback: Option<&mut GwConsentCallback<'_>>,
      ) -> Result<GwClient, Error> {
          let mut gw = GwConn {
-@@ -480,7 +492,7 @@ impl GwClient {
+@@ -480,14 +493,22 @@ impl GwClient {
          } else {
              ConsentFallback::Accept
          };
 -        gw.tunnel(None, consent_callback, ConsentFallback::Accept).await?;
-+        gw.tunnel(None, consent_callback, reauthentication_consent_fallback).await?;
++        let caps = gw.tunnel(None, consent_callback, reauthentication_consent_fallback).await?;
          let policy = gw.tunnel_auth().await?;
++        // MS-TSGU 2.2.10.17: positive minutes require negotiation. Reject an
++        // inconsistent reply before creating a channel instead of dropping a limit.
++        let idle_minutes = policy.idle_timeout_minutes.filter(|n| *n != 0);
++        if idle_minutes.is_some() && caps & HttpCapsTy::IdleTimeout.as_u32() == 0 {
++            return Err(Error::new("UnnegotiatedIdleTimeout", GwErrorKind::Decode));
++        }
++        let period = idle_minutes.map(|minutes| Duration::from_secs(u64::from(minutes) * 60));
++        let (activity, idle) = tokio::sync::watch::channel(tokio::time::Instant::now());
          gw.channel().await?;
  
-@@ -528,7 +540,9 @@ impl GwClient {
+         let (in_tx, in_rx) = tokio::sync::mpsc::channel(4);
+         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+ 
+-        let work = tokio::spawn(async move {
++        let relay = async move {
+             let iv = Duration::from_secs(15 * 60);
+             let mut keepalive_interval = tokio::time::interval_at(tokio::time::Instant::now() + iv, iv);
+             let mut inbound_open = true;
+@@ -528,7 +549,9 @@ impl GwClient {
                          let hdr = PktHdr::decode(&mut cur).map_err(|e| custom_err!("Header Decode", e))?;
  
                          let header_length = usize::try_from(hdr.length).map_err(|_| Error::new("PktHdr too big", GwErrorKind::Decode))?;
@@ -280,7 +316,7 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
                          match hdr.ty {
                              PktTy::Keepalive => {
                                  continue;
-@@ -546,6 +560,9 @@ impl GwClient {
+@@ -546,6 +569,9 @@ impl GwClient {
                                  warn!("RD Gateway service message: {}", msg.message);
                              },
                              PktTy::ReauthMessage => {
@@ -290,7 +326,67 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
                                  let msg = ReauthMessagePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
                                  if reauthentication.is_some() {
                                      return Err(Error::new("gateway reauthentication already pending", GwErrorKind::Connect));
-@@ -670,7 +687,7 @@ impl GwConn {
+@@ -617,10 +643,39 @@ impl GwClient {
+                             pkt.encode(&mut cur).map_err(|e| custom_err!("PktEncode", e))?;
+                             cur.pos()
+                         };
++                        // Only nonempty application data actually sent by the
++                        // client is activity. Neither keepalive nor server output
++                        // can extend the deadline, nor can a late write revive it.
++                        let started = tokio::time::Instant::now();
+                         gw.io.send_bytes(&wsbuf[..pos]).await?;
++                        if let Some(limit) = period {
++                            if activity.borrow().elapsed() >= limit {
++                                return Err(Error::new("GatewayIdleTimeout", GwErrorKind::Connect));
++                            }
++                            if !next.is_empty() {
++                                activity.send_replace(started);
++                            }
++                        }
+                     }
+                 );
+             }
++        };
++        // The deadline surrounds the entire pump, even a suspended channel
++        // send on a full queue. No detached timer can outlive the tunnel.
++        let work = tokio::spawn(async move {
++            let Some(limit) = period else { return relay.await };
++            tokio::pin!(relay);
++            loop {
++                let remaining = limit.saturating_sub(idle.borrow().elapsed());
++                if remaining.is_zero() {
++                    return Err(Error::new("GatewayIdleTimeout", GwErrorKind::Connect));
++                }
++                tokio::select! {
++                    biased;
++                    () = tokio::time::sleep(remaining) => (),
++                    result = &mut relay => return result,
++                }
++            }
+         });
+ 
+         Ok(GwClient {
+@@ -629,6 +684,7 @@ impl GwClient {
+             rx: in_rx,
+             rx_bufs: vec![],
+             tx: PollSender::new(out_tx),
++            idle_minutes,
+             policy,
+             session_authentication,
+         })
+@@ -639,6 +695,11 @@ impl GwClient {
+         &self.policy
+     }
+ 
++    /// Minutes enforced by the active relay, not just parsed from a response.
++    pub fn enforced_idle_minutes(&self) -> Option<u32> {
++        self.idle_minutes
++    }
++
+     /// Authentication selected for the initial gateway connection.
+     pub fn session_authentication(&self) -> GwSessionAuthentication {
+         self.session_authentication
+@@ -670,7 +731,7 @@ impl GwConn {
  
          let header_length =
              usize::try_from(hdr.length).map_err(|_| Error::new("PktHdr too big", GwErrorKind::Decode))?;
@@ -299,7 +395,20 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
              return Err(Error::new("read_packet", GwErrorKind::PacketEof));
          }
  
-@@ -791,14 +808,14 @@ impl GwConn {
+@@ -781,26 +842,27 @@ impl GwConn {
+         reauth_tunnel_context: Option<u64>,
+         consent_callback: Option<&mut GwConsentCallback<'_>>,
+         default_consent: ConsentFallback,
+-    ) -> Result<(), Error> {
++    ) -> Result<u32, Error> {
+         let req = TunnelReqPkt {
+             // No observed server works without this capability.
+-            caps: HttpCapsTy::MessagingConsentSign.as_u32() | HttpCapsTy::Reauth.as_u32(),
++            caps: HttpCapsTy::MessagingConsentSign.as_u32() | HttpCapsTy::Reauth.as_u32()
++                | HttpCapsTy::IdleTimeout.as_u32(),
+             fields_present: 0,
+             reauth_tunnel_context,
+             ..TunnelReqPkt::default()
          };
          self.send_packet(&req).await?;
  
@@ -315,9 +424,12 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
 -        assert!(cur.eof());
 +        if !cur.eof() { return Err(Error::new("TunnelDecode", GwErrorKind::Decode)); }
          evaluate_consent_message(&resp.consent_msg, consent_callback, default_consent)?;
-         Ok(())
+-        Ok(())
++        Ok(resp.caps_flags.unwrap_or_default())
      }
-@@ -810,7 +827,8 @@ impl GwConn {
+ 
+     async fn tunnel_auth(&mut self) -> Result<GwTunnelPolicy, Error> {
+@@ -810,7 +872,8 @@ impl GwConn {
          };
          self.send_packet(&req).await?;
  
@@ -327,7 +439,7 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
          let mut cur = ReadCursor::new(&bytes);
          let resp: TunnelAuthRespPkt =
              TunnelAuthRespPkt::decode(&mut cur).map_err(|_| Error::new("TunnelAuth", GwErrorKind::Decode))?;
-@@ -834,14 +852,14 @@ impl GwConn {
+@@ -834,14 +897,14 @@ impl GwConn {
          self.send_packet(&req).await?;
  
          let (hdr, bytes) = self.read_packet().await?;
@@ -345,10 +457,35 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
      }
  }
 diff --git a/src/packet_io.rs b/src/packet_io.rs
-index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2745780f2 100644
+index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747cb50694f 100644
 --- a/src/packet_io.rs
 +++ b/src/packet_io.rs
-@@ -141,6 +141,7 @@ struct RdgRequestContext<'a> {
+@@ -135,12 +135,32 @@ impl AsyncWrite for BufferedGatewayStream {
+     }
+ }
+ 
++pub(crate) struct HttpLeg {
++    stream: GatewayStream,
++    #[cfg(windows)]
++    leaf: Option<Vec<u8>>,
++}
++
++impl HttpLeg {
++    fn standard(stream: GatewayStream) -> Self {
++        Self { stream, #[cfg(windows)] leaf: None }
++    }
++
++    #[cfg(feature = "rustls")]
++    pub(crate) fn pinned(stream: GatewayStream, _leaf: Vec<u8>) -> Self {
++        Self { stream, #[cfg(windows)] leaf: Some(_leaf) }
++    }
++}
++
+ struct RdgRequestContext<'a> {
++    #[cfg(windows)]
++    leaf: Option<Vec<u8>>,
+     method: &'a str,
+     gw_host: &'a str,
      connection_id: &'a str,
      target: &'a GwConnectTarget,
      websocket_upgrade: bool,
@@ -356,7 +493,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
  }
  
  /// Session cookies returned by an RD Gateway or its load balancer.
-@@ -262,7 +263,28 @@ impl PacketIo {
+@@ -262,7 +282,28 @@ impl PacketIo {
                  }
                  Ok(Some(msg.into_data()))
              }
@@ -386,22 +523,32 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
          }
      }
  
-@@ -312,7 +334,7 @@ pub(crate) async fn open_gateway_transport(
+@@ -312,7 +353,7 @@ pub(crate) async fn open_gateway_transport(
          port: gateway.port,
          endpoint: gateway.endpoint,
      };
 -    open_transport_with_out_stream(stream, client_addr, &gw_host, target, move || async move {
-+    open_transport_with_out_stream(stream, client_addr, &gw_host, target, true, move || async move {
++    open_transport_with_out_stream(HttpLeg::standard(stream), client_addr, &gw_host, target, true, move || async move {
          let (stream, _) = open_gateway_tcp(&in_gateway, proxy.as_ref()).await?;
          upgrade_gateway_tls(
              stream,
-@@ -862,11 +884,12 @@ fn select_gateway_tls_upgrade(
+@@ -321,7 +362,7 @@ pub(crate) async fn open_gateway_transport(
+             certificate_validation,
+             certificate_validation_callback,
+         )
+-        .await
++        .await.map(HttpLeg::standard)
+     })
+     .await
+ }
+@@ -862,20 +903,21 @@ fn select_gateway_tls_upgrade(
      }
  }
  
 -async fn open_transport_with_out_stream<F, Fut>(
+-    out_stream: GatewayStream,
 +pub(crate) async fn open_transport_with_out_stream<F, Fut>(
-     out_stream: GatewayStream,
++    out_stream: HttpLeg,
      client_addr: core::net::SocketAddr,
      gw_host: &str,
      target: &GwConnectTarget,
@@ -409,7 +556,18 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
      open_in_stream: F,
  ) -> Result<(GatewayTransport, core::net::SocketAddr), Error>
  where
-@@ -886,8 +909,8 @@ where
+     F: FnOnce() -> Fut,
+-    Fut: Future<Output = Result<GatewayStream, Error>>,
++    Fut: Future<Output = Result<HttpLeg, Error>>,
+ {
+     let connection_id = format!("{{{}}}", uuid::Uuid::new_v4());
+     let spn = format!("HTTP/{gw_host}");
+-    let out_io = hyper_util::rt::tokio::TokioIo::new(out_stream);
++    let out_io = hyper_util::rt::tokio::TokioIo::new(out_stream.stream);
+     let (mut out_sender, out_conn) = hyper::client::conn::http1::handshake(out_io)
+         .await
+         .map_err(|e| custom_err!("http/1 out handshake", e))?;
+@@ -886,8 +928,8 @@ where
              result = &mut out_conn => {
                  match result {
                      Ok(parts) => Some(parts),
@@ -420,7 +578,13 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
                          None
                      }
                  }
-@@ -902,19 +925,21 @@ where
+@@ -898,23 +940,27 @@ where
+ 
+     let mut cookies = GatewayCookies::default();
+     let context = RdgRequestContext {
++        #[cfg(windows)]
++        leaf: out_stream.leaf,
+         method: "RDG_OUT_DATA",
          gw_host,
          connection_id: &connection_id,
          target,
@@ -445,7 +609,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
              let (sink, stream) = stream.split();
              Ok((
                  GatewayTransport {
-@@ -933,6 +958,7 @@ where
+@@ -933,6 +979,7 @@ where
              });
              let io = open_in_channel(
                  open_in_stream().await?,
@@ -453,7 +617,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
                  gw_host,
                  target,
                  &connection_id,
-@@ -953,17 +979,15 @@ where
+@@ -953,17 +1000,15 @@ where
                  client_addr,
              ))
          }
@@ -475,23 +639,40 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
  ) -> Result<GatewayTransport, Error> {
      let target = GwConnectTarget {
          gw_endpoint: "gateway.test:443".to_owned(),
-@@ -980,6 +1004,7 @@ pub(crate) async fn open_test_transport(
+@@ -976,13 +1021,13 @@ pub(crate) async fn open_test_transport(
+         .parse()
+         .map_err(|e| custom_err!("parse test client address", e))?;
+     open_transport_with_out_stream(
+-        Box::new(out_stream),
++        HttpLeg::standard(Box::new(out_stream)),
          client_addr,
          "gateway.test",
          &target,
 +        websocket_upgrade,
          move || async move {
-             let stream: GatewayStream = Box::new(in_stream);
-             Ok(stream)
-@@ -995,6 +1020,7 @@ pub(crate) async fn open_test_transport(
+-            let stream: GatewayStream = Box::new(in_stream);
+-            Ok(stream)
++            Ok(HttpLeg::standard(Box::new(in_stream)))
+         },
+     )
+     .await
+@@ -994,7 +1039,8 @@ pub(crate) async fn open_test_transport(
+     reason = "carries both established dual HTTP channel states"
  )]
  async fn open_in_channel(
-     in_stream: GatewayStream,
+-    in_stream: GatewayStream,
++    in_stream: HttpLeg,
 +    require_system: bool,
      gw_host: &str,
      target: &GwConnectTarget,
      connection_id: &str,
-@@ -1011,8 +1037,8 @@ async fn open_in_channel(
+@@ -1006,47 +1052,45 @@ async fn open_in_channel(
+     out_conn: tokio::task::JoinHandle<()>,
+     session_authentication: GwSessionAuthentication,
+ ) -> Result<PacketIo, Error> {
+-    let in_io = hyper_util::rt::tokio::TokioIo::new(in_stream);
++    let in_io = hyper_util::rt::tokio::TokioIo::new(in_stream.stream);
+     let (mut in_sender, in_conn) = hyper::client::conn::http1::handshake(in_io)
          .await
          .map_err(|e| custom_err!("http/1 in handshake", e))?;
      let in_conn = tokio::spawn(async move {
@@ -502,7 +683,11 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
          }
      });
  
-@@ -1022,31 +1048,27 @@ async fn open_in_channel(
+     let context = RdgRequestContext {
++        #[cfg(windows)]
++        leaf: in_stream.leaf,
+         method: "RDG_IN_DATA",
+         gw_host,
          connection_id,
          target,
          websocket_upgrade: false,
@@ -537,7 +722,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
      });
  
      Ok(PacketIo::DualHttp {
-@@ -1060,6 +1082,16 @@ async fn open_in_channel(
+@@ -1060,6 +1104,16 @@ async fn open_in_channel(
      })
  }
  
@@ -554,7 +739,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
  async fn authenticated_rdg_request(
      sender: &mut hyper::client::conn::http1::SendRequest<RdgBody>,
      context: &RdgRequestContext<'_>,
-@@ -1083,42 +1115,89 @@ async fn authenticated_rdg_request(
+@@ -1083,42 +1137,89 @@ async fn authenticated_rdg_request(
              empty_rdg_body(),
              false,
          )?;
@@ -664,7 +849,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
          }
  
          let challenges: Vec<String> = www_authenticate_values(response.headers())
-@@ -1131,7 +1210,8 @@ async fn authenticated_rdg_request(
+@@ -1131,7 +1232,8 @@ async fn authenticated_rdg_request(
          let pass = context.target.gw_pass.clone();
          let smart_card = context.target.smart_card.clone();
          let target_name = spn.to_owned();
@@ -674,18 +859,23 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
              && http_auth.is_none()
              && smart_card.is_none()
              && challenges
-@@ -1152,6 +1232,10 @@ async fn authenticated_rdg_request(
+@@ -1150,8 +1252,15 @@ async fn authenticated_rdg_request(
+             http_auth = Some(auth);
+             step
          } else {
++            #[cfg(windows)]
++            let leaf = context.leaf.clone();
              let (auth, step) = run_http_auth(move || {
                  let refs: Vec<&str> = challenges.iter().map(String::as_str).collect();
 +                #[cfg(windows)]
 +                if require_system {
-+                    return GatewayHttpAuth::for_windows_upn(&user,&pass,target_name,&refs);
++                    let der = leaf.as_deref().ok_or_else(|| Error::new("gateway binding", GwErrorKind::GatewayIdentity))?;
++                    return GatewayHttpAuth::for_windows_upn(&user, &pass, target_name, &refs, der);
 +                }
                  GatewayHttpAuth::from_challenges(&user, &pass, smart_card.as_deref(), Some(target_name), &refs)
              })
              .await?;
-@@ -1196,6 +1280,7 @@ fn build_rdg_request(
+@@ -1196,6 +1305,7 @@ fn build_rdg_request(
          .uri("/remoteDesktopGateway/")
          .header(hyper::header::HOST, context.gw_host)
          .header("Rdg-Connection-Id", context.connection_id)
@@ -693,7 +883,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
          .header(hyper::header::ACCEPT, "*/*")
          .header(hyper::header::CACHE_CONTROL, "no-cache")
          .header(hyper::header::PRAGMA, "no-cache");
-@@ -1208,6 +1293,11 @@ fn build_rdg_request(
+@@ -1208,6 +1318,11 @@ fn build_rdg_request(
              .header(hyper::header::UPGRADE, "websocket")
              .header(hyper::header::SEC_WEBSOCKET_VERSION, "13")
              .header(hyper::header::SEC_WEBSOCKET_KEY, generate_key());
@@ -705,7 +895,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2
      }
      if use_basic {
          request = request.header(
-@@ -1275,7 +1365,8 @@ async fn skip_out_seed(body: &mut Incoming) -> Result<Vec<u8>, Error> {
+@@ -1275,7 +1390,8 @@ async fn skip_out_seed(body: &mut Incoming) -> Result<Vec<u8>, Error> {
      let mut skipped = 0usize;
      while skipped < OUT_SEED_SIZE {
          let Some(frame) = body.frame().await else {

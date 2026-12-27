@@ -213,6 +213,41 @@ fn failure(lane: &Lane, f: Failure) -> anyhow::Error {
     anyhow!(failure_text(lane, f))
 }
 
+// Only after the gateway and target TLS have been verified. Never use a
+// provider message, a server string or an identity as a diagnostic code.
+fn target_login_error(lane: &Lane, nla: Nla, via_gateway: bool, error: Failure) -> anyhow::Error {
+    let message = if error == Failure::Credssp && nla.requires_kerberos() {
+        lane.text(
+            "Вход Kerberos не выполнен: проверьте учётные данные и политику NLA. Переход на NTLM запрещён.",
+            "Kerberos login failed: check the credentials and NLA policy. NTLM fallback is disabled.",
+        )
+    } else {
+        failure_text(lane, error)
+    };
+    if !via_gateway {
+        return anyhow!(message);
+    }
+    let step = match error {
+        Failure::Credssp => "RDCREDSSP",
+        Failure::Provider => "RDPROVIDER",
+        Failure::ProviderUnavailable => "RDAUTHORITY",
+        Failure::ServerRefused => "RDREPLY",
+        Failure::Timeout => "RDDEADLINE",
+        Failure::Cancelled => "RDCANCEL",
+        Failure::Unconfirmed => "RDMECHANISM",
+        Failure::Activation => "RDACTIVATE",
+        Failure::Display => "RDDISPLAY",
+        Failure::Graphics => "RDGRAPHICS",
+        Failure::Input => "RDINPUT",
+        Failure::Transport => "RDTRANSPORT",
+    };
+    let stage = lane.text(
+        "Шлюз пройден. Подключение к целевому серверу:",
+        "Gateway connected. Target server connection:",
+    );
+    anyhow!("{stage} [GW:{step}] {message}")
+}
+
 fn failure_text(lane: &Lane, f: Failure) -> String {
     match f {
         Failure::Credssp => lane.text(
@@ -1570,7 +1605,24 @@ async fn session(
     let usb_attempt = usb.is_some();
     #[cfg(not(any(windows, target_os = "linux")))]
     let usb_attempt = false;
-    let (device, audio) = if usb_attempt {
+    let restricted = display_only
+        .as_ref()
+        .is_some_and(|g| g.load(std::sync::atomic::Ordering::Acquire));
+    let (device, audio) = if restricted {
+        // Recheck the effective settings after both trust and credential
+        // prompts, including an empty ConnectResources bundle. Never call
+        // a PCM factory or construct a channel for a restricted attempt.
+        if !no_resource_requested
+            || usb_attempt
+            || peripheral.is_some()
+            || share.is_some()
+            || disk.is_some()
+            || clipboard.advertised()
+        {
+            return Err(gateway::Fault::PolicyUnsupported.into_error(lane));
+        }
+        (None, None)
+    } else if usb_attempt {
         // A DVC-only attempt must not fall through to normal drive or playback.
         (None, None)
     } else if let Some(device) = peripheral {
@@ -1617,16 +1669,6 @@ async fn session(
             Some(crate::LoginGrant::Peripheral { .. }) => {
                 bail!("peripheral consent was not prepared before connect")
             }
-            None if display_only
-                .as_ref()
-                .is_some_and(|g| g.load(std::sync::atomic::Ordering::Acquire)) =>
-            {
-                // No PCM factory, disk, printer, clipboard, smart card or USB.
-                if share.is_some() || clipboard.advertised() {
-                    return Err(gateway::Fault::PolicyUnsupported.into_error(lane));
-                }
-                (None, None)
-            }
             None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
         }
     };
@@ -1662,13 +1704,7 @@ async fn session(
     })?;
     let mut desktop = bounded(lane, &socket, login, Duration::from_secs(25))
         .await?
-        .map_err(|e| match (nla, e) {
-            (mode, Failure::Credssp) if mode.requires_kerberos() => anyhow!(lane.text(
-                "Вход Kerberos не выполнен: проверьте учётные данные и политику NLA. Переход на NTLM запрещён.",
-                "Kerberos login failed: check the credentials and NLA policy. NTLM fallback is disabled."
-            )),
-            _ => failure(lane, e),
-        })?;
+        .map_err(|e| target_login_error(lane, nla, via_gateway, e))?;
     #[cfg(any(windows, target_os = "linux"))]
     install_usb(usb, &mut desktop).map_err(|reason| anyhow!(reason))?;
     let layout = desktop.layout();
@@ -1701,6 +1737,15 @@ async fn session(
             .map_err(|_| anyhow!("RDP input channel poisoned"))?;
         let mut resize = PendingResize::default();
         let mut last_screen = screen.id();
+        if restricted {
+            tell(
+                &own,
+                own.text(
+                    "RD Gateway: только экран и ввод. Перенаправление ресурсов отключено.",
+                    "RD Gateway: display and input only. Resource redirection is off.",
+                ),
+            )?;
+        }
         let initial_layout = desktop.layout();
         if p.rdp_options.dual_monitor || initial_layout.len() > 1 {
             let (w, h) = desktop.size();

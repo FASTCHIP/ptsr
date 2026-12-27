@@ -147,10 +147,20 @@ async fn closed(peer: &mut DuplexStream) {
 
 #[tokio::test]
 async fn strict_gateway_disables_all_resources_but_permits_plain_display() {
-    for clean in [false, true] {
+    for (clean, flags, idle) in [
+        (false, 0x4000_0000, None),
+        (true, 0x4000_0000, None),
+        (false, 0x4000_0000, Some(0)),
+        (true, 0x4000_0000, Some(0)),
+        (true, 0x4000_001f, Some(0)),
+        (true, 0x1f, None),
+        (true, 0, Some(0)),
+        (false, 0, Some(0)),
+    ] {
         let (lane, halt, mut rx) = fixture(Language::En);
         let (mut driver, mut peer) = pair();
-        driver.policy.redirection_flags = Some(0x4000_0000);
+        driver.policy.redirection_flags = Some(flags);
+        driver.policy.idle_timeout_minutes = idle;
         let stages = driver.stages.clone();
         let direct = Arc::new(AtomicUsize::new(0));
         let store = FakeStore::new(Some(selected()), None);
@@ -181,6 +191,50 @@ async fn strict_gateway_disables_all_resources_but_permits_plain_display() {
         closed(&mut peer).await;
         assert_eq!(direct.load(Ordering::SeqCst), 0);
         assert_eq!(store.remembered(), 0);
+    }
+}
+
+#[test]
+fn gateway_policy_accepts_only_known_parameters_and_never_grants_devices() {
+    use std::sync::atomic::AtomicBool;
+    for mask in 0..=0x1f {
+        for flags in [mask, 0x4000_0000 | mask] {
+            let gate = AtomicBool::new(false);
+            let mut policy = GwTunnelPolicy {
+                redirection_flags: Some(flags),
+                idle_timeout_minutes: Some(0),
+                ..Default::default()
+            };
+            let blocked = Err(Fault::PolicyUnsupported);
+            assert_eq!(mstsgu::enforce_policy(&policy, None, None), blocked);
+            let scope = Some(&gate);
+            assert_eq!(mstsgu::enforce_policy(&policy, scope, None), Ok(()));
+            assert!(gate.swap(false, Ordering::AcqRel));
+            policy.idle_timeout_minutes = Some(1);
+            assert_eq!(mstsgu::enforce_policy(&policy, scope, None), blocked);
+            assert_eq!(mstsgu::enforce_policy(&policy, scope, Some(2)), blocked);
+            assert_eq!(mstsgu::enforce_policy(&policy, scope, Some(1)), Ok(()));
+            assert!(gate.swap(false, Ordering::AcqRel));
+            policy.idle_timeout_minutes = None;
+            policy.soh_response = Some(vec![]);
+            assert_eq!(mstsgu::enforce_policy(&policy, scope, None), blocked);
+            policy.soh_response = None;
+            for invalid in [0x20, 0x8000_0001, 0xc000_0000, u32::MAX] {
+                policy.redirection_flags = Some(invalid);
+                assert_eq!(mstsgu::enforce_policy(&policy, scope, None), blocked);
+            }
+            assert!(!gate.load(Ordering::Acquire));
+        }
+    }
+    for flags in [None, Some(0x8000_0000)] {
+        let gate = std::sync::atomic::AtomicBool::new(true);
+        let policy = GwTunnelPolicy {
+            redirection_flags: flags,
+            idle_timeout_minutes: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(mstsgu::enforce_policy(&policy, Some(&gate), None), Ok(()));
+        assert!(gate.load(Ordering::Acquire));
     }
 }
 

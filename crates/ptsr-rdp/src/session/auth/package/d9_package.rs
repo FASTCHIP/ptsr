@@ -9,6 +9,34 @@ use std::time::Instant;
 
 const STRICT: Nla = Nla::SystemKerberosOnly;
 
+#[cfg(windows)]
+#[test]
+fn gateway_http_binds_negotiation_to_the_verified_leaf() {
+    use ironrdp_connector::sspi::{channel_bindings::ChannelBindings, credssp::HttpKerberos};
+    use ring::digest::{SHA256, SHA384, digest};
+
+    for (algorithm, expected) in [
+        (&rcgen::PKCS_ECDSA_P256_SHA256, &SHA256),
+        (&rcgen::PKCS_ECDSA_P384_SHA384, &SHA384),
+    ] {
+        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["gateway.test".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let der = cert.der().as_ref();
+        let encoded = HttpKerberos::endpoint_bindings(der).unwrap();
+        let parsed = ChannelBindings::from_bytes(&encoded).unwrap();
+        assert!(parsed.initiator.is_empty() && parsed.acceptor.is_empty());
+        let mut data = b"tls-server-end-point:".to_vec();
+        data.extend_from_slice(digest(expected, der).as_ref());
+        assert_eq!(parsed.application_data, data);
+        assert_eq!(encoded.len(), 32 + data.len());
+        assert!(HttpKerberos::endpoint_bindings(&der[..der.len() - 1]).is_err());
+    }
+    assert!(HttpKerberos::endpoint_bindings(&[]).is_err());
+}
+
 #[test]
 fn d9_strict_system_route_matches_supported_platform() {
     assert_eq!(system_kerberos_available(), cfg!(windows));

@@ -86,6 +86,13 @@ pub(super) fn fault(lane: &Lane, fault: Fault) -> String {
             "Не получено начало потока OUT. Канал IN не открывался [GW:OUTSEED].",
             "Missing OUT stream preamble. The IN channel was not opened [GW:OUTSEED].",
         ),
+        Fault::GatewayStep(stage, "policy", code) => {
+            let value = code.map(|n| format!(" 0x{n:08X}")).unwrap_or_default();
+            lane.text(
+                &format!("Клиент не может обеспечить условия туннеля RD Gateway [GW:{stage}]{value}. Сеанс RDP не запущен."),
+                &format!("Cannot enforce RD Gateway tunnel policy [GW:{stage}]{value}. RDP session not started."),
+            )
+        }
         Fault::GatewayStep(stage, category, code) => {
             let status = match code {
                 Some(n) if category == "HTTP" => format!(" HTTP {n}"),

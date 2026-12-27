@@ -277,3 +277,125 @@ async fn in_refusal_preserves_the_status_without_waiting_for_the_error_body() {
         );
     }
 }
+
+async fn out_packet(out: &mut DuplexStream, kind: u8, data: &[u8]) {
+    out.write_all(&[kind, 0, 0, 0]).await.unwrap();
+    out.write_u32_le(u32::try_from(8 + data.len()).unwrap())
+        .await
+        .unwrap();
+    out.write_all(data).await.unwrap();
+}
+
+async fn in_packet(input: &mut DuplexStream, kind: u8) -> Vec<u8> {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\r\n") {
+        assert!(line.len() < 12);
+        line.push(input.read_u8().await.unwrap());
+    }
+    let size = usize::from_str_radix(std::str::from_utf8(&line).unwrap().trim(), 16).unwrap();
+    assert!((8..8192).contains(&size));
+    let mut packet = vec![0; size];
+    input.read_exact(&mut packet).await.unwrap();
+    assert_eq!(input.read_u16().await.unwrap(), 0x0d0a);
+    assert_eq!(&packet[..4], &[kind, 0, 0, 0]);
+    assert_eq!(packet[4..8], u32::try_from(size).unwrap().to_le_bytes());
+    packet.split_off(8)
+}
+
+async fn idle_tunnel(
+    caps: u8,
+    minutes: u8,
+) -> (
+    Result<ironrdp_mstsgu::GwClient, String>,
+    DuplexStream,
+    DuplexStream,
+) {
+    let (a, mut out) = duplex(8192);
+    let (b, mut input) = duplex(8192);
+    let client = async {
+        let t = GatewayTransport::connect_paired(a, b).await.unwrap();
+        let target = ironrdp_mstsgu::GwConnectTarget {
+            gw_endpoint: "gateway.test:443".into(),
+            gw_user: "fixture".into(),
+            gw_pass: String::new(),
+            smart_card: None,
+            server: "target.test".into(),
+        };
+        t.connect_tunnel(target, "PTSR", 3389, None)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let server = async {
+        let id = challenged(&mut out, "OUT").await;
+        out.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\n\r\n0123456789")
+            .await
+            .unwrap();
+        assert_eq!(challenged(&mut input, "IN").await, id);
+        input.write_all(OK).await.unwrap();
+        assert_eq!(head(&mut input, "IN", false).await, id);
+        in_packet(&mut input, 1).await;
+        out_packet(&mut out, 2, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]).await;
+        let request = in_packet(&mut input, 4).await;
+        assert_ne!(request[0] & 2, 0);
+        out_packet(&mut out, 5, &[0, 0, 0, 0, 0, 0, 2, 0, 0, 0, caps, 0, 0, 0]).await;
+        in_packet(&mut input, 6).await;
+        out_packet(
+            &mut out,
+            7,
+            &[0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 64, minutes, 0, 0, 0],
+        )
+        .await;
+        if caps & 2 != 0 || minutes == 0 {
+            in_packet(&mut input, 8).await;
+            out_packet(&mut out, 9, &[0; 8]).await;
+        }
+    };
+    let (result, ()) = timeout(LIMIT, async { tokio::join!(client, server) })
+        .await
+        .unwrap();
+    (result, out, input)
+}
+
+#[tokio::test(start_paused = true)]
+async fn negotiated_idle_deadline_tracks_only_outgoing_application_bytes() {
+    use tokio::time::advance;
+    let (channel, mut out, mut input) = idle_tunnel(6, 1).await;
+    let mut link = channel.unwrap();
+    assert_eq!(link.enforced_idle_minutes(), Some(1));
+    assert_eq!(link.tunnel_policy().redirection_flags, Some(0x4000_0000));
+    advance(Duration::from_secs(52)).await;
+    link.write_all(b"ok").await.unwrap();
+    assert_eq!(&in_packet(&mut input, 10).await, b"\x02\x00ok");
+    advance(Duration::from_secs(53)).await;
+    out_packet(&mut out, 13, &[]).await;
+    out_packet(&mut out, 10, &[1, 0, 37]).await;
+    assert_eq!(link.read_u8().await.unwrap(), 37);
+    advance(Duration::from_secs(8)).await;
+    tokio::task::yield_now().await;
+    let error = link.read_u8().await.unwrap_err();
+    assert!(error.to_string().contains("GatewayIdleTimeout"), "{error}");
+    assert!(link.write_all(b"late").await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_guard_rejects_mismatch_and_expires_under_backpressure() {
+    use tokio::time::advance;
+    let (channel, _out, _input) = idle_tunnel(4, 1).await;
+    let error = channel.err().expect("accepted unnegotiated timeout");
+    assert!(error.contains("UnnegotiatedIdleTimeout"));
+    let (channel, mut out, _input) = idle_tunnel(6, 1).await;
+    let mut blocked = channel.unwrap();
+    for _ in 0..8 {
+        out_packet(&mut out, 10, &[1, 0, 17]).await;
+    }
+    tokio::task::yield_now().await;
+    advance(Duration::from_secs(61)).await;
+    tokio::task::yield_now().await;
+    assert!(blocked.read_u8().await.is_err());
+    let (channel, mut out, _input) = idle_tunnel(6, 0).await;
+    let mut live = channel.unwrap();
+    assert_eq!(live.enforced_idle_minutes(), None);
+    advance(Duration::from_secs(70)).await;
+    out_packet(&mut out, 10, &[1, 0, 93]).await;
+    assert_eq!(live.read_u8().await.unwrap(), 93);
+}

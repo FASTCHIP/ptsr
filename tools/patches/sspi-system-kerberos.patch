@@ -23,7 +23,7 @@ index 0000000000000000000000000000000000000000..403bfe07f360025441e12ba2423a2bb4
 @@ -0,0 +1 @@
 +sspi 0.24.0 (MIT OR Apache-2.0). PTSR adds the negotiated package check and Windows system Kerberos path, with an explicit one-shot certificate option using the Windows prompt and presence monitoring for a selected smart card. No server acceptance or physical device result is implied.
 diff --git a/src/credssp/mod.rs b/src/credssp/mod.rs
-index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68ffa5d323 100644
+index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909e4e83fc6 100644
 --- a/src/credssp/mod.rs
 +++ b/src/credssp/mod.rs
 @@ -1,6 +1,10 @@
@@ -37,7 +37,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
  
  use std::io;
  
-@@ -34,6 +38,34 @@ use crate::{
+@@ -34,6 +38,73 @@ use crate::{
      SecurityStatus, ServerRequestFlags, Sspi, SspiEx, SspiImpl, StreamSizes, Username, negotiate, rcg,
  };
  
@@ -47,10 +47,49 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
 +pub struct HttpKerberos {
 +    session: system_kerberos::Session,
 +    target: String,
++    bindings: Vec<u8>,
 +}
 +#[cfg(windows)]
 +impl HttpKerberos {
-+    pub fn new(upn: &str, password: &str, target: &str) -> crate::Result<Self> {
++    /// RFC 5929 section 4.1 over the DER leaf of the current, verified TLS leg.
++    /// A certificate pin alone is not the Windows SEC_CHANNEL_BINDINGS structure.
++    pub fn endpoint_bindings(der: &[u8]) -> crate::Result<Vec<u8>> {
++        use picky_asn1_x509::{AlgorithmIdentifierParameters, Certificate, HashAlgorithm, oids};
++        use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
++        let invalid = || Error::new(ErrorKind::InvalidParameter, "Invalid gateway TLS binding");
++        let cert: Certificate = picky_asn1_der::from_bytes(der).map_err(|_| invalid())?;
++        let sig = &cert.signature_algorithm;
++        if *sig != cert.tbs_certificate.signature {
++            return Err(invalid());
++        }
++        let oid: String = sig.oid().into();
++        let hash = match oid.as_str() {
++            oids::SHA1_WITH_RSA_ENCRYPTION | oids::SHA256_WITH_RSA_ENCRYPTION | oids::ECDSA_WITH_SHA256 => HashAlgorithm::SHA256,
++            oids::ECDSA_WITH_SHA384 | oids::SHA384_WITH_RSA_ENCRYPTION => HashAlgorithm::SHA384,
++            oids::ECDSA_WITH_SHA512 | oids::SHA512_WITH_RSA_ENCRYPTION => HashAlgorithm::SHA512,
++            oids::SHA224_WITH_RSA_ENCRYPTION => HashAlgorithm::SHA224,
++            oids::RSASSA_PSS => match sig.parameters() {
++                AlgorithmIdentifierParameters::RsassaPss(pss) => pss.hash_algorithm,
++                _ => return Err(invalid()),
++            },
++            _ => return Err(invalid()),
++        };
++        let mut bytes = vec![0; 32];
++        bytes.extend_from_slice(b"tls-server-end-point:");
++        match hash {
++            HashAlgorithm::SHA224 => bytes.extend_from_slice(&Sha224::digest(der)),
++            HashAlgorithm::SHA256 => bytes.extend_from_slice(&Sha256::digest(der)),
++            HashAlgorithm::SHA384 => bytes.extend_from_slice(&Sha384::digest(der)),
++            HashAlgorithm::SHA512 => bytes.extend_from_slice(&Sha512::digest(der)),
++            _ => return Err(invalid()),
++        }
++        let len = u32::try_from(bytes.len() - 32).map_err(|_| invalid())?;
++        bytes[24..28].copy_from_slice(&len.to_le_bytes());
++        bytes[28..32].copy_from_slice(&32u32.to_le_bytes());
++        Ok(bytes)
++    }
++    pub fn new(upn: &str, password: &str, target: &str, leaf_der: &[u8]) -> crate::Result<Self> {
++        let bindings = Self::endpoint_bindings(leaf_der)?;
 +        let invalid = || Error::new(ErrorKind::InvalidParameter, "Invalid gateway identity");
 +        let (local, realm) = upn.split_once('@').ok_or_else(invalid)?;
 +        let host = target.strip_prefix("HTTP/").ok_or_else(invalid)?;
@@ -60,11 +99,11 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
 +        }
 +        let identity=AuthIdentity {username: Username::new(upn,None).map_err(|_| invalid())?, password:password.to_owned().into()};
 +        let buffers=CredentialsBuffers::try_from(Credentials::AuthIdentity(identity))?;
-+        Ok(Self{session:system_kerberos::Session::acquire(&buffers)?,target:target.to_owned()})
++        Ok(Self { session: system_kerberos::Session::acquire(&buffers)?, target: target.to_owned(), bindings })
 +    }
 +    pub fn step(&mut self, data:&mut [u8]) -> crate::Result<(Vec<u8>,bool)> {
 +        let mut out=Vec::new();
-+        let status=self.session.step(&self.target,data,&mut out)?;
++        let status = self.session.step_with_bindings(&self.target, data, &mut out, Some(&mut self.bindings))?;
 +        Ok((out,status==SecurityStatus::Ok))
 +    }
 +}
@@ -72,7 +111,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
  pub const EARLY_USER_AUTH_RESULT_PDU_SIZE: usize = 4;
  
  const HASH_MAGIC_LEN: usize = 38;
-@@ -226,6 +258,9 @@ enum EndpointType {
+@@ -226,6 +297,9 @@ enum EndpointType {
  /// However, mstsc and other RDP clients send plain NTLM messages (without SPNEGO wrappers) inside CredSSP when Kerberos is not possible.
  #[derive(Debug, Clone)]
  pub enum ClientMode {
@@ -82,7 +121,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
      Negotiate(NegotiateConfig),
      Pku2u(Box<Pku2uConfig>),
      Ntlm(NtlmConfig),
-@@ -239,7 +274,7 @@ pub enum ClientMode {
+@@ -239,7 +313,7 @@ pub enum ClientMode {
  #[derive(Debug)]
  pub struct CredSspClient {
      state: CredSspState,
@@ -91,7 +130,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
      credentials: Credentials,
      public_key: Vec<u8>,
      cred_ssp_mode: CredSspMode,
-@@ -247,11 +282,58 @@ pub struct CredSspClient {
+@@ -247,11 +321,58 @@ pub struct CredSspClient {
      credentials_handle: Option<CredentialsBuffers>,
      ts_request_version: u32,
      client_mode: Option<ClientMode>,
@@ -150,7 +189,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
      pub fn new(
          public_key: Vec<u8>,
          credentials: Credentials,
-@@ -274,6 +356,8 @@ impl CredSspClient {
+@@ -274,6 +395,8 @@ impl CredSspClient {
              credentials_handle: None,
              ts_request_version: TS_REQUEST_VERSION,
              client_mode: Some(client_mode),
@@ -159,7 +198,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
              service_principal_name,
              remote_guard_ntlm: None,
          })
-@@ -302,11 +386,33 @@ impl CredSspClient {
+@@ -302,11 +425,33 @@ impl CredSspClient {
              credentials_handle: None,
              ts_request_version,
              client_mode: Some(client_mode),
@@ -193,7 +232,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
      #[instrument(fields(state = ?self.state), skip_all)]
      pub fn process(
          &mut self,
-@@ -326,36 +432,39 @@ impl CredSspClient {
+@@ -326,36 +471,39 @@ impl CredSspClient {
          if let Some(ref mut context) = self.context {
              context.check_peer_version(ts_request.version)?;
          } else {
@@ -250,7 +289,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
          }
  
          ts_request.version = self.ts_request_version;
-@@ -381,23 +490,29 @@ impl CredSspClient {
+@@ -381,23 +529,29 @@ impl CredSspClient {
                      .context
                      .as_mut()
                      .expect("Should not panic because the CredSSP context is set before");
@@ -294,7 +333,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
                      debug!("CredSSp finished NLA stage.");
  
                      let peer_version =
-@@ -540,7 +655,7 @@ impl CredSspClient {
+@@ -540,7 +694,7 @@ impl CredSspClient {
              ));
          }
  
@@ -303,7 +342,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
              Some(SspiContext::Negotiate(negotiate)) => negotiate.take_remote_guard_session(),
              _ => Err(Error::new(
                  ErrorKind::InternalError,
-@@ -1366,13 +1481,49 @@ impl SspiEx for SspiContext {
+@@ -1366,13 +1520,49 @@ impl SspiEx for SspiContext {
  }
  
  #[derive(Debug)]
@@ -357,7 +396,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
          Self {
              peer_version: None,
              sspi_context,
-@@ -1453,7 +1604,7 @@ impl CredSspContext {
+@@ -1453,7 +1643,7 @@ impl CredSspContext {
      fn encrypt_public_key_echo(&mut self, public_key: &[u8], endpoint: EndpointType) -> crate::Result<Vec<u8>> {
          let mut public_key = public_key.to_vec();
  
@@ -366,7 +405,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
              && endpoint == EndpointType::Server
          {
              integer_increment_le(&mut public_key);
-@@ -1541,7 +1692,7 @@ impl CredSspContext {
+@@ -1541,7 +1731,7 @@ impl CredSspContext {
          ntlm: Option<&rcg::NtlmRedirectionPolicy>,
      ) -> crate::Result<Vec<u8>> {
          if mode == CredSspMode::RemoteGuard {
@@ -375,7 +414,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
                  return Err(Error::new(
                      ErrorKind::UnsupportedFunction,
                      "remote credential guard requires the Negotiate security package",
-@@ -1567,6 +1718,10 @@ impl CredSspContext {
+@@ -1567,6 +1757,10 @@ impl CredSspContext {
      }
  
      fn encrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
@@ -386,7 +425,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
          let mut token = [0; 1024];
          let mut data = input.to_vec();
  
-@@ -1576,6 +1731,7 @@ impl CredSspContext {
+@@ -1576,6 +1770,7 @@ impl CredSspContext {
          ];
  
          self.sspi_context
@@ -394,7 +433,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
              .encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
  
          let mut output = SecurityBufferRef::find_buffer(&buffers, BufferType::Token)?
-@@ -1587,6 +1743,10 @@ impl CredSspContext {
+@@ -1587,6 +1782,10 @@ impl CredSspContext {
      }
  
      fn decrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
@@ -405,7 +444,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
          let mut input = input.to_vec();
          let (signature, data) = input.split_at_mut(SIGNATURE_SIZE);
          let mut buffers = vec![
-@@ -1594,7 +1754,8 @@ impl CredSspContext {
+@@ -1594,7 +1793,8 @@ impl CredSspContext {
              SecurityBufferRef::token_buf(signature),
          ];
  
@@ -417,10 +456,10 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..3012aab253ce65d96b5be5e59cab9e68
  
 diff --git a/src/credssp/system_kerberos.rs b/src/credssp/system_kerberos.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..76f9ddacd14ce75879df787b2be43709fbb82a34
+index 0000000000000000000000000000000000000000..57594ff9fcaff85e8324022bf89dd9f53851b2c3
 --- /dev/null
 +++ b/src/credssp/system_kerberos.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,242 @@
 +//! Client-only SSPI bridge. Windows owns negotiation, KDC traffic and message
 +//! protection. CredSSP still owns framing, peer version and binding checks.
 +use std::{fmt, ptr};
@@ -544,12 +583,30 @@ index 0000000000000000000000000000000000000000..76f9ddacd14ce75879df787b2be43709
 +    }
 +
 +    pub(super) fn step(&mut self, target: &str, input: &mut [u8], output: &mut Vec<u8>) -> Result<SecurityStatus> {
++        self.step_with_bindings(target, input, output, None)
++    }
++
++    pub(super) fn step_with_bindings(
++        &mut self,
++        target: &str,
++        input: &mut [u8],
++        output: &mut Vec<u8>,
++        bindings: Option<&mut [u8]>,
++    ) -> Result<SecurityStatus> {
 +        let first = self.context.is_none();
 +        if self.complete || first != input.is_empty() || target.is_empty() || target.contains('\0') {
 +            return Err(failure());
 +        }
 +        let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
-+        let mut incoming = [buffer(SECBUFFER_TOKEN, input)?];
++        // The first HTTP Negotiate call already needs the endpoint binding.
++        // CredSSP has its own public-key exchange and keeps its original inputs.
++        let mut incoming = Vec::with_capacity(2);
++        if !first {
++            incoming.push(buffer(SECBUFFER_TOKEN, input)?);
++        }
++        if let Some(binding) = bindings {
++            incoming.push(buffer(SECBUFFER_CHANNEL_BINDINGS, binding)?);
++        }
 +        let incoming_desc = descriptor(&mut incoming)?;
 +        let mut storage = vec![0; MAX_BUFFER];
 +        let mut outgoing = [buffer(SECBUFFER_TOKEN, &mut storage)?];
@@ -563,7 +620,7 @@ index 0000000000000000000000000000000000000000..76f9ddacd14ce75879df787b2be43709
 +        let status = unsafe {
 +            InitializeSecurityContextW(Some(&self.credential), self.context.as_ref().map(ptr::from_ref),
 +                Some(target.as_ptr()), flags, 0, SECURITY_NATIVE_DREP,
-+                (!first).then_some(ptr::from_ref(&incoming_desc)), 0, Some(&mut next),
++                (!incoming.is_empty()).then_some(ptr::from_ref(&incoming_desc)), 0, Some(&mut next),
 +                Some(&mut outgoing_desc), &mut attrs, None)
 +        };
 +        if status.is_err() { return Err(failure()); }

@@ -104,6 +104,40 @@ fn labels_explain_consent_and_never_claim_ntlm_for_kerberos() {
 }
 
 #[test]
+fn gateway_target_failures_have_distinct_language_independent_codes() {
+    let (mut lane, _rx, _halt) = make_lane();
+    for lang in [Language::Ru, Language::En] {
+        lane.lang = lang;
+        let mut seen = std::collections::BTreeSet::new();
+        for (error, step) in [
+            (Failure::Credssp, "RDCREDSSP"),
+            (Failure::Provider, "RDPROVIDER"),
+            (Failure::ProviderUnavailable, "RDAUTHORITY"),
+            (Failure::ServerRefused, "RDREPLY"),
+            (Failure::Timeout, "RDDEADLINE"),
+            (Failure::Cancelled, "RDCANCEL"),
+            (Failure::Unconfirmed, "RDMECHANISM"),
+            (Failure::Activation, "RDACTIVATE"),
+            (Failure::Display, "RDDISPLAY"),
+            (Failure::Graphics, "RDGRAPHICS"),
+            (Failure::Input, "RDINPUT"),
+            (Failure::Transport, "RDTRANSPORT"),
+        ] {
+            assert!(seen.insert(step));
+            let msg =
+                |gw| target_login_error(&lane, Nla::SystemKerberosOnly, gw, error).to_string();
+            let direct = msg(false);
+            assert!(!direct.contains("[GW:"));
+            assert!(msg(true).ends_with(&format!("[GW:{step}] {direct}")));
+            assert_eq!(
+                target_login_error(&lane, Nla::Ntlm, false, error).to_string(),
+                failure_text(&lane, error)
+            );
+        }
+    }
+}
+
+#[test]
 fn all_failure_outcomes_are_safe_and_distinct_ru_en() {
     let (lane, _rx, _halt) = make_lane();
     let failures = [

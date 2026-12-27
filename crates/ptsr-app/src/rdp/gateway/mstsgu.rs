@@ -33,6 +33,10 @@ pub(super) trait Provider: Send + 'static {
 
     const NEEDS_INPUT: bool = false;
 
+    fn enforced_idle(_stream: &Self::Stream) -> Option<u32> {
+        None
+    }
+
     async fn verify(
         self,
         host: &str,
@@ -56,6 +60,10 @@ impl Provider for Iron {
     type Verified = GwVerifiedGateway;
     type Stream = GwClient;
     const NEEDS_INPUT: bool = true;
+
+    fn enforced_idle(stream: &Self::Stream) -> Option<u32> {
+        stream.enforced_idle_minutes()
+    }
 
     async fn verify(
         self,
@@ -148,6 +156,7 @@ pub(super) fn phase(kind: &GwErrorKind, description: &str) -> Fault {
         "OUTSTART" => "OUTSTART",
         "Handshake" => "HELLO",
         "TunnelDecode" | "Tunnel" => "TUNNEL",
+        "UnnegotiatedIdleTimeout" => "IDLECAPS",
         "TunnelAuth" => "AUTHORIZE",
         "ChannelCreate" | "ChannelResp" => "CHANNEL",
         "extended authentication" | "extended authentication response" => "EXTAUTH",
@@ -241,6 +250,35 @@ impl<P: Provider> Adapter<P> {
     }
 }
 
+// MS-TSGU 2.2.5.3.7 and 2.2.10.17. Treat individual disable bits at
+// least as strictly as DISABLE_ALL. A positive timeout needs a matching
+// live timer. Never infer a grant from a zero mask. Restrictive replies
+// require an attempt that can keep *all* redirected resources disabled.
+pub(super) fn enforce_policy(
+    policy: &GwTunnelPolicy,
+    display_only: Option<&std::sync::atomic::AtomicBool>,
+    armed_minutes: Option<u32>,
+) -> Result<(), Fault> {
+    const ENABLE_ALL: u32 = 0x8000_0000;
+    const DISABLE_ALL: u32 = 0x4000_0000;
+    const DISABLE_INDIVIDUAL: u32 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10;
+    if policy.soh_response.is_some()
+        || policy.idle_timeout_minutes.filter(|n| *n != 0) != armed_minutes
+    {
+        return Err(Fault::PolicyUnsupported);
+    }
+    match policy.redirection_flags {
+        // Local per-attempt consent still applies; this grants nothing.
+        None | Some(ENABLE_ALL) => Ok(()),
+        Some(mask) if mask & !(DISABLE_ALL | DISABLE_INDIVIDUAL) == 0 => {
+            let gate = display_only.ok_or(Fault::PolicyUnsupported)?;
+            gate.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+        _ => Err(Fault::PolicyUnsupported),
+    }
+}
+
 impl<P: Provider> Backend for Adapter<P> {
     fn needs_input(&self) -> bool {
         P::NEEDS_INPUT
@@ -322,22 +360,19 @@ impl<P: Provider> Backend for Adapter<P> {
         if route.requires_login() && grant != AuthGrant::Separate {
             return Err(Fault::LoginMode);
         }
-        // GwClient reports, but does not enforce, these restrictions. Even a
-        // present zero value must not be interpreted as permission by default.
-        // MS-TSGU 2.2.5.3.7. Only a caller that can enforce display-only
-        // mode can accept DISABLE_ALL. Do not ignore other policy fields.
-        if policy != GwTunnelPolicy::default() {
-            const DISABLE_ALL: u32 = 0x4000_0000;
-            let gate = self
-                .1
-                .as_ref()
-                .filter(|_| {
-                    policy.redirection_flags == Some(DISABLE_ALL)
-                        && policy.idle_timeout_minutes.is_none()
-                        && policy.soh_response.is_none()
-                })
-                .ok_or(Fault::PolicyUnsupported)?;
-            gate.store(true, std::sync::atomic::Ordering::Release);
+        let armed = P::enforced_idle(&stream);
+        if let Err(fault) = enforce_policy(&policy, self.1.as_deref(), armed) {
+            if self.1.is_none() {
+                return Err(fault);
+            }
+            let (reason, value) = if policy.soh_response.is_some() {
+                ("POLICYSOH", None)
+            } else if policy.idle_timeout_minutes.filter(|n| *n != 0) != armed {
+                ("POLICYIDLE", policy.idle_timeout_minutes)
+            } else {
+                ("POLICYFLAGS", policy.redirection_flags)
+            };
+            return Err(Fault::GatewayStep(reason, "policy", value));
         }
         if cancel.has_changed().is_err() || *cancel.borrow() {
             return Err(Fault::Cancelled);
