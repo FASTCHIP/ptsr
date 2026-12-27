@@ -1743,6 +1743,7 @@
         "session::auth::spnego::tests::d9_strict_response_distinguishes_marker_from_truncation": "ok",
         "session::auth::spnego::tests::offer_accepts_only_kerberos_mechanisms": "ok",
         "session::auth::spnego::tests::response_requires_kerberos_selection_and_rejects_ntlm_tokens": "ok",
+        "session::auth::spnego::tests::windows_kerberos_u2u_is_an_inner_token_not_a_negotiated_package": "ok",
         "session::auth::tests::a_shared_directory_is_offered_as_the_rdpdr_channel": "ok",
         "session::auth::tests::a_shared_directory_is_refused_unless_it_is_an_existing_folder": "ok",
         "session::auth::tests::all_profile_sizes_reach_the_wire_configuration": "ok",

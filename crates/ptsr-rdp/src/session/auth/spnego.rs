@@ -23,8 +23,19 @@ fn mechanism_token(fields: &mut Reader<'_>) -> Option<()> {
         return None;
     }
     if token.first() == Some(&0x60) {
-        let mut gss = Reader::new(inner(token, 0x60)?);
-        if !matches!(gss.expect(6).ok()?, KRB | MS_KRB) {
+        let gss = inner(token, 0x60)?;
+        // Windows SSPI may use the Kerberos user-to-user GSS wrapper
+        // (1.2.840.113554.1.2.2.3) inside an ordinary Kerberos negotiation.
+        // Recognize only its envelope, never as an offered or selected SSP.
+        const U2U_DER: &[u8] = b"\x06\x0a\x2a\x86\x48\x86\xf7\x12\x01\x02\x02\x03";
+        if let Some(body) = gss.strip_prefix(U2U_DER) {
+            match body {
+                [4, 0 | 1, msg @ ..] => inner(msg, 0x30)?, // TGT-REQ / TGT-REP
+                [1, 0, msg @ ..] => inner(msg, 0x6e)?,     // AP-REQ
+                [2, 0, msg @ ..] => inner(msg, 0x6f)?,     // AP-REP
+                _ => return None,
+            };
+        } else if !matches!(Reader::new(gss).expect(6).ok()?, KRB | MS_KRB) {
             return None;
         }
     }
@@ -200,6 +211,44 @@ mod tests {
         let mut outer = vec![0xa1, seq.len() as u8];
         outer.extend_from_slice(&seq);
         outer
+    }
+
+    #[test]
+    fn windows_kerberos_u2u_is_an_inner_token_not_a_negotiated_package() {
+        // A synthetic GSS wrapper, not a real ticket. The Windows request
+        // advertises ordinary Kerberos aliases even with a U2U mechToken.
+        let u2u = b"\x2a\x86\x48\x86\xf7\x12\x01\x02\x02\x03";
+        let wrap = |body: &[u8]| {
+            let mut item = vec![6, u2u.len() as u8];
+            item.extend_from_slice(u2u);
+            item.extend_from_slice(body);
+            [vec![0x60, item.len() as u8], item].concat()
+        };
+        let req = wrap(&[4, 0, 0x30, 0]);
+        let rep = wrap(&[4, 1, 0x30, 0]);
+        let field = token_field(&req);
+        assert!(offer(&offer_with_fields(&[MS_KRB, KRB], &field)));
+        assert!(response(&response_with(Some(1), Some(MS_KRB), Some(&rep)), true).is_some());
+        assert!(response(&response_with(None, None, Some(&rep)), false).is_some());
+        for bad in [&u2u[..], NTLM_OID, SPNEGO] {
+            assert!(!offer(&offer_with_fields(&[MS_KRB, bad], &field)));
+            assert!(response(&response_with(Some(1), Some(bad), Some(&rep)), true).is_none());
+        }
+        assert!(response(&response_with(Some(1), None, Some(&rep)), true).is_none());
+        let ap_req = wrap(&[1, 0, 0x6e, 0]);
+        let ap_rep = wrap(&[2, 0, 0x6f, 0]);
+        assert!(offer(&offer_with_fields(&[KRB], &token_field(&ap_req))));
+        assert!(response(&response_with(None, None, Some(&ap_rep)), false).is_some());
+        for bad in [
+            &req[..req.len() - 1],
+            &wrap(&[]),
+            &wrap(&[4, 1, 0x30, 1]),
+            &wrap(&[1, 0, 0x6f, 0]),
+            &wrap(b"NTLMSSP\0"),
+        ] {
+            assert!(!offer(&offer_with_fields(&[KRB], &token_field(bad))));
+            assert!(response(&response_with(Some(1), Some(KRB), Some(bad)), true).is_none());
+        }
     }
 
     #[test]
