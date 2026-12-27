@@ -63,8 +63,8 @@ pub(super) fn fault(lane: &Lane, fault: Fault) -> String {
             "RD Gateway name or certificate not verified. No target sign-in attempted.",
         ),
         Fault::RouteDenied => lane.text(
-            "Политика RD Gateway запрещает доступ к цели.",
-            "RD Gateway policy denies access to the target.",
+            "Шлюз отклонил запрос (HTTP 403).",
+            "The gateway rejected the request (HTTP 403).",
         ),
         Fault::LoginMode => lane.text(
             "Провайдер не подтвердил обязательный отдельный вход на шлюз. Вход на цель не выполнялся.",
@@ -73,6 +73,18 @@ pub(super) fn fault(lane: &Lane, fault: Fault) -> String {
         Fault::AuthRefused => lane.text(
             "Провайдер отклонил вход на RD Gateway. Цель не открывалась, NLA не начиналась.",
             "RD Gateway sign-in provider refused authorization. Target was not opened and NLA did not start.",
+        ),
+        Fault::GatewayStep(stage @ ("OUTSTARTRESET" | "INSTARTRESET"), _, _) => lane.text(
+            &format!("Соединение сброшено при первом HTTP-запросе [GW:{stage}]."),
+            &format!("Connection reset during the initial HTTP request [GW:{stage}]."),
+        ),
+        Fault::GatewayStep(stage @ ("OUTAUTHRESET" | "INAUTHRESET"), _, _) => lane.text(
+            &format!("Соединение сброшено во время входа на шлюз [GW:{stage}]."),
+            &format!("Connection reset during gateway sign-in [GW:{stage}]."),
+        ),
+        Fault::GatewayStep("OUTSEED", _, _) => lane.text(
+            "Не получено начало потока OUT. Канал IN не открывался [GW:OUTSEED].",
+            "Missing OUT stream preamble. The IN channel was not opened [GW:OUTSEED].",
         ),
         Fault::GatewayStep(stage, category, code) => {
             let status = match code {

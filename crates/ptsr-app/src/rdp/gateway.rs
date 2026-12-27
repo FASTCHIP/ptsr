@@ -103,7 +103,7 @@ impl std::fmt::Display for Fault {
             Self::ClientValidationConfig => "Invalid RD Gateway client validation configuration",
             Self::UnsupportedFeature => "Unsupported RD Gateway library feature",
             Self::GatewayTrust => "RD Gateway identity rejected",
-            Self::RouteDenied => "RD Gateway policy denied target access",
+            Self::RouteDenied => "RD Gateway rejected the request (HTTP 403)",
             Self::PolicyUnsupported => "Unsupported RD Gateway tunnel policy",
             Self::ConsentRequired => "Additional RD Gateway consent required",
             Self::UnsupportedAuth => "Unsupported RD Gateway authentication method",

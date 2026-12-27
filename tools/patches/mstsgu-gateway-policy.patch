@@ -345,7 +345,7 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..b7e523e3c4592931dea6a1d1bf38dd2a
      }
  }
 diff --git a/src/packet_io.rs b/src/packet_io.rs
-index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a496855a3b 100644
+index 8205c24bf68bb8548df373b3ea9b2e7940019d14..b015c97c0e12d6d3e7fca91c5321e1f2745780f2 100644
 --- a/src/packet_io.rs
 +++ b/src/packet_io.rs
 @@ -141,6 +141,7 @@ struct RdgRequestContext<'a> {
@@ -356,7 +356,37 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
  }
  
  /// Session cookies returned by an RD Gateway or its load balancer.
-@@ -312,7 +313,7 @@ pub(crate) async fn open_gateway_transport(
+@@ -262,7 +263,28 @@ impl PacketIo {
+                 }
+                 Ok(Some(msg.into_data()))
+             }
+-            PacketIo::DualHttp { out_body, out_buf, .. } => read_complete_packet(out_body, out_buf).await,
++            PacketIo::DualHttp {
++                out_body,
++                out_buf,
++                in_response,
++                ..
++            } => {
++                // The IN request can fail after the OUT read has started. Poll both
++                // until IN completes, keeping the same partial OUT packet on success.
++                let read = read_complete_packet(out_body, out_buf);
++                tokio::pin!(read);
++                if let Some(task) = in_response.as_mut() {
++                    tokio::select! {
++                        biased;
++                        joined = task => {
++                            *in_response = None;
++                            joined.map_err(|e| custom_err!("dual-http in response task", e))??;
++                        }
++                        packet = &mut read => return packet,
++                    }
++                }
++                read.await
++            }
+         }
+     }
+ 
+@@ -312,7 +334,7 @@ pub(crate) async fn open_gateway_transport(
          port: gateway.port,
          endpoint: gateway.endpoint,
      };
@@ -365,7 +395,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
          let (stream, _) = open_gateway_tcp(&in_gateway, proxy.as_ref()).await?;
          upgrade_gateway_tls(
              stream,
-@@ -862,11 +863,12 @@ fn select_gateway_tls_upgrade(
+@@ -862,11 +884,12 @@ fn select_gateway_tls_upgrade(
      }
  }
  
@@ -379,7 +409,18 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
      open_in_stream: F,
  ) -> Result<(GatewayTransport, core::net::SocketAddr), Error>
  where
-@@ -902,19 +904,21 @@ where
+@@ -886,8 +909,8 @@ where
+             result = &mut out_conn => {
+                 match result {
+                     Ok(parts) => Some(parts),
+-                    Err(error) => {
+-                        error!("RD Gateway OUT HTTP connection error: {error:?}");
++                    Err(_) => {
++                        error!("RD Gateway OUT HTTP connection error");
+                         None
+                     }
+                 }
+@@ -902,19 +925,21 @@ where
          gw_host,
          connection_id: &connection_id,
          target,
@@ -404,7 +445,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
              let (sink, stream) = stream.split();
              Ok((
                  GatewayTransport {
-@@ -933,6 +937,7 @@ where
+@@ -933,6 +958,7 @@ where
              });
              let io = open_in_channel(
                  open_in_stream().await?,
@@ -412,15 +453,37 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
                  gw_host,
                  target,
                  &connection_id,
-@@ -980,6 +985,7 @@ pub(crate) async fn open_test_transport(
+@@ -953,17 +979,15 @@ where
+                 client_addr,
+             ))
+         }
+-        status => {
+-            drain_response_body(response.into_body(), "drain rdg out response body").await?;
+-            Err(Error::new("rdg out data", GwErrorKind::HttpStatus(status.as_u16())))
+-        }
++        status => Err(Error::new("rdg out data", GwErrorKind::HttpStatus(status.as_u16()))),
+     }
+ }
+ 
+ #[cfg(feature = "test-support")]
+ pub(crate) async fn open_test_transport(
+-    out_stream: tokio::io::DuplexStream,
+-    in_stream: tokio::io::DuplexStream,
++    out_stream: impl GatewayIo + Send + 'static,
++    in_stream: impl GatewayIo + Send + 'static,
++    websocket_upgrade: bool,
+ ) -> Result<GatewayTransport, Error> {
+     let target = GwConnectTarget {
+         gw_endpoint: "gateway.test:443".to_owned(),
+@@ -980,6 +1004,7 @@ pub(crate) async fn open_test_transport(
          client_addr,
          "gateway.test",
          &target,
-+        true,
++        websocket_upgrade,
          move || async move {
              let stream: GatewayStream = Box::new(in_stream);
              Ok(stream)
-@@ -995,6 +1001,7 @@ pub(crate) async fn open_test_transport(
+@@ -995,6 +1020,7 @@ pub(crate) async fn open_test_transport(
  )]
  async fn open_in_channel(
      in_stream: GatewayStream,
@@ -428,7 +491,18 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
      gw_host: &str,
      target: &GwConnectTarget,
      connection_id: &str,
-@@ -1022,6 +1029,7 @@ async fn open_in_channel(
+@@ -1011,8 +1037,8 @@ async fn open_in_channel(
+         .await
+         .map_err(|e| custom_err!("http/1 in handshake", e))?;
+     let in_conn = tokio::spawn(async move {
+-        if let Err(error) = in_conn.await {
+-            error!("RD Gateway IN HTTP connection error: {error:?}");
++        if in_conn.await.is_err() {
++            error!("RD Gateway IN HTTP connection error");
+         }
+     });
+ 
+@@ -1022,31 +1048,27 @@ async fn open_in_channel(
          connection_id,
          target,
          websocket_upgrade: false,
@@ -436,7 +510,15 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
      };
      let authenticated =
          authenticated_rdg_request(&mut in_sender, &context, spn, cookies, Some(session_authentication)).await?;
-@@ -1037,6 +1045,7 @@ async fn open_in_channel(
+     let response = authenticated.response;
+-    if response.status() != http::StatusCode::OK {
+-        let status = response.status();
+-        drain_response_body(response.into_body(), "drain rdg in response body").await?;
+-        return Err(Error::new("rdg in data", GwErrorKind::HttpStatus(status.as_u16())));
+-    }
+     drain_response_body(response.into_body(), "drain rdg in authentication body").await?;
+ 
+     let (in_tx, in_body) = BodyChannel::<Bytes>::new(16);
      let write_req = build_rdg_request(&context, None, false, cookies, in_body.boxed(), true)?;
  
      let in_response = tokio::spawn(async move {
@@ -444,7 +526,18 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
          let response = in_sender
              .send_request(write_req)
              .await
-@@ -1060,6 +1069,16 @@ async fn open_in_channel(
+             .map_err(|e| custom_err!("send rdg in data request", e))?;
+         let status = response.status();
+-        drain_response_body(response.into_body(), "drain rdg in data response").await?;
+         if status != http::StatusCode::OK {
+             return Err(Error::new("rdg in data", GwErrorKind::HttpStatus(status.as_u16())));
+         }
+-        Ok(())
++        drain_response_body(response.into_body(), "drain rdg in data response").await
+     });
+ 
+     Ok(PacketIo::DualHttp {
+@@ -1060,6 +1082,16 @@ async fn open_in_channel(
      })
  }
  
@@ -461,7 +554,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
  async fn authenticated_rdg_request(
      sender: &mut hyper::client::conn::http1::SendRequest<RdgBody>,
      context: &RdgRequestContext<'_>,
-@@ -1083,19 +1102,67 @@ async fn authenticated_rdg_request(
+@@ -1083,42 +1115,89 @@ async fn authenticated_rdg_request(
              empty_rdg_body(),
              false,
          )?;
@@ -477,9 +570,15 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
 -            .map_err(|e| custom_err!("send rdg authentication request", e))?;
 +            .map_err(|e| {
 +                use std::error::Error as _;
-+                if let Some(io)=e.source().and_then(|v|v.downcast_ref::<std::io::Error>()) {
-+                    let code=match io.kind() {
-+                        std::io::ErrorKind::ConnectionReset => "HTTPRESET",
++                let signing_in = authorization.is_some() || use_basic;
++                if let Some(io) = e.source().and_then(|v| v.downcast_ref::<std::io::Error>()) {
++                    let code = match io.kind() {
++                        std::io::ErrorKind::ConnectionReset => match (incoming, signing_in) {
++                            (true, true) => "INAUTHRESET",
++                            (true, false) => "INSTARTRESET",
++                            (false, true) => "OUTAUTHRESET",
++                            (false, false) => "OUTSTARTRESET",
++                        },
 +                        std::io::ErrorKind::UnexpectedEof => "HTTPCLOSE",
 +                        std::io::ErrorKind::InvalidData => "TLSRECORD",
 +                        std::io::ErrorKind::BrokenPipe => "HTTPPIPE",
@@ -487,7 +586,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
 +                    };
 +                    return custom_err!(code, e);
 +                }
-+                let code = match (incoming, e.is_incomplete_message(), e.is_parse(), authorization.is_some() || use_basic) {
++                let code = match (incoming, e.is_incomplete_message(), e.is_parse(), signing_in) {
 +                    (true, true, _, _) => "INEOF",
 +                    (false, true, _, _) => "OUTEOF",
 +                    (true, _, true, _) => "INPARSE",
@@ -503,6 +602,14 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
  
          if response.status() != http::StatusCode::UNAUTHORIZED {
 -            if let Some(mut auth) = http_auth {
++            // An unsuccessful leg is discarded, never reused. Do not process a
++            // final login token or wait on an error body that can mask the status.
++            if response.status() != http::StatusCode::OK
++                && !(context.websocket_upgrade && response.status() == http::StatusCode::SWITCHING_PROTOCOLS)
++            {
++                let leg = if incoming { "rdg in data" } else { "rdg out data" };
++                return Err(Error::new(leg, GwErrorKind::HttpStatus(response.status().as_u16())));
++            }
 +            // HTTP status alone is not proof of gateway authentication. The
 +            // extended mechanism completes later, in GwConn::handshake.
 +            let complete = if let Some(mut auth) = http_auth {
@@ -511,6 +618,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
                      .map(str::to_owned)
                      .collect();
 -                run_http_auth(move || auth.finish_www_authenticate(challenges.iter().map(String::as_str))).await?;
+-            }
 +                run_http_auth(move || {
 +                    auth.finish_www_authenticate(challenges.iter().map(String::as_str))?;
 +                    Ok(auth.is_complete())
@@ -519,20 +627,44 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
 +            } else {
 +                false
 +            };
-+            if matches!(response.status(), http::StatusCode::OK | http::StatusCode::SWITCHING_PROTOCOLS) {
-+                // No ambient login or cookies alone. Basic is only set after
-+                // a challenge and sends the separately supplied identity on
-+                // this request. A partial SSPI exchange cannot become success.
-+                let evidence = if use_basic {
-+                    true
-+                } else {
-+                    complete && authorization.as_deref().is_some_and(|value| !value.is_empty())
-+                };
-+                require_gateway_login(session_authentication, evidence, authorization.as_deref() == Some("SSPI_NTLM"))?;
-             }
++            // No ambient login or cookies alone. Basic is only set after
++            // a challenge and sends the separately supplied identity on
++            // this request. A partial SSPI exchange cannot become success.
++            let evidence = if use_basic {
++                true
++            } else {
++                complete && authorization.as_deref().is_some_and(|value| !value.is_empty())
++            };
++            require_gateway_login(session_authentication, evidence, authorization.as_deref() == Some("SSPI_NTLM"))?;
              return Ok(AuthenticatedRdgResponse {
                  response,
-@@ -1131,7 +1198,8 @@ async fn authenticated_rdg_request(
+                 session_authentication,
+             });
+         }
+ 
+-        if requested_session_authentication == Some(GwSessionAuthentication::NtlmSspi) {
+-            let status = response.status();
+-            drain_response_body(response.into_body(), "drain rdg extended authentication body").await?;
+-            return Err(Error::new(
+-                "rdg extended authentication",
+-                GwErrorKind::HttpStatus(status.as_u16()),
+-            ));
+-        }
+-
+-        if use_basic {
+-            let status = response.status();
+-            drain_response_body(response.into_body(), "drain rdg basic authentication body").await?;
+-            return Err(Error::new(
+-                "rdg basic authentication",
+-                GwErrorKind::HttpStatus(status.as_u16()),
+-            ));
++        if requested_session_authentication == Some(GwSessionAuthentication::NtlmSspi) || use_basic {
++            let stage = if use_basic { "rdg basic authentication" } else { "rdg extended authentication" };
++            return Err(Error::new(stage, GwErrorKind::HttpStatus(response.status().as_u16())));
+         }
+ 
+         let challenges: Vec<String> = www_authenticate_values(response.headers())
+@@ -1131,7 +1210,8 @@ async fn authenticated_rdg_request(
          let pass = context.target.gw_pass.clone();
          let smart_card = context.target.smart_card.clone();
          let target_name = spn.to_owned();
@@ -542,7 +674,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
              && http_auth.is_none()
              && smart_card.is_none()
              && challenges
-@@ -1152,6 +1220,10 @@ async fn authenticated_rdg_request(
+@@ -1152,6 +1232,10 @@ async fn authenticated_rdg_request(
          } else {
              let (auth, step) = run_http_auth(move || {
                  let refs: Vec<&str> = challenges.iter().map(String::as_str).collect();
@@ -553,7 +685,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
                  GatewayHttpAuth::from_challenges(&user, &pass, smart_card.as_deref(), Some(target_name), &refs)
              })
              .await?;
-@@ -1196,6 +1268,7 @@ fn build_rdg_request(
+@@ -1196,6 +1280,7 @@ fn build_rdg_request(
          .uri("/remoteDesktopGateway/")
          .header(hyper::header::HOST, context.gw_host)
          .header("Rdg-Connection-Id", context.connection_id)
@@ -561,7 +693,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
          .header(hyper::header::ACCEPT, "*/*")
          .header(hyper::header::CACHE_CONTROL, "no-cache")
          .header(hyper::header::PRAGMA, "no-cache");
-@@ -1208,6 +1281,11 @@ fn build_rdg_request(
+@@ -1208,6 +1293,11 @@ fn build_rdg_request(
              .header(hyper::header::UPGRADE, "websocket")
              .header(hyper::header::SEC_WEBSOCKET_VERSION, "13")
              .header(hyper::header::SEC_WEBSOCKET_KEY, generate_key());
@@ -573,3 +705,53 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6132a8b04ac127392c1dbd7daff429a4
      }
      if use_basic {
          request = request.header(
+@@ -1275,7 +1365,8 @@ async fn skip_out_seed(body: &mut Incoming) -> Result<Vec<u8>, Error> {
+     let mut skipped = 0usize;
+     while skipped < OUT_SEED_SIZE {
+         let Some(frame) = body.frame().await else {
+-            return Ok(Vec::new());
++            // Do not open a second authenticated connection after a short OUT reply.
++            return Err(Error::new("read rdg out seed", GwErrorKind::PacketEof));
+         };
+         let frame = frame.map_err(|e| custom_err!("read rdg out seed", e))?;
+         let Ok(data) = frame.into_data() else {
+diff --git a/src/test_support.rs b/src/test_support.rs
+index 97377e7012f7e365e14ba07a6e2d42b060723e07..648934a0e0c66bf5990a5290cbece26c5c25789f 100644
+--- a/src/test_support.rs
++++ b/src/test_support.rs
+@@ -20,12 +20,20 @@ impl GatewayTransport {
+         out_stream: tokio::io::DuplexStream,
+         in_stream: tokio::io::DuplexStream,
+     ) -> Result<Self, String> {
+-        open_test_transport(out_stream, in_stream)
++        open_test_transport(out_stream, in_stream, true)
+             .await
+             .map(Self)
+             .map_err(|error| error.to_string())
+     }
+ 
++    /// Exercise the paired HTTP path using the fixed mock identity, without an upgrade.
++    pub async fn connect_paired<T>(out_stream: T, in_stream: T) -> Result<Self, Error>
++    where
++        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
++    {
++        open_test_transport(out_stream, in_stream, false).await.map(Self)
++    }
++
+     /// Open an HTTPS gateway transport with the production TLS connection path.
+     pub async fn connect_tls(
+         target: &GwConnectTarget,
+@@ -108,11 +116,11 @@ impl GatewayTransport {
+             client_name,
+             server_port,
+             self.0,
+-            Box::new(move || {
++            Some(Box::new(move || {
+                 Box::pin(core::future::ready(reauthentication_transport.take().ok_or_else(
+                     || Error::new("mock reauthentication transport exhausted", crate::GwErrorKind::Connect),
+                 )))
+-            }),
++            })),
+             consent_callback,
+         )
+         .await

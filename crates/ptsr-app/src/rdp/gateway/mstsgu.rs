@@ -117,7 +117,7 @@ impl Provider for Iron {
 
 // Only allowlisted local stages and numeric status codes reach the UI. Never
 // forward a provider's source chain (HTTP headers, credentials, peer text).
-fn phase(kind: &GwErrorKind, description: &str) -> Fault {
+pub(super) fn phase(kind: &GwErrorKind, description: &str) -> Fault {
     let Fault::Channel(fallback) = classify(kind) else {
         return classify(kind);
     };
@@ -128,7 +128,10 @@ fn phase(kind: &GwErrorKind, description: &str) -> Fault {
         .map(|(op, _)| op);
     let stage = match ctx.unwrap_or("") {
         "system gateway Kerberos" => "SSPIKRB",
-        "HTTPRESET" => "HTTPRESET",
+        "OUTSTARTRESET" => "OUTSTARTRESET",
+        "OUTAUTHRESET" => "OUTAUTHRESET",
+        "INSTARTRESET" => "INSTARTRESET",
+        "INAUTHRESET" => "INAUTHRESET",
         "HTTPCLOSE" => "HTTPCLOSE",
         "TLSRECORD" => "TLSRECORD",
         "HTTPPIPE" => "HTTPPIPE",
@@ -152,7 +155,8 @@ fn phase(kind: &GwErrorKind, description: &str) -> Fault {
         "ntlm initialize security context" => "NTLM",
         "create negotiate package" | "acquire negotiate credentials" => "SSPI",
         "send rdg authentication request" => "HTTPAUTH",
-        "read rdg out seed" | "rdg out data" | "http/1 out handshake" => "OUT",
+        "read rdg out seed" => "OUTSEED",
+        "rdg out data" | "http/1 out handshake" => "OUT",
         "send rdg in data request" | "rdg in data" | "http/1 in handshake" => "IN",
         "websocket send" | "websocket read" | "websocket upgrade connection lost" => "WEBSOCKET",
         "read_packet" | "Stream closed" | "PktHdr" | "decode packet header" => "FRAMING",

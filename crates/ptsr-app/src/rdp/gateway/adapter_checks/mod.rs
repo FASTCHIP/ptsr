@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 
 #[cfg(feature = "desktop")]
 mod active;
+mod http;
 mod pinned;
 
 struct Memory<const INPUT: bool = false> {
