@@ -9,9 +9,21 @@ use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
+// A single test future can supply its memory provider without replacing the
+// session's gate calculation or affecting another attempt on the same thread.
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_ADAPTER:
+        Box<dyn Fn(Option<Arc<std::sync::atomic::AtomicBool>>) -> Arc<dyn Backend>>;
+}
+
 pub(in crate::rdp) fn for_attempt(
     gate: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Arc<dyn Backend> {
+    #[cfg(test)]
+    if let Ok(adapter) = TEST_ADAPTER.try_with(|factory| factory(gate.clone())) {
+        return adapter;
+    }
     scoped_adapter(Iron, gate)
 }
 
@@ -301,6 +313,10 @@ impl<P: Provider> Backend for Adapter<P> {
                 result = provider.verify(host, port, pin) => result,
             }
         })?;
+        // Verification can finish in the same poll that cancels the attempt.
+        if cancel.has_changed().is_err() || *cancel.borrow() {
+            return Err(Fault::Cancelled);
+        }
         if !evidence.name_matches || !pin.eq_ignore_ascii_case(&evidence.leaf_hex) {
             return Err(Fault::GatewayTrust);
         }

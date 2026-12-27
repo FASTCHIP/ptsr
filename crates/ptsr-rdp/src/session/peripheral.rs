@@ -116,20 +116,46 @@ impl<'a> From<&'a mut super::Desktop> for InstallTarget<'a> {
 }
 
 impl DesktopBinding {
+    /// Validate the exact desktop selection using snapshots only. No link,
+    /// USB claim, presence hook or announcement is created by this check.
+    pub fn check(
+        backend: &dyn PeripheralBackend,
+        descriptor: &Descriptor,
+        permit: &Permit,
+    ) -> Result<(), Refusal> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if descriptor.kind() == Kind::Usb && backend.usb_catalog().is_some() {
+            return check_usb(backend, descriptor, permit).map(|_| ());
+        }
+        check_link(backend, descriptor, permit, true)
+    }
+
     pub fn prepare(
         backend: Arc<dyn PeripheralBackend>,
         descriptor: &Descriptor,
         permit: Permit,
     ) -> Result<Self, Refusal> {
+        Self::prepare_unless(backend, descriptor, permit, || false)
+    }
+
+    /// Repeat admission; check cancellation at the actual adapter boundary,
+    /// after any wait for a worker or a fresh catalog snapshot.
+    pub fn prepare_unless(
+        backend: Arc<dyn PeripheralBackend>,
+        descriptor: &Descriptor,
+        permit: Permit,
+        cancelled: impl FnOnce() -> bool,
+    ) -> Result<Self, Refusal> {
         #[cfg(any(windows, target_os = "linux"))]
-        if descriptor.kind() == Kind::Usb {
+        if descriptor.kind() == Kind::Usb && backend.usb_catalog().is_some() {
+            let catalog = check_usb(backend.as_ref(), descriptor, &permit)?;
             return Ok(Self {
                 reader: None,
-                usb: Some(bind_usb(backend.as_ref(), descriptor, permit)?),
+                usb: Some(catalog.prepare(descriptor, permit, cancelled)?),
             });
         }
         let (descriptor, permit, source) =
-            bind_desktop(backend, descriptor, permit)?.into_smart_card()?;
+            bind_tracked(backend, descriptor, permit, true, cancelled)?.into_smart_card()?;
         Ok(Self {
             reader: Some(super::Rdpdr::smartcard(descriptor, permit, source)),
             #[cfg(any(windows, target_os = "linux"))]
@@ -166,16 +192,31 @@ pub fn bind_usb(
     descriptor: &Descriptor,
     permit: Permit,
 ) -> Result<super::urbdrc::UsbDvc, Refusal> {
+    check_usb(backend, descriptor, &permit)?.prepare(descriptor, permit, || false)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn check_usb<'a>(
+    backend: &'a dyn PeripheralBackend,
+    descriptor: &Descriptor,
+    permit: &Permit,
+) -> Result<&'a super::urbdrc::UsbCatalog, Refusal> {
     let support = backend.support(Kind::Usb);
     let reason = if descriptor.kind() != Kind::Usb || permit.descriptor() != descriptor {
         Refusal::Mismatch
     } else if !support.is_available() {
         support.missing_refusal()
     } else if let Some(catalog) = backend.usb_catalog() {
-        if backend.present(descriptor) && backend.catalog().contains(descriptor) {
-            return catalog.prepare(descriptor, permit);
+        if !backend.present(descriptor)
+            || !backend.catalog().contains(descriptor)
+            || !catalog.present(descriptor)
+        {
+            Refusal::Unavailable
+        } else if !permit.pending() {
+            Refusal::Revoked
+        } else {
+            return Ok(catalog);
         }
-        Refusal::Unavailable
     } else {
         Refusal::Unsupported
     };
@@ -240,7 +281,7 @@ pub fn bind(
     descriptor: &Descriptor,
     permit: Permit,
 ) -> Result<Redirected, Refusal> {
-    bind_tracked(backend, descriptor, permit, false)
+    bind_tracked(backend, descriptor, permit, false, || false)
 }
 
 /// The desktop must not even open a synthetic-only or unwired transport.
@@ -249,7 +290,7 @@ pub fn bind_desktop(
     descriptor: &Descriptor,
     permit: Permit,
 ) -> Result<Redirected, Refusal> {
-    bind_tracked(backend, descriptor, permit, true)
+    bind_tracked(backend, descriptor, permit, true, || false)
 }
 
 fn bind_tracked(
@@ -257,8 +298,25 @@ fn bind_tracked(
     descriptor: &Descriptor,
     permit: Permit,
     desktop: bool,
+    cancelled: impl FnOnce() -> bool,
 ) -> Result<Redirected, Refusal> {
-    let device = bind_inner(backend.as_ref(), descriptor, permit, desktop)?;
+    check_link(backend.as_ref(), descriptor, &permit, desktop)?;
+    if cancelled() || !permit.pending() {
+        permit.close();
+        return Err(Refusal::Revoked);
+    }
+    let link = backend.open(descriptor, &permit).inspect_err(|&refusal| {
+        permit.deny_with(refusal);
+    })?;
+    if link.kind() != descriptor.kind() {
+        permit.deny_with(Refusal::Mismatch);
+        return Err(Refusal::Mismatch);
+    }
+    let device = Redirected {
+        descriptor: descriptor.clone(),
+        permit,
+        link,
+    };
     // A synthetic card has the same Kind, but does not use SCARD.
     let standard_reader = matches!(device.link, Link::SmartCard(_));
     if (standard_reader && !backend.supports_scard()) || (desktop && !standard_reader) {
@@ -280,12 +338,12 @@ fn bind_tracked(
     Ok(device)
 }
 
-fn bind_inner(
+fn check_link(
     backend: &dyn PeripheralBackend,
     descriptor: &Descriptor,
-    permit: Permit,
+    permit: &Permit,
     desktop: bool,
-) -> Result<Redirected, Refusal> {
+) -> Result<(), Refusal> {
     let support = backend.support(descriptor.kind());
     if !support.is_available() {
         let refusal = support.missing_refusal();
@@ -300,30 +358,15 @@ fn bind_inner(
         permit.deny_with(Refusal::Mismatch);
         return Err(Refusal::Mismatch);
     }
-    if !permit.pending() {
-        permit.deny_with(Refusal::Revoked);
-        return Err(Refusal::Revoked);
-    }
     if desktop && (descriptor.kind() != Kind::SmartCard || !backend.supports_scard()) {
         permit.deny_with(Refusal::Unsupported);
         return Err(Refusal::Unsupported);
     }
-    let link = match backend.open(descriptor, &permit) {
-        Ok(link) => link,
-        Err(refusal) => {
-            permit.deny_with(refusal);
-            return Err(refusal);
-        }
-    };
-    if link.kind() != descriptor.kind() {
-        permit.deny_with(Refusal::Mismatch);
-        return Err(Refusal::Mismatch);
+    if !permit.pending() {
+        permit.deny_with(Refusal::Revoked);
+        return Err(Refusal::Revoked);
     }
-    Ok(Redirected {
-        descriptor: descriptor.clone(),
-        permit,
-        link,
-    })
+    Ok(())
 }
 
 impl Redirected {
@@ -718,6 +761,35 @@ mod tests {
             }
             Ok(Link::SmartCard(Box::new(Unused)))
         }
+    }
+
+    #[test]
+    fn a4_desktop_check_does_not_open_or_reserve_a_reader() {
+        let backend = Arc::new(SwitchableReader(Mutex::new(true)));
+        let (control, permit) = card().allow_once();
+        DesktopBinding::check(backend.as_ref(), &card(), &permit).unwrap();
+        assert!(permit.pending());
+        *backend.0.lock().unwrap() = false;
+        let result = DesktopBinding::prepare(backend.clone(), &card(), permit);
+        assert_eq!(result.err(), Some(Refusal::Unsupported));
+        assert_eq!(
+            control.snapshot(),
+            (State::Denied, Some(Refusal::Unsupported))
+        );
+
+        *backend.0.lock().unwrap() = true;
+        let (control, permit) = card().allow_once();
+        DesktopBinding::check(backend.as_ref(), &card(), &permit).unwrap();
+        let result = DesktopBinding::prepare_unless(backend.clone(), &card(), permit, || true);
+        assert_eq!(result.err(), Some(Refusal::Revoked));
+        assert_eq!(control.state(), State::Closed);
+
+        let (control, permit) = card().allow_once();
+        DesktopBinding::check(backend.as_ref(), &card(), &permit).unwrap();
+        let mut binding = DesktopBinding::prepare(backend, &card(), permit).unwrap();
+        assert_eq!(control.state(), State::Granted);
+        drop(binding.take_rdpdr().unwrap());
+        assert_eq!(control.state(), State::Closed);
     }
 
     #[test]

@@ -158,10 +158,16 @@ fn receive_file() -> ConnectedFiles {
     f
 }
 
+// Both fixtures expect exclusive use of Picker's process-wide try_lock reader.
+#[cfg(windows)]
+static MEMORY_PICKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn file_clip_chooser_cannot_offer_before_check_read_and_consent() {
     use ptsr_model::rdp::clipboard::files::FileAction;
+    #[cfg(windows)]
+    let _reader = MEMORY_PICKER.lock().unwrap();
     let ConnectedFiles {
         mut app,
         ctx,
@@ -229,6 +235,7 @@ fn file_clip_ui_checked_login_selection_confirmation_and_revocation() {
 #[test]
 fn file_clip_drop_needs_fresh_position_and_two_confirmations() {
     use ptsr_model::rdp::clipboard::files::*;
+    let _reader = MEMORY_PICKER.lock().unwrap();
     let (mut app, ctx, tx, commands) = fixture_rdp();
     app.pick_profile("rdp", true);
     let other = app.ws.active.unwrap();
@@ -1025,6 +1032,229 @@ fn file_clip_save_is_explicit_no_overwrite_cancel_and_retry() {
     assert!(app.take_rdp_attachment(pane).is_none());
     assert!(link.decision(false).is_none());
 }
+
+#[cfg(any(windows, target_os = "linux"))]
+mod disk_stream {
+    use super::*;
+    use ptsr_model::rdp::clipboard::files::{
+        BLOCK, DestinationStream, FileAction, FileState, LIMIT,
+    };
+    use std::{fs, path::Path};
+
+    #[cfg(windows)]
+    use crate::rdp_delivery::file_clip::drop_fixture as directory;
+    #[cfg(target_os = "linux")]
+    fn directory() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn start(path: &Path, size: usize) -> ConnectedFiles {
+        let mut f = connected_files();
+        f.view.state = FileState::Confirm {
+            name: "remote.bin".into(),
+            size,
+        };
+        f.link.publish(Some(f.view.clone()), None);
+        let out = frame(&mut f.app, &f.ctx, 2.1, vec![]);
+        assert_eq!(has_text(&out, "Принять в память"), size <= LIMIT);
+        select(&mut f.app, &f.ctx, 2.3, "Принять на диск…");
+        frame(&mut f.app, &f.ctx, 2.5, vec![]);
+        frame(
+            &mut f.app,
+            &f.ctx,
+            2.6,
+            vec![egui::Event::Text(path.display().to_string())],
+        );
+        assert!(f.link.decision(false).is_none());
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
+        select(&mut f.app, &f.ctx, 2.9, "Начать приём");
+        assert!(!path.exists());
+        f
+    }
+
+    fn receive(f: &mut ConnectedFiles) -> DestinationStream {
+        let cmd = f.link.decision(false).expect("missing receive decision");
+        assert!(cmd.generation == f.view.generation);
+        let FileAction::ReceiveTo { index: 0, sink } = cmd.action else {
+            panic!("expected a disk sink");
+        };
+        f.view.state = FileState::Receiving;
+        f.link.publish(Some(f.view.clone()), None);
+        let out = frame(&mut f.app, &f.ctx, 3.3, vec![]);
+        assert!(!has_text(&out, "Завершить сохранение"));
+        sink
+    }
+
+    fn stage(f: &mut ConnectedFiles, path: &Path, size: usize) {
+        f.view.state = FileState::Staged { index: 0, size };
+        f.link.publish(Some(f.view.clone()), None);
+        let out = frame(&mut f.app, &f.ctx, 3.5, vec![]);
+        assert!(has_text(&out, "Завершить сохранение"));
+        assert!(!path.exists());
+        assert!(f.link.decision(false).is_none());
+    }
+
+    #[test]
+    fn share_requires_consent_and_reads_the_selected_stream_in_blocks() {
+        let dir = directory();
+        let path = dir.path().join("source.bin");
+        let data: Vec<u8> = (0..8_388_621).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        let mut f = connected_files();
+        select(&mut f.app, &f.ctx, 2.3, "Крупные файлы и группы…");
+        frame(&mut f.app, &f.ctx, 2.5, vec![]);
+        frame(
+            &mut f.app,
+            &f.ctx,
+            2.6,
+            vec![egui::Event::Text(path.display().to_string())],
+        );
+        select(&mut f.app, &f.ctx, 2.9, "Добавить");
+        select(&mut f.app, &f.ctx, 3.2, "Проверить список");
+        let offer = "Предложить выбранные разово";
+        assert!((1..100).any(|n| has_text(
+            &frame(&mut f.app, &f.ctx, 3.3 + f64::from(n) * 0.01, vec![]),
+            offer
+        )));
+        assert!(f.link.decision(false).is_none());
+        select(&mut f.app, &f.ctx, 4.5, offer);
+        let FileAction::Share(mut files) = f.link.decision(false).unwrap().action else {
+            panic!("expected a streaming offer");
+        };
+        assert_eq!(files.len(), 1);
+        let source = &mut files[0];
+        assert_eq!(source.name, "source.bin");
+        assert_eq!(source.size, data.len());
+        let mut block = vec![0; BLOCK];
+        for expected in data.chunks(BLOCK) {
+            let buf = &mut block[..expected.len()];
+            source.input.read_exact(buf).unwrap();
+            assert!(buf == expected);
+        }
+        assert_eq!(source.input.read(&mut block).unwrap(), 0);
+        assert!(f.link.decision(false).is_none());
+    }
+
+    #[test]
+    fn receive_survives_repaints_before_worker_and_saves_only_on_click() {
+        let dir = directory();
+        let path = dir.path().join("selected.bin");
+        let data: Vec<u8> = (0..8_388_621).map(|i| (i % 251) as u8).collect();
+        let mut f = start(&path, data.len());
+        // The worker has not yet consumed ReceiveTo. Repainting is not a disconnect.
+        for at in [3.0, 3.1] {
+            frame(&mut f.app, &f.ctx, at, vec![]);
+        }
+        let mut sink = receive(&mut f);
+        for chunk in data.chunks(BLOCK) {
+            sink.write_all(chunk).unwrap();
+        }
+        sink.flush().unwrap();
+        drop(sink);
+        stage(&mut f, &path, data.len());
+        select(&mut f.app, &f.ctx, 3.8, "Завершить сохранение");
+        let saved = f.link.decision(false).unwrap();
+        assert!(saved.generation == f.view.generation && matches!(saved.action, FileAction::Saved));
+        assert!(f.link.decision(false).is_none());
+        assert!(fs::read(path).unwrap() == data);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn collision_or_short_disk_file_never_confirms_saved() {
+        for collision in [true, false] {
+            let dir = directory();
+            let path = dir.path().join("selected.bin");
+            let mut f = start(&path, BLOCK + 1);
+            let mut sink = receive(&mut f);
+            sink.write_all(&vec![4; BLOCK]).unwrap();
+            if collision {
+                sink.write_all(&[5]).unwrap();
+            }
+            drop(sink);
+            // Even a premature Staged from the test double cannot publish a short file.
+            stage(&mut f, &path, BLOCK + 1);
+            if collision {
+                fs::write(&path, b"existing").unwrap();
+            }
+            select(&mut f.app, &f.ctx, 3.8, "Завершить сохранение");
+            assert!(f.link.decision(false).is_none());
+            if collision {
+                assert_eq!(fs::read(&path).unwrap(), b"existing");
+            }
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                usize::from(collision)
+            );
+            select(&mut f.app, &f.ctx, 4.1, "Отменить приём");
+            assert!(matches!(
+                f.link.decision(true).unwrap().action,
+                FileAction::Cancel
+            ));
+        }
+    }
+
+    #[test]
+    fn pending_disconnect_and_partial_revocation_remove_staging() {
+        let dir = directory();
+        let path = dir.path().join("selected.bin");
+        let mut f = start(&path, BLOCK + 1);
+        drop(f.link);
+        frame(&mut f.app, &f.ctx, 3.1, vec![]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let mut f = start(&path, BLOCK + 1);
+        let mut sink = receive(&mut f);
+        sink.write_all(&vec![7; BLOCK]).unwrap();
+        select(&mut f.app, &f.ctx, 3.6, "Отключить файлы RDP");
+        assert!(!f.link.policy().enabled());
+        drop(sink);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancelling_an_active_receive_does_not_wait_for_a_new_view_to_clean_up() {
+        let dir = directory();
+        let path = dir.path().join("selected.bin");
+        let mut f = start(&path, BLOCK + 1);
+        let mut sink = receive(&mut f);
+        sink.write_all(&vec![7; BLOCK]).unwrap();
+        select(&mut f.app, &f.ctx, 3.6, "Отозвать / отклонить");
+        frame(&mut f.app, &f.ctx, 3.7, vec![]);
+        assert!(matches!(
+            f.link.decision(true).unwrap().action,
+            FileAction::Cancel
+        ));
+        drop(sink);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn staged_cancel_or_new_generation_cannot_publish() {
+        for cancel in [true, false] {
+            let dir = directory();
+            let path = dir.path().join("selected.bin");
+            let mut f = start(&path, BLOCK);
+            receive(&mut f).write_all(&vec![1; BLOCK]).unwrap();
+            stage(&mut f, &path, BLOCK);
+            if cancel {
+                select(&mut f.app, &f.ctx, 3.8, "Отменить приём");
+                assert!(matches!(
+                    f.link.decision(true).unwrap().action,
+                    FileAction::Cancel
+                ));
+            } else {
+                f.view.generation = Default::default();
+                f.link.publish(Some(f.view.clone()), None);
+                let out = frame(&mut f.app, &f.ctx, 3.8, vec![]);
+                assert!(!has_text(&out, "Завершить сохранение"));
+            }
+            assert!(f.link.decision(false).is_none());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+}
+
 #[test]
 fn file_clip_progress_is_pane_scoped_and_changes_after_final_request() {
     use ptsr_model::rdp::clipboard::files::{FileProgress as P, FileState, Generation};

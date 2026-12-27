@@ -394,3 +394,225 @@ fn file_clip_receipts_bound_to_one_attempt_and_no_replay() {
     );
     assert_eq!(panel.progress(&active), None);
 }
+
+#[derive(Clone, Default)]
+struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        assert!((1..=BLOCK).contains(&data.len()));
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn via_panel(c: &mut Cliprdr, panel: &mut FilePanel, action: FileAction) -> Vec<SvcMessage> {
+    assert!(c.poll_panel(false).is_empty());
+    let generation = panel.view().unwrap().generation;
+    assert!(panel.submit(FileCommand { generation, action }));
+    assert!(panel.view().is_none());
+    c.poll_panel(false)
+}
+
+fn check_received(bytes: &[u8], source: &[u8]) {
+    assert_eq!(bytes.len(), source.len());
+    assert!(bytes == source);
+    // Independent SHA-256 references for byte i = i % 251, not historical payloads.
+    let expected = match source.len() {
+        4_194_304 => "a117210941a0b00dcb2d8577e680d84b6fa0eaf760d2afc654c953b9859d54fa",
+        8_388_621 => "f9cf8e24e7f07f24e5f3e62d7e5dd884bbc00a4ba173d697e88bb60efbd33809",
+        _ => return,
+    };
+    let mut hex = String::new();
+    for b in ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() {
+        use std::fmt::Write;
+        write!(hex, "{b:02x}").unwrap();
+    }
+    assert_eq!(hex, expected);
+}
+
+#[test]
+fn panel_file_both_directions_exact_ranges_tail_and_receiver_hashes() {
+    for size in [BLOCK - 1, BLOCK, BLOCK + 1, LIMIT, LIMIT + 1, 8_388_621] {
+        let (mut c, mut peer) = pair(true, true);
+        let (mut panel, link) = file_pair(c.file_view().unwrap().policy).unwrap();
+        c.panel = Some(link);
+        peer.source = (0..size).map(|i| (i % 251) as u8).collect();
+        let memory = || {
+            FileAction::Offer(MemoryFile {
+                name: "Я.bin".into(),
+                bytes: peer.source.clone(),
+            })
+        };
+        if size == LIMIT + 1 {
+            assert!(decide(&mut c, memory()).is_none());
+        }
+        let action = if size == LIMIT {
+            memory()
+        } else {
+            FileAction::Share(vec![StreamSource {
+                name: "Я.bin".into(),
+                size,
+                input: Box::new(std::io::Cursor::new(peer.source.clone())),
+            }])
+        };
+        let list = one(via_panel(&mut c, &mut panel, action));
+        c.process(&step(&mut peer, &list)).unwrap();
+        let request = frame(4, 0, &peer.format.to_le_bytes());
+        peer.process(&step(&mut c, &request)).unwrap();
+        peer.stream = 71;
+        peer.process(&step(&mut c, &ask(71, 1, 0, 8))).unwrap();
+        for at in (0..size).step_by(BLOCK) {
+            peer.stream += 1;
+            let reply = step(&mut c, &ask(peer.stream, 2, at, BLOCK));
+            peer.process(&reply).unwrap();
+            assert_eq!(peer.received.len(), (at + BLOCK).min(size));
+        }
+        check_received(&peer.received, &peer.source);
+        assert_eq!(
+            step(&mut c, &ask(1, 2, 0, 1)),
+            frame(9, 2, &1u32.to_le_bytes())
+        );
+
+        let desc = inspect(&mut c, &mut peer);
+        c.process(&desc).unwrap();
+        if size > LIMIT {
+            assert!(decide(&mut c, FileAction::Accept).is_none());
+        }
+        let sink = Capture::default();
+        let receive = if size == LIMIT {
+            FileAction::Accept
+        } else {
+            FileAction::ReceiveTo {
+                index: 0,
+                sink: Box::new(sink.clone()),
+            }
+        };
+        let query = one(via_panel(&mut c, &mut panel, receive));
+        let mut next = c.process(&step(&mut peer, &query)).unwrap();
+        for at in (0..size).step_by(BLOCK) {
+            let range = one(next);
+            assert_eq!(read(&range, 20) as usize, at);
+            assert_eq!(read(&range, 28) as usize, BLOCK.min(size - at));
+            next = c.process(&step(&mut peer, &range)).unwrap();
+        }
+        assert!(next.is_empty());
+        assert!(panel.take().is_none());
+        if size == LIMIT {
+            assert!(via_panel(&mut c, &mut panel, FileAction::Collect).is_empty());
+            check_received(&panel.take().unwrap().bytes, &peer.source);
+            assert!(c.poll_panel(false).is_empty());
+        } else {
+            check_received(&sink.0.lock().unwrap(), &peer.source);
+            assert!(matches!(
+                c.file_view().unwrap().state,
+                FileState::Staged { index: 0, size: n } if n == size
+            ));
+            assert!(via_panel(&mut c, &mut panel, FileAction::Saved).is_empty());
+            assert!(decide(&mut c, FileAction::Saved).is_none());
+        }
+        assert!(matches!(panel.view().unwrap().state, FileState::Idle));
+    }
+}
+
+#[test]
+fn revoked_share_stops_before_the_last_range() {
+    let (mut c, mut peer) = pair(true, false);
+    peer.source.truncate(BLOCK + 13);
+    let (mut panel, link) = file_pair(c.file_view().unwrap().policy).unwrap();
+    c.panel = Some(link);
+    let share = FileAction::Share(vec![StreamSource {
+        name: "Я.bin".into(),
+        size: peer.source.len(),
+        input: Box::new(std::io::Cursor::new(peer.source.clone())),
+    }]);
+    let list = one(via_panel(&mut c, &mut panel, share));
+    c.process(&step(&mut peer, &list)).unwrap();
+    let descriptor = frame(4, 0, &peer.format.to_le_bytes());
+    peer.process(&step(&mut c, &descriptor)).unwrap();
+    peer.stream = 72;
+    peer.process(&step(&mut c, &ask(72, 2, 0, BLOCK))).unwrap();
+    assert!(peer.received == peer.source[..BLOCK]);
+    drop(panel);
+    let refused = frame(9, 2, &73u32.to_le_bytes());
+    assert_eq!(step(&mut c, &ask(73, 2, BLOCK, 13)), refused);
+    assert!(c.file_view().is_none());
+}
+
+#[test]
+fn partial_stream_short_reply_cancel_or_revoke_retires_the_last_range() {
+    for mode in ["short", "cancel", "revoke"] {
+        let (mut c, mut peer) = pair(false, true);
+        peer.source.truncate(BLOCK + 13);
+        let (mut panel, link) = file_pair(c.file_view().unwrap().policy).unwrap();
+        c.panel = Some(link);
+        let desc = inspect(&mut c, &mut peer);
+        c.process(&desc).unwrap();
+        let sink = Capture::default();
+        let receive = FileAction::ReceiveTo {
+            index: 0,
+            sink: Box::new(sink.clone()),
+        };
+        let query = one(via_panel(&mut c, &mut panel, receive));
+        let first = step(&mut c, &step(&mut peer, &query));
+        let tail = step(&mut c, &step(&mut peer, &first));
+        let late = step(&mut peer, &tail);
+        let generation = panel.view().unwrap().generation;
+        match mode {
+            "short" => {
+                let short = frame(9, 1, &late[8..late.len() - 1]);
+                assert!(c.process(&short).unwrap().is_empty());
+            }
+            "cancel" => {
+                assert!(panel.submit(FileCommand {
+                    generation: generation.clone(),
+                    action: FileAction::Cancel,
+                }));
+            }
+            _ => drop(panel),
+        }
+        assert!(c.process(&late).unwrap().is_empty());
+        assert!(sink.0.lock().unwrap().as_slice() == &peer.source[..BLOCK]);
+        let stale = FileCommand {
+            generation,
+            action: FileAction::Saved,
+        };
+        assert!(c.file_command(stale).is_none());
+        if mode == "revoke" {
+            assert!(c.file_view().is_none());
+        } else {
+            assert!(matches!(c.file_view().unwrap().state, FileState::Idle));
+        }
+    }
+}
+
+#[test]
+fn stream_metadata_checks_count_and_total_without_reading_payloads() {
+    for (count, first, valid) in [
+        (1, 0, false),
+        (32, 1, true),
+        (33, 1, false),
+        (2, MAX_STREAM - 1, true),
+        (2, MAX_STREAM, false),
+    ] {
+        let names: FileList = (0..count)
+            .map(|i| (format!("{i}.bin"), if i == 0 { first } else { 1 }))
+            .collect();
+        let desc = wire::descriptors(&names);
+        assert_eq!(wire::metadata_list(&desc[8..]).is_some(), valid);
+        let files = names
+            .into_iter()
+            .map(|(name, size)| StreamSource {
+                name,
+                size,
+                input: Box::new(std::io::empty()),
+            })
+            .collect();
+        let (mut c, _) = pair(true, false);
+        assert_eq!(decide(&mut c, FileAction::Share(files)).is_some(), valid);
+    }
+}

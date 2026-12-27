@@ -145,7 +145,7 @@ impl Form {
             ui.add(egui::Checkbox::new(&mut c.print,t("Принять задание печати с предпросмотром","Receive a print job with preview")));
             if let Some(reader)=&mut self.reader {
                 ui.separator();ui.strong(t("Приложения удалённого сеанса","Remote applications"));
-                ui.add_enabled(p.gateway.is_none(),egui::Checkbox::new(&mut self.use_card,t("Доступ к одной карте PC/SC","Access to one PC/SC card")));
+                if ui.add_enabled(p.gateway.is_none(),egui::Checkbox::new(&mut self.use_card,t("Доступ к одной карте PC/SC","Access to one PC/SC card"))).changed(){reader.clear();}
                 ui.small(t("Карта, P: и печать разрешаются независимо. Способ входа не меняется.","Card, drive and printing are independent. Sign-in remains unchanged."));
                 c.card=if self.use_card {ui.label(t("Доверяйте только проверенному серверу. Документ подписывает удалённая программа. PIN здесь не вводится.","Only allow trusted servers. Sign in the remote app. Do not enter a PIN here."));reader.pick_only(ui,lang)} else {None};
             }
@@ -184,7 +184,10 @@ impl Form {
             self.selected,
             c.playback,
             c.capture,
-            self.use_card,
+            (
+                self.use_card,
+                self.reader.as_ref().map(card::Choice::confirmation_id),
+            ),
             c.card
                 .as_ref()
                 .map(|s| (s.name().to_owned(), s.generation())),

@@ -1,4 +1,5 @@
 //! Own one graphical pane and its transport throughout trust, login and display.
+mod admission;
 mod card;
 pub(super) mod clipboard_login;
 mod gateway;
@@ -1004,16 +1005,32 @@ fn admit(granted: Option<std::path::PathBuf>, dos_name: &str) -> Admission {
     }
 }
 
+fn file_unavailable(lane: &Lane) -> anyhow::Error {
+    anyhow!(lane.text(
+        "Файл для диска RDP недоступен. Выберите файл заново или отзовите доступ.",
+        "The RDP file is unavailable. Choose it again or revoke access."
+    ))
+}
+
+fn check_drive(lane: &Lane, login: &Login) -> Result<()> {
+    if login.profile.rdp_options.rd_gateway.is_some()
+        && let Some((path, DriveAccess::SingleFile)) = &login.disk
+    {
+        // Validate the path before networking, but do not acquire a readable
+        // handle while gateway policy and target consent are still unknown.
+        ptsr_rdp::session::rdpdr::Drive::check_single_file(path)
+            .map_err(|_| file_unavailable(lane))?;
+    } else {
+        prepare_drive(lane, login)?;
+    }
+    Ok(())
+}
+
 fn prepare_drive(lane: &Lane, login: &Login) -> Result<Option<ptsr_rdp::session::rdpdr::Drive>> {
     let share = match login.disk.clone() {
         Some((path, DriveAccess::SingleFile)) => {
             let drive = ptsr_rdp::session::rdpdr::Drive::single_file(path, RDP_SHARE_DOS_NAME)
-                .map_err(|_| {
-                    anyhow::anyhow!(lane.text(
-                        "Файл для диска RDP недоступен. Выберите файл заново или отзовите доступ.",
-                        "The RDP file is unavailable. Choose it again or revoke access."
-                    ))
-                })?;
+                .map_err(|_| file_unavailable(lane))?;
             Some(drive)
         }
         Some((root, DriveAccess::ReadOnlyFolder)) => Some(
@@ -1135,43 +1152,6 @@ async fn show(
     Ok(screen)
 }
 
-/// Claim and preflight the single lab device away from the async executor.
-#[cfg(any(windows, target_os = "linux"))]
-async fn prepare_usb(
-    lane: &Lane,
-    grant: &mut Option<crate::LoginGrant>,
-) -> Result<Option<ptsr_rdp::session::peripheral::DesktopBinding>> {
-    use crate::LoginGrant::Peripheral;
-    use ptsr_model::rdp::peripheral::Kind;
-    use ptsr_rdp::session::peripheral::DesktopBinding;
-
-    // Generic USB claims still go through the ordinary unsupported/stale checks.
-    let Some(Peripheral {
-        backend,
-        descriptor,
-        permit,
-    }) = grant.take_if(|grant| {
-        matches!(grant, Peripheral { backend, descriptor, .. }
-            if descriptor.kind() == Kind::Usb && backend.usb_catalog().is_some())
-    })
-    else {
-        return Ok(None);
-    };
-    let stop = lane.stop.clone();
-    let binding = task::spawn_blocking(move || {
-        if *stop.borrow() {
-            permit.close();
-        }
-        DesktopBinding::prepare(backend, &descriptor, permit)
-    })
-    .await?
-    .map_err(|reason| anyhow!(reason))?;
-    if *lane.stop.borrow() {
-        bail!("USB cancelled");
-    }
-    Ok(Some(binding))
-}
-
 /// The post-login boundary consumes the prepared grant before any DVC CREATE.
 #[cfg(any(windows, target_os = "linux"))]
 fn install_usb<'a>(
@@ -1184,59 +1164,42 @@ fn install_usb<'a>(
     Ok(())
 }
 
-/// Validates the backend, the exact descriptor and its one-shot permission
-/// before any socket is opened, then builds the standard RDPDR smart-card
-/// device. Other transports are refused: this build must not invent a channel
-/// or present a fake adapter as a standard device.
-fn prepare_peripheral(
-    lane: &Lane,
-    backend: Arc<dyn ptsr_rdp::session::peripheral::PeripheralBackend>,
-    descriptor: &ptsr_model::rdp::peripheral::Descriptor,
-    permit: ptsr_model::rdp::peripheral::Permit,
-) -> Result<ptsr_rdp::session::Rdpdr> {
+fn peripheral_error(lane: &Lane, refusal: ptsr_model::rdp::peripheral::Refusal) -> anyhow::Error {
     use ptsr_model::rdp::peripheral::Refusal;
-    use ptsr_rdp::session::peripheral::{Redirected, bind_desktop};
-    let (descriptor, permit, source) = bind_desktop(backend, descriptor, permit)
-        .and_then(Redirected::into_smart_card)
-        .map_err(|refusal| {
-            anyhow!(match refusal {
-                Refusal::Unavailable => lane.text(
-                    "Устройство больше не предлагается адаптером периферии.",
-                    "The peripheral adapter no longer offers this device.",
-                ),
-                Refusal::Mismatch => lane.text(
-                    "Описание устройства не совпадает с выданным разрешением.",
-                    "The device descriptor does not match its permission.",
-                ),
-                Refusal::Revoked => lane.text(
-                    "Разрешение на устройство уже отозвано.",
-                    "The device permission was already revoked.",
-                ),
-                Refusal::Unsupported => lane.text(
-                    "Адаптер не предоставляет стандартный канал RDP для этого устройства.",
-                    "The adapter has no standard RDP transport for this device.",
-                ),
-                Refusal::Denied => lane.text(
-                    "Адаптер отклонил устройство.",
-                    "The adapter denied the device.",
-                ),
-                Refusal::ServerDenied => lane.text(
-                    "Сервер отклонил устройство или не объявил поддержку SCARD.",
-                    "The server denied the device or omitted SCARD support.",
-                ),
-                Refusal::AdapterError => lane.text(
-                    "Адаптер периферии завершил устройство с ошибкой.",
-                    "The peripheral adapter failed the device.",
-                ),
-                Refusal::Policy => lane.text(
-                    "Политика запрещает этот тип периферии.",
-                    "Policy forbids this peripheral kind.",
-                ),
-            })
-        })?;
-    Ok(ptsr_rdp::session::Rdpdr::smartcard(
-        descriptor, permit, source,
-    ))
+    anyhow!(match refusal {
+        Refusal::Unavailable => lane.text(
+            "Устройство больше не предлагается адаптером периферии.",
+            "The peripheral adapter no longer offers this device.",
+        ),
+        Refusal::Mismatch => lane.text(
+            "Описание устройства не совпадает с выданным разрешением.",
+            "The device descriptor does not match its permission.",
+        ),
+        Refusal::Revoked => lane.text(
+            "Разрешение на устройство уже отозвано.",
+            "The device permission was already revoked.",
+        ),
+        Refusal::Unsupported => lane.text(
+            "Адаптер не предоставляет стандартный канал RDP для этого устройства.",
+            "The adapter has no standard RDP transport for this device.",
+        ),
+        Refusal::Denied => lane.text(
+            "Адаптер отклонил устройство.",
+            "The adapter denied the device.",
+        ),
+        Refusal::ServerDenied => lane.text(
+            "Сервер отклонил устройство или не объявил поддержку SCARD.",
+            "The server denied the device or omitted SCARD support.",
+        ),
+        Refusal::AdapterError => lane.text(
+            "Адаптер периферии завершил устройство с ошибкой.",
+            "The peripheral adapter failed the device.",
+        ),
+        Refusal::Policy => lane.text(
+            "Политика запрещает этот тип периферии.",
+            "Policy forbids this peripheral kind.",
+        ),
+    })
 }
 
 // Persistence boundary. The stored destination must still match after prompts.
@@ -1455,26 +1418,13 @@ async fn session(
     pcm: &crate::PcmFactory,
     grant: Option<crate::LoginGrant>,
 ) -> Result<End> {
-    // A peripheral consent is consumed before any socket or trust prompt: a
-    // stale descriptor, revoked permission or backend without a standard
-    // transport must fail without touching the network.
-    // Capture before the one-shot device is prepared and removed.
+    // Capture intent before taking the one-shot grant. A deferred adapter
+    // must never qualify for the gateway's display-only exception.
     let no_resource_requested = grant.as_ref().is_none_or(|g| matches!(g, crate::LoginGrant::Resources(b)
         if b.files.is_none() && b.print.is_none() && b.card.is_none() && b.audio.is_none() && !b.drive && !b.text));
     let mut grant = grant;
     let card_login = card::plan(card::requested(grant.as_ref()), &login.profile)?;
-    #[cfg(any(windows, target_os = "linux"))]
-    let usb = prepare_usb(lane, &mut grant).await?;
-    let mut peripheral = None;
-    if matches!(grant, Some(crate::LoginGrant::Peripheral { .. }))
-        && let Some(crate::LoginGrant::Peripheral {
-            backend,
-            descriptor,
-            permit,
-        }) = grant.take()
-    {
-        peripheral = Some(prepare_peripheral(lane, backend, &descriptor, permit)?);
-    }
+    let peripheral = admission::Peripheral::admit(lane, &login.profile, &mut grant).await?;
     #[cfg(test)]
     if let Some(probe) = &login.stops.probe {
         return p7_display_delivery::attempt(probe, lane, ops, policy, &login.stops).await;
@@ -1502,7 +1452,7 @@ async fn session(
     }
     // Refuse a missing resource before opening a socket. Do not retain this
     // drive across prompts: its authority or the resource itself may change.
-    prepare_drive(lane, login)?;
+    check_drive(lane, login)?;
     let mut profile = login.profile.clone();
     if card_login {
         profile.rdp_options.nla = Nla::SystemKerberosOnly;
@@ -1581,6 +1531,22 @@ async fn session(
     if let Some(g) = card::requested(grant.as_ref()) {
         card::plan(Some(g), &login.profile)?;
     }
+    // Enforce display-only before constructing any device or opening P:.
+    let restricted = display_only
+        .as_ref()
+        .is_some_and(|g| g.load(std::sync::atomic::Ordering::Acquire));
+    if restricted && (!no_resource_requested || peripheral.is_some() || login.disk.is_some()) {
+        return Err(gateway::Fault::PolicyUnsupported.into_error(lane));
+    }
+    let mut binding = match peripheral {
+        Some(device) => Some(
+            device
+                .activate(&attempt, &socket, &store, login, &fp)
+                .await?,
+        ),
+        None => None,
+    };
+    alive(lane)?;
     let share = prepare_drive(lane, login)?;
     // This is the grant used by prepare_drive after all retry restrictions.
     // Never re-read the profile to describe an already running session.
@@ -1601,33 +1567,17 @@ async fn session(
     let clipboard = p.rdp_options.clipboard;
     use ptsr_rdp::session::{Audio, Rdpdr};
     let mut files = None;
-    #[cfg(any(windows, target_os = "linux"))]
-    let usb_attempt = usb.is_some();
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let usb_attempt = false;
-    let restricted = display_only
-        .as_ref()
-        .is_some_and(|g| g.load(std::sync::atomic::Ordering::Acquire));
     let (device, audio) = if restricted {
         // Recheck the effective settings after both trust and credential
         // prompts, including an empty ConnectResources bundle. Never call
         // a PCM factory or construct a channel for a restricted attempt.
-        if !no_resource_requested
-            || usb_attempt
-            || peripheral.is_some()
-            || share.is_some()
-            || disk.is_some()
-            || clipboard.advertised()
-        {
+        if clipboard.advertised() {
             return Err(gateway::Fault::PolicyUnsupported.into_error(lane));
         }
         (None, None)
-    } else if usb_attempt {
-        // A DVC-only attempt must not fall through to normal drive or playback.
-        (None, None)
-    } else if let Some(device) = peripheral {
-        // A device attempt is isolated from drive, text and audio.
-        (Some(device), None)
+    } else if let Some(binding) = &mut binding {
+        // A USB-only binding has no RDPDR. Neither kind falls through to PCM.
+        (binding.take_rdpdr(), None)
     } else {
         match grant {
             Some(crate::LoginGrant::Resources(bundle)) => {
@@ -1667,7 +1617,7 @@ async fn session(
             }
             Some(crate::LoginGrant::Audio(audio)) => (share.map(Rdpdr::new), Some(audio)),
             Some(crate::LoginGrant::Peripheral { .. }) => {
-                bail!("peripheral consent was not prepared before connect")
+                bail!("peripheral consent was not admitted")
             }
             None => (share.map(Rdpdr::new), pcm(lane.id, &p).map(Audio::Playback)),
         }
@@ -1706,7 +1656,7 @@ async fn session(
         .await?
         .map_err(|e| target_login_error(lane, nla, via_gateway, e))?;
     #[cfg(any(windows, target_os = "linux"))]
-    install_usb(usb, &mut desktop).map_err(|reason| anyhow!(reason))?;
+    install_usb(binding, &mut desktop).map_err(|reason| anyhow!(reason))?;
     let layout = desktop.layout();
     let (screen, _active_package) = attempt
         .publish_ready(desktop.mechanism(), |screen| {
@@ -3208,7 +3158,7 @@ mod entry_tests {
     //! these tests drive `session()` exactly as a pane does, with a real store, a
     //! real recorded grant and a real listening socket, and count the connections
     //! a server would actually see. The server side is the only synthetic part.
-    use super::{Policy, session};
+    use super::{Policy, admission::prepare_peripheral, session};
     use crate::routing::{Bus, Lane, Op, SharedStore};
     use ptsr_model::{Event, Language, PasswordChange, ProfileDraft, ProfileMeta, Protocol};
     use ptsr_profiles::Store;
@@ -3699,7 +3649,7 @@ mod entry_tests {
         }
     }
 
-    fn rdpdr_server_announce() -> Vec<u8> {
+    pub(super) fn rdpdr_server_announce() -> Vec<u8> {
         use ptsr_model::rdp::rdpdr::{Pdu, encode};
         encode(&Pdu::ServerAnnounceRequest {
             version_major: 1,
@@ -3708,7 +3658,7 @@ mod entry_tests {
         })
     }
 
-    fn rdpdr_confirm() -> Vec<u8> {
+    pub(super) fn rdpdr_confirm() -> Vec<u8> {
         use ptsr_model::rdp::rdpdr::{Pdu, encode};
         encode(&Pdu::ClientIdConfirm {
             version_major: 1,
@@ -3717,7 +3667,7 @@ mod entry_tests {
         })
     }
 
-    fn rdpdr_server_caps_card() -> Vec<u8> {
+    pub(super) fn rdpdr_server_caps_card() -> Vec<u8> {
         use ptsr_model::rdp::rdpdr;
         let mut out = Vec::new();
         out.extend_from_slice(&rdpdr::COMPONENT_CORE.to_le_bytes());
@@ -3732,7 +3682,7 @@ mod entry_tests {
         out
     }
 
-    fn scard_request(code: u32, words: &[u32]) -> Vec<u8> {
+    pub(super) fn scard_request(code: u32, words: &[u32]) -> Vec<u8> {
         let mut data = vec![0; 32];
         data[..4].copy_from_slice(&512u32.to_le_bytes());
         data[8..12].copy_from_slice(&code.to_le_bytes());
@@ -3750,7 +3700,7 @@ mod entry_tests {
         data
     }
 
-    fn rdpdr_device_control(device_id: u32, completion_id: u32, body: &[u8]) -> Vec<u8> {
+    pub(super) fn rdpdr_device_control(device_id: u32, completion_id: u32, body: &[u8]) -> Vec<u8> {
         use ptsr_model::rdp::rdpdr::{Pdu, encode};
         encode(&Pdu::IoRequest {
             device_id,
@@ -3762,7 +3712,7 @@ mod entry_tests {
         })
     }
 
-    fn rdpdr_completion(bytes: &[u8]) -> (u32, u32, u32, Vec<u8>) {
+    pub(super) fn rdpdr_completion(bytes: &[u8]) -> (u32, u32, u32, Vec<u8>) {
         use ptsr_model::rdp::rdpdr;
         assert_eq!(bytes[0..2], rdpdr::COMPONENT_CORE.to_le_bytes());
         assert_eq!(bytes[2..4], rdpdr::PKT_DEVICE_IO_COMPLETION.to_le_bytes());
@@ -3957,8 +3907,10 @@ mod entry_tests {
             else {
                 panic!("admission")
             };
-            let mut handler =
-                super::prepare_peripheral(&lane, backend, &descriptor, permit).unwrap();
+            let mut handler = prepare_peripheral(&lane, backend, &descriptor, permit, None)
+                .unwrap()
+                .take_rdpdr()
+                .unwrap();
             for msg in [
                 rdpdr_server_announce(),
                 rdpdr_confirm(),
@@ -4090,7 +4042,7 @@ mod entry_tests {
             assert!(!offers.offers(&unsupported));
             let (control, permit) = unsupported.allow_once();
             assert!(
-                super::prepare_peripheral(&lane(9), readers.clone(), &unsupported, permit).is_err()
+                prepare_peripheral(&lane(9), readers.clone(), &unsupported, permit, None).is_err()
             );
             assert_eq!(
                 control.snapshot(),
@@ -4117,8 +4069,10 @@ mod entry_tests {
                 panic!("expected a single peripheral grant");
             };
             assert_eq!(&descriptor, chosen);
-            let mut device =
-                super::prepare_peripheral(&lane(pane), backend, &descriptor, permit).unwrap();
+            let mut device = prepare_peripheral(&lane(pane), backend, &descriptor, permit, None)
+                .unwrap()
+                .take_rdpdr()
+                .unwrap();
             for frame in [
                 rdpdr_server_announce(),
                 rdpdr_confirm(),
@@ -4251,8 +4205,10 @@ mod entry_tests {
         else {
             panic!("missing one-time grant");
         };
-        let mut device = super::prepare_peripheral(lane, backend, &descriptor, permit)
-            .expect("standard smart-card link");
+        let mut device = prepare_peripheral(lane, backend, &descriptor, permit, None)
+            .expect("standard smart-card link")
+            .take_rdpdr()
+            .expect("RDPDR reader");
         assert_eq!(control.state(), State::Granted);
 
         let replies = device

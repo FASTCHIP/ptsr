@@ -80,6 +80,26 @@ impl Screen {
 }
 
 #[test]
+fn d7_local_inventory_does_not_offer_ordinary_certificate_login() {
+    let (mut p, requests) = panel();
+    let view = Screen::default();
+    let out = view.frame(&mut p, profile(1), None);
+    assert!(text(&out, "Standard certificate sign-in is unavailable"));
+    assert!(text(&out, "Restricted Admin"));
+    let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+    // egui also marks selectable text labels as clickable.
+    let actions: Vec<_> = nodes
+        .iter()
+        .filter(|(_, n)| {
+            n.role() != egui::accesskit::Role::Label && n.supports_action(Action::Click)
+        })
+        .map(|(_, n)| (n.role(), n.label()))
+        .collect();
+    assert_eq!(actions, [(egui::accesskit::Role::Button, Some(CHECK))]);
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
 fn no_implicit_scan_no_claim_about_login_or_signature() {
     let (mut p, requests) = panel();
     let view = Screen::default();

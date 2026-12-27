@@ -1691,6 +1691,9 @@ impl Workspace {
                 }
                 RdpOnce::WindowsCard { login, slot } => {
                     let (control, grant) = ptsr_model::rdp::card::Grant::once(login, slot)?;
+                    if login && !grant.bind_login(&target) {
+                        return None;
+                    }
                     card = Some(control);
                     Command::ConnectWindowsCard {
                         pane,

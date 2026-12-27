@@ -19,6 +19,7 @@ struct Memory<const INPUT: bool = false> {
     grant: AuthGrant,
     banner: bool,
     wait: Option<oneshot::Receiver<()>>,
+    after_verify: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn pair() -> (Memory, DuplexStream) {
@@ -37,6 +38,7 @@ fn memory_pair<const INPUT: bool>() -> (Memory<INPUT>, DuplexStream) {
             grant: AuthGrant::Separate,
             banner: false,
             wait: None,
+            after_verify: None,
         },
         peer,
     )
@@ -56,9 +58,12 @@ impl<const INPUT: bool> mstsgu::Provider for Memory<INPUT> {
         assert_eq!((host, port), ("edge.invalid", 8443));
         assert_eq!(self.stages.fetch_add(1, Ordering::SeqCst), 0);
         let policy = ironrdp_mstsgu::GwPinPolicy::new(pin, peer::fingerprint).unwrap();
-        let (verified, leaf_hex) = policy
+        let (mut verified, leaf_hex) = policy
             .check_leg(Ok(self), |leg| Some(leg.observed.clone()))
             .map_err(|e| mstsgu::classify(e.kind()))?;
+        if let Some(callback) = verified.after_verify.take() {
+            callback();
+        }
         Ok((
             GatewayEvidence {
                 leaf_hex,
@@ -143,6 +148,35 @@ async fn closed(peer: &mut DuplexStream) {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn cancelled_during_gateway_verification_cannot_publish_trust() {
+    for send_stop in [true, false] {
+        let (mut driver, mut peer) = pair();
+        let stages = driver.stages.clone();
+        let (tx, rx) = watch::channel(false);
+        let keep = send_stop.then(|| tx.clone());
+        driver.after_verify = Some(Box::new(move || {
+            if send_stop {
+                tx.send(true).unwrap();
+            }
+        }));
+        let adapter = mstsgu::adapter(driver);
+        let hold = adapter.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let route = selected();
+            let (host, port, pin) = route.parts().unwrap();
+            adapter.verify(host, port, pin, rx)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Fault::Cancelled)));
+        assert_eq!(stages.load(Ordering::SeqCst), 1);
+        // Neither the verified peer nor its consent can survive in the adapter.
+        closed(&mut peer).await;
+        drop((hold, keep));
+    }
 }
 
 #[tokio::test]

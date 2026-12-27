@@ -402,6 +402,77 @@ fn d7_card_activation_needs_completed_matching_attempt_no_password_retry() {
 }
 
 #[test]
+fn d7_restricted_card_refusal_and_stale_confirmation_never_send_auth_info() {
+    let opens = std::cell::Cell::new(0);
+    let run = |io: &mut FakeIo, stop: &AtomicBool, hook: Option<ConfirmHook>| {
+        authenticate_card(
+            io,
+            true,
+            Nla::SystemKerberosOnly,
+            Instant::now() + AUTH_TIMEOUT,
+            stop,
+            |attempt| {
+                opens.set(opens.get() + 1);
+                Ok(Box::new(FakeProvider {
+                    offer: offer_token(),
+                    attempt,
+                    on_prepare: None,
+                    handle: None,
+                    on_confirm: hook,
+                    script: Script {
+                        confirmed: package::Confirmed::Kerberos,
+                        kdc: false,
+                    },
+                    server_calls: 0,
+                }))
+            },
+        )
+    };
+    let mut refused = FakeIo::success();
+    refused.server = [Ok(TsRequest {
+        version: 6,
+        error_code: Some(NStatusCode::LOGON_FAILURE),
+        ..Default::default()
+    })]
+    .into();
+    assert_eq!(
+        run(&mut refused, &AtomicBool::default(), None),
+        Err(Failure::ServerRefused)
+    );
+
+    let mut closed = FakeIo::success();
+    let stop = Arc::new(AtomicBool::default());
+    let cancel = stop.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let late: ConfirmHook = Box::new(move |reply| {
+        cancel.store(true, Ordering::Release);
+        tx.send(reply).unwrap();
+        Err(Failure::Cancelled)
+    });
+    assert_eq!(run(&mut closed, &stop, Some(late)), Err(Failure::Cancelled));
+
+    let mut retry = FakeIo::success();
+    let stale: ConfirmHook = Box::new(move |_| Ok(rx.try_recv().unwrap()));
+    assert_eq!(
+        run(&mut retry, &AtomicBool::default(), Some(stale)),
+        Err(Failure::Unconfirmed)
+    );
+    for io in [refused, closed, retry] {
+        assert!(io.sent.iter().all(|message| message.auth_info.is_none()));
+        assert!(io.kdc.is_empty() && io.activated == 0);
+    }
+    assert_eq!(opens.get(), 3);
+
+    let mut fresh = FakeIo::success();
+    assert_eq!(
+        run(&mut fresh, &AtomicBool::default(), None),
+        Ok((crate::Protocol::Kerberos, ()))
+    );
+    assert_eq!(opens.get(), 4);
+    assert_eq!(fresh.activated, 1);
+}
+
+#[test]
 fn d9_late_confirmation_must_not_send_final() {
     let factory = ScriptFactory::new(vec![Ok(Script {
         confirmed: package::Confirmed::Kerberos,

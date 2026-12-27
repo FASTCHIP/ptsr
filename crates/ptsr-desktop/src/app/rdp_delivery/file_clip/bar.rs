@@ -160,7 +160,16 @@ impl PtsrApp {
                 return;
             }
             panel.destination = None;
+            // submit hides the view until the worker publishes Receiving. Observe the
+            // sink first: the worker can publish and finish between these two checks.
+            #[cfg(any(windows, target_os = "linux"))]
+            let writing = panel.streaming.has_writer();
             let Some(view) = panel.link.view() else {
+                #[cfg(any(windows, target_os = "linux"))]
+                if writing {
+                    ui.spinner();
+                    return;
+                }
                 panel.cancel_local();
                 ui.label(lang.text("Канал не готов", "Channel not ready"));
                 return;
@@ -263,7 +272,10 @@ impl PtsrApp {
             if let Some(panel) = self.ws.file_panels.get_mut(&pane) {
                 panel.selection = selected;
                 if let Some(cmd) = decision.inner {
-                    panel.link.submit(cmd);
+                    let cancel = matches!(cmd.action, FileAction::Cancel);
+                    if panel.link.submit(cmd) && cancel {
+                        panel.cancel_local();
+                    }
                 }
             }
         });

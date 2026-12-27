@@ -210,8 +210,8 @@ impl ProviderPanel for Panel {
         };
         match &target {
             Target::Profile { .. } => ui.label(t(
-                "Для входа выберите «RDP: смарт-карты Windows» в меню подключений. Эта проверка не выполняет вход.",
-                "Use RDP: Windows smart cards in the connection menu. Checking does not connect to the server.",
+                "Обычный вход по сертификату недоступен. В меню «RDP: смарт-карты Windows» отдельно выбирают Restricted Admin и доступ к считывателю. Проверка не подключается к серверу.",
+                "Standard certificate sign-in is unavailable. RDP: Windows smart cards offers Restricted Admin and reader access separately. Checking does not connect to the server.",
             )),
             Target::Session { .. } => ui.label(t(
                 "Подпись выполняет удалённая программа. Карта в этот сеанс не перенаправлена.",

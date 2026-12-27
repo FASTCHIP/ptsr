@@ -3,7 +3,7 @@ use super::{Language, ProfileMeta, Protocol, Ui, dialogs::security_clicked, egui
 use crate::state::RdpOnce;
 use ptsr_model::rdp::{
     Nla,
-    card::{Control, Slot, State},
+    card::{Control, SignIn, Slot, State},
 };
 use std::{
     sync::{
@@ -23,6 +23,7 @@ pub(crate) struct Choice {
     profile: ProfileMeta,
     epoch: u64,
     id: u64,
+    revision: u64,
     scan: fn() -> Rows,
     login: bool,
     share: bool,
@@ -37,6 +38,7 @@ impl Choice {
             profile,
             epoch,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
+            revision: 0,
             scan,
             login: false,
             share: false,
@@ -46,7 +48,12 @@ impl Choice {
             failed: false,
         }
     }
-    fn clear(&mut self) {
+    // Returning to the same combination must not resurrect its old submit
+    // button. Keep the scan and keyboard focus intact while making a choice.
+    pub(super) fn confirmation_id(&self) -> (u64, u64) {
+        (self.id, self.revision)
+    }
+    pub(super) fn clear(&mut self) {
         self.id = NEXT.fetch_add(1, Ordering::Relaxed);
         self.selected = None;
         self.pending = None;
@@ -168,11 +175,17 @@ impl Choice {
                     "No readers with a card inserted.",
                 ));
             }
-            for (index, row) in rows.iter().enumerate() {
-                if security_clicked(&ui.radio(self.selected == Some(index), row.name())) {
-                    self.selected = Some(index);
+            // A row must never inherit the ID of “Stop waiting” or a previous scan.
+            ui.push_id(("card-readers", self.id), |ui| {
+                for (index, row) in rows.iter().enumerate() {
+                    if security_clicked(&ui.radio(self.selected == Some(index), row.name()))
+                        && self.selected != Some(index)
+                    {
+                        self.selected = Some(index);
+                        self.revision += 1;
+                    }
                 }
-            }
+            });
         }
     }
     pub(super) fn ui(
@@ -204,8 +217,8 @@ impl Choice {
                 ui.separator();
                 ui.label(t("Одна попытка. Без диска, буфера обмена и автоповтора. Профиль не изменится.","One attempt. No drive, clipboard or automatic retry. Profile stays unchanged."));
                 let can_login=self.can_login();
-                ui.add_enabled(can_login,egui::Checkbox::new(&mut self.login,t("Restricted Admin: сертификат карты Windows","Restricted Admin: Windows card certificate")));
-                ui.small(t("Это не обычный вход по сертификату. Нужны полное DNS-имя, пользователь@домен, системный Kerberos и права администратора сервера.","Not standard certificate sign-in. Requires FQDN, user@domain, system Kerberos and server administrator rights."));
+                if ui.add_enabled(can_login,egui::Checkbox::new(&mut self.login,t("Restricted Admin: сертификат карты Windows","Restricted Admin: Windows card certificate"))).changed(){self.revision+=1;}
+                ui.small(t("Обычный вход по сертификату недоступен. Для Restricted Admin нужны полное DNS-имя, пользователь@домен, системный Kerberos и права администратора сервера.","Standard certificate sign-in is unavailable. Restricted Admin requires FQDN, user@domain, system Kerberos and server administrator rights."));
                 if self.login{ui.label(t("В окне Windows выберите сертификат карты. На пароль не переключаемся.","Select a card certificate in Windows. No password fallback."));}
                 else{ui.label(t("Вход — как в профиле.","Sign-in follows the saved profile."));}
                 ui.separator();
@@ -218,7 +231,7 @@ impl Choice {
             });
             ui.separator();
             if self.share && let Some(slot)=self.selected(){ui.label(format!("{}: {}",t("Доступ","Forward"),slot.name()));}
-            ui.push_id((self.id,self.login,self.share,self.selected),|ui|{
+            ui.push_id(("card-confirm",self.confirmation_id()),|ui|{
                 let action=if self.login {t("Разово: Restricted Admin","Connect once: Restricted Admin")} else {t("Подключиться один раз","Connect once")};
                 let button=ui.add_enabled(self.valid(epoch),egui::Button::new(action));
                 security_clicked(&button)
@@ -229,11 +242,20 @@ impl Choice {
 
 pub(super) fn status(ui: &mut Ui, lang: Language, control: &Control) {
     let t = |a, b| lang.text(a, b);
-    if control.card_login() {
-        ui.label(t(
-            "Выбран Restricted Admin с сертификатом Windows.",
-            "Restricted Admin with a Windows certificate selected.",
-        ));
+    match control.sign_in() {
+        SignIn::Profile => (),
+        SignIn::RestrictedAdmin => {
+            ui.label(t(
+                "Выбран Restricted Admin с сертификатом Windows.",
+                "Restricted Admin with a Windows certificate selected.",
+            ));
+        }
+        SignIn::OrdinaryCertificate => {
+            ui.label(t(
+                "Обычный вход по сертификату недоступен. Повтора с паролем нет.",
+                "Standard certificate sign-in is unavailable. No password retry.",
+            ));
+        }
     }
     if !control.redirect() {
         ui.label(t(
@@ -501,6 +523,164 @@ mod tests {
         }
     }
     #[test]
+    fn d7_queued_login_is_bound_before_the_worker_receives_it() {
+        let (mut app, _events, commands) = fixture();
+        let ctx = Context::default();
+        frame_at(&mut app, &ctx, 0., vec![], egui::vec2(850., 600.));
+        let mut target = select(&mut app);
+        app.ws.confirm_rdp_once(
+            target.clone(),
+            RdpOnce::WindowsCard {
+                login: true,
+                slot: None,
+            },
+        );
+        let Command::ConnectWindowsCard { grant, .. } = commands.try_recv().unwrap() else {
+            panic!("expected a one-shot card command");
+        };
+        target.port += 1;
+        assert!(!grant.bind_login(&target));
+        assert!(grant.state() == State::Denied);
+        target.port -= 1;
+        assert!(!grant.bind_login(&target));
+    }
+
+    #[test]
+    fn d7_resource_toggle_discards_old_card_confirmations() {
+        struct Inventory;
+        impl ProviderPanel for Inventory {
+            fn card_catalog(&self) -> Option<fn() -> Rows> {
+                Some(|| Some(vec![Slot::new("Reader test", 5)?]))
+            }
+            fn show(&mut self, _: &mut Ui, _: Language, _: ProviderTarget) -> bool {
+                false
+            }
+            fn end_pass(&mut self) {}
+        }
+        let (mut app, _events, commands) = fixture();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let size = egui::vec2(1100., 880.);
+        frame_at(&mut app, &ctx, 0., vec![], size);
+        select(&mut app);
+        app.provider = Some(Box::new(Inventory));
+        let mut draw = |events| {
+            let mut ok = false;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(Dialog::LocalResources(mut form)) = app.dialog.take() {
+                        ok |= form.ui(&mut app, ui, Language::En);
+                        app.dialog = Some(Dialog::LocalResources(form));
+                    } else {
+                        app.resource_menu(ui, Language::En);
+                    }
+                },
+            );
+            (output, ok)
+        };
+        let menu = draw(vec![]).0;
+        draw(vec![press(&menu, "RDP: local resources…")]);
+        let toggle = "Access to one PC/SC card";
+        let submit = "Connect once with selection";
+        let out = draw(vec![]).0;
+        let stale = press(&out, submit);
+        let on = draw(vec![press(&out, toggle)]).0;
+        assert!(!draw(vec![press(&on, toggle)]).1);
+        let (current, submitted) = draw(vec![stale]);
+        assert!(!submitted);
+        assert!(draw(vec![press(&current, submit)]).1);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn d7_ordinary_request_status_never_claims_admin_or_reader_consent() {
+        use crate::app::tests::has_text;
+        use ptsr_model::rdp::card::Grant;
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let (control, request) = Grant::ordinary_certificate();
+        request.denied();
+        for lang in [Language::Ru, Language::En] {
+            let out = ctx.run_ui(Default::default(), |ui| status(ui, lang, &control));
+            assert!(has_text(
+                &out,
+                lang.text(
+                    "Обычный вход по сертификату недоступен",
+                    "Standard certificate sign-in is unavailable"
+                )
+            ));
+            assert!(!has_text(&out, "Restricted Admin"));
+            assert!(has_text(
+                &out,
+                lang.text(
+                    "Доступ к карте в сеансе не запрошен",
+                    "No card forwarding requested"
+                )
+            ));
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == egui::accesskit::Role::Button)
+            );
+        }
+    }
+
+    #[test]
+    fn d7_returning_to_a_prior_login_or_reader_requires_fresh_confirmation() {
+        let (mut app, _events, commands) = fixture();
+        let ctx = Context::default();
+        frame_at(&mut app, &ctx, 0., vec![], egui::vec2(800., 500.));
+        let profile = select(&mut app);
+        ctx.enable_accesskit();
+        for login in [false, true] {
+            let mut choice = Choice::new(profile.clone(), 7, || panic!("unexpected scan"));
+            choice.login = login;
+            choice.share = true;
+            choice.rows = Some(vec![
+                Slot::new("Reader A", 1).unwrap(),
+                Slot::new("Reader B", 2).unwrap(),
+            ]);
+            choice.selected = Some(0);
+            let mut paint = |events| {
+                let mut connect = false;
+                let out = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| connect |= choice.ui(ui, Language::En, Some(&profile), 7, true),
+                );
+                (out, connect)
+            };
+            let submit = if login {
+                "Connect once: Restricted Admin"
+            } else {
+                "Connect once"
+            };
+            let toggle = "Restricted Admin: Windows card certificate";
+            for pair in [[toggle, toggle], ["Reader B", "Reader A"]] {
+                let old = press(&paint(vec![]).0, submit);
+                for label in pair {
+                    let action = press(&paint(vec![]).0, label);
+                    assert!(!paint(vec![action]).1);
+                }
+                let (current, connect) = paint(vec![old]);
+                assert!(!connect, "stale confirmation accepted: {pair:?}");
+                assert!(paint(vec![press(&current, submit)]).1);
+            }
+            assert!(choice.login == login && choice.selected == Some(0));
+        }
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn d7_stop_waiting_rejects_late_and_already_queued_scans() {
         let (mut app, _events, commands) = fixture();
         let startup = Context::default();
@@ -563,6 +743,51 @@ mod tests {
                 assert!(commands.try_recv().is_err());
             }
         }
+    }
+    #[test]
+    fn d7_late_stop_waiting_cannot_select_a_reader_after_scan_completion() {
+        let (mut app, _events, commands) = fixture();
+        let startup = Context::default();
+        frame_at(&mut app, &startup, 0., vec![], egui::vec2(800., 500.));
+        let profile = select(&mut app);
+        for pick_only in [false, true] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let paint = |c: &mut Choice, events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if pick_only {
+                            c.pick_only(ui, Language::En);
+                        } else {
+                            assert!(!c.ui(ui, Language::En, Some(&profile), 7, true));
+                        }
+                    },
+                )
+            };
+            let mut choice = Choice::new(profile.clone(), 7, || panic!("unexpected rescan"));
+            choice.share = true;
+            let (tx, rx) = mpsc::channel();
+            choice.pending = Some(Pending {
+                start: Instant::now(),
+                rx,
+            });
+            let waiting = paint(&mut choice, vec![]);
+            let cancel = press(&waiting, "Stop waiting");
+            let slot = Slot::new("Reader A", 1).unwrap();
+            tx.send(Some(vec![slot.clone()])).unwrap();
+            let _ = paint(&mut choice, vec![]);
+            assert!(choice.pending.is_none());
+            let ready = paint(&mut choice, vec![cancel]);
+            assert!(choice.selected().is_none(), "late cancel selected a reader");
+            assert!(!choice.valid(7));
+            let _ = paint(&mut choice, vec![press(&ready, "Reader A")]);
+            assert!(choice.selected() == Some(&slot) && choice.valid(7));
+        }
+        assert!(commands.try_recv().is_err());
     }
     #[test]
     fn d7_reader_timeout_discards_queued_scan_and_keeps_permissions_independent() {

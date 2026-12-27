@@ -1,10 +1,14 @@
 use super::*;
 use eframe::egui::{self, Event};
-use std::{path::PathBuf, sync::mpsc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Weak, mpsc},
+};
 use tempfile::NamedTempFile;
 
 struct Save {
     file: NamedTempFile,
+    writer: Weak<std::fs::File>,
     path: PathBuf,
     index: usize,
     size: usize,
@@ -27,15 +31,19 @@ impl Save {
             .prefix(".ptsr-transfer-")
             .tempfile_in(dir)
             .ok()?;
-        let sink = Box::new(file.as_file().try_clone().ok()?);
+        let sink = Arc::new(file.as_file().try_clone().ok()?);
         Some((
             Self {
                 file,
+                writer: Arc::downgrade(&sink),
                 path,
                 index,
                 size,
             },
-            FileAction::ReceiveTo { index, sink },
+            FileAction::ReceiveTo {
+                index,
+                sink: Box::new(sink),
+            },
         ))
     }
     fn commit(self) -> bool {
@@ -81,6 +89,11 @@ impl Streaming {
     }
     pub(super) fn has_transfer(&self) -> bool {
         self.save.is_some()
+    }
+    pub(super) fn has_writer(&self) -> bool {
+        self.save
+            .as_ref()
+            .is_some_and(|s| s.writer.strong_count() != 0)
     }
     pub(super) fn waiting(&self) -> bool {
         self.picker.as_ref().is_some_and(|p| p.waiting())

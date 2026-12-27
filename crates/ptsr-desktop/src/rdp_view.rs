@@ -661,6 +661,11 @@ impl Desktop {
     // No image widget on a hidden tab. Retire only
     // outstanding holds; never acquire focus or enqueue input here.
     pub(crate) fn observe_rdp_releases(&mut self, ui: &Ui) {
+        // Zoom belongs to the window. Date the change while this tab is
+        // hidden, not on its next click. A switch in this frame is still stale.
+        if self.input.pixels_per_point.is_some() {
+            self.input.observe_scale(ui.ctx());
+        }
         if self.input.ordinary_held.is_empty()
             && self.input.layout_history.is_empty()
             && !self.input.modifier_tracked.contains(&true)
@@ -714,6 +719,7 @@ impl Desktop {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
+        let scale = self.input.observe_scale(ui.ctx());
         for (size, offset, frame) in changes {
             // Even a clipped or disabled pane can release a held button below.
             if let Some(layout) = layout
@@ -731,9 +737,7 @@ impl Desktop {
             );
             if let Some((texture, prior)) = &mut self.image {
                 if *prior != size {
-                    self.input.resized_at = Some(ui.ctx().cumulative_frame_nr());
-                    self.input.pointer = None;
-                    self.input.wheel_remainder = [0.; 2];
+                    self.input.mapping_changed(ui.ctx());
                 }
                 if *prior == size && (frame.width, frame.height) != size {
                     texture.set_partial(offset, image, egui::TextureOptions::LINEAR);
@@ -769,12 +773,7 @@ impl Desktop {
                 resize: None,
             };
         };
-        let rect = fit(
-            bounds,
-            *size,
-            self.shrink_only
-                .then(|| ui.ctx().pixels_per_point().recip()),
-        );
+        let rect = fit(bounds, *size, self.shrink_only.then(|| scale.recip()));
         if let Some(layout) = layout.filter(|layout| layout.size() == *size) {
             // Draw each confirmed panel from its canvas slice. Internal holes
             // (for example after removing a Quad panel) stay black instead of
@@ -869,7 +868,6 @@ impl Desktop {
         // Points are not pixels: on a 150 % display the desktop has to be 1.5x
         // the pane in points to stay crisp. The planner decides whether this
         // viewport is worth a request at all.
-        let scale = response.ctx.pixels_per_point();
         let physical = (
             (bounds.width() * scale).round().max(0.0) as u32,
             (bounds.height() * scale).round().max(0.0) as u32,
@@ -1048,7 +1046,8 @@ struct Capture {
     // Synthetic ups may precede a reconnect. Don't suppress ordinary refocus.
     released_on_capture_loss: [bool; 3],
     buttons: [bool; 3],
-    // Raw events sampled before a new remote size was presented cannot be
+    pixels_per_point: Option<f32>,
+    // Raw events sampled before a new size or DPI was presented cannot be
     // interpreted using its transform, including on a second egui pass.
     resized_at: Option<u64>,
     pointer: Option<Pos2>,
@@ -1227,6 +1226,21 @@ fn retire_position(
 }
 
 impl Capture {
+    fn mapping_changed(&mut self, ctx: &egui::Context) {
+        self.resized_at = Some(ctx.cumulative_frame_nr());
+        self.pointer = None;
+        self.wheel_remainder = [0.; 2];
+    }
+
+    fn observe_scale(&mut self, ctx: &egui::Context) -> f32 {
+        let scale = ctx.pixels_per_point();
+        let previous = self.pixels_per_point.replace(scale);
+        if previous.is_some_and(|old| old != scale) {
+            self.mapping_changed(ctx);
+        }
+        scale
+    }
+
     fn ordinary_up(&mut self, scan: (u8, bool), key: Key) -> bool {
         retire_position(&mut self.ordinary_held, &mut self.layout_history, scan, key)
     }
@@ -1304,6 +1318,7 @@ impl Capture {
     /// the session, so `active` survives.
     fn forget_held(&mut self) {
         self.keys.clear();
+        self.pixels_per_point = None;
         self.resized_at = None;
         for i in 0..3 {
             if !self.modifier_tracked[i] {
@@ -4419,6 +4434,60 @@ mod tests {
         out.clear();
         c.event(rect, size, &Event::PointerGone, &mut out);
         assert!(out.is_empty() && c.buttons == [false; 3]);
+    }
+
+    #[test]
+    fn dpi_change_does_not_retarget_a_drag_or_pending_click() {
+        let ctx = egui::Context::default();
+        let screen = Screen::default();
+        screen.replace_layout(Layout::single(400, 300)).unwrap();
+        assert!(screen.update(400, 300, &[7, 8, 9, 255].repeat(400 * 300)));
+        let mut view = Desktop {
+            shrink_only: true,
+            ..Default::default()
+        };
+        view.attach_queued(screen);
+        let mut draw = |scale, events| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.))),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut sent = Vec::new();
+            let _ = ctx.run_ui(raw, |ui| {
+                assert_eq!(ui.ctx().pixels_per_point(), scale);
+                for input in view.show(ui, 1, Language::En, true).inputs {
+                    match input {
+                        Input::Button {
+                            which: Button::Left,
+                            down,
+                            x,
+                            y,
+                        } => sent.push((down, x, y)),
+                        _ => panic!("unexpected input during DPI change"),
+                    }
+                }
+            });
+            sent
+        };
+        // Same texture, same point in the window, different pixel under it.
+        let button = |pressed| Event::PointerButton {
+            pos: Pos2::new(480.25, 340.25),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let click = || vec![button(true), button(false)];
+        assert!(draw(1., vec![]).is_empty());
+        assert_eq!(draw(1., vec![button(true)]), [(true, 280, 190)]);
+        assert_eq!(draw(1.5, vec![button(false)]), [(false, 280, 190)]);
+        assert_eq!(draw(1.5, click()), [(true, 320, 210), (false, 320, 210)]);
+        assert!(draw(1., click()).is_empty());
+        assert_eq!(draw(1., click()), [(true, 280, 190), (false, 280, 190)]);
     }
 
     #[test]

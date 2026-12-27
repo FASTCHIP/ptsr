@@ -307,9 +307,9 @@ impl Drive {
         Ok(drive)
     }
 
-    /// Виртуальный корень с одним файлом из сохранённого канонического пути.
-    /// Новый сеанс никогда не переосмысливает этот путь как ссылку или папку.
-    pub fn single_file(path: PathBuf, dos_name: &str) -> Result<Self, ConfigError> {
+    /// Проверка имени и метаданных без открытия файла для чтения. Не даёт
+    /// разрешения на последующее открытие: путь проверяется ещё раз.
+    pub fn check_single_file(path: &Path) -> Result<&str, ConfigError> {
         let invalid = || ConfigError::MissingRoot(io::ErrorKind::InvalidInput.into());
         let name = path
             .file_name()
@@ -319,13 +319,20 @@ impl Drive {
             || name.contains([':', '/', '\\', '?', '*'])
             || name.ends_with([' ', '.'])
             || is_dos_device(name)
-            || fs::canonicalize(&path).map_err(ConfigError::MissingRoot)? != path
-            || !fs::symlink_metadata(&path)
+            || fs::canonicalize(path).map_err(ConfigError::MissingRoot)? != path
+            || !fs::symlink_metadata(path)
                 .map_err(ConfigError::MissingRoot)?
                 .is_file()
         {
             return Err(invalid());
         }
+        Ok(name)
+    }
+
+    /// Виртуальный корень с одним файлом из сохранённого канонического пути.
+    /// Новый сеанс никогда не переосмысливает этот путь как ссылку или папку.
+    pub fn single_file(path: PathBuf, dos_name: &str) -> Result<Self, ConfigError> {
+        let name = Self::check_single_file(&path)?;
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -337,7 +344,7 @@ impl Drive {
         if !file.metadata().map_err(ConfigError::MissingRoot)?.is_file()
             || fs::canonicalize(&path).map_err(ConfigError::MissingRoot)? != path
         {
-            return Err(invalid());
+            return Err(ConfigError::MissingRoot(io::ErrorKind::InvalidInput.into()));
         }
         let single = Box::new((name.to_owned(), file));
         Self::configured(path, dos_name, Some(single))
@@ -4159,6 +4166,20 @@ mod tests {
         assert_eq!(d.read(id, &read_body(8, 0)).1, b"original");
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert!(!t.0.join("new.txt").exists());
+    }
+
+    #[test]
+    fn a4_single_file_check_cannot_authorize_a_replacement_directory() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("chosen.txt");
+        fs::write(&path, b"fixture").unwrap();
+        let saved = path.canonicalize().unwrap();
+        assert_eq!(Drive::check_single_file(&saved).unwrap(), "chosen.txt");
+        fs::remove_file(&saved).unwrap();
+        assert!(Drive::check_single_file(&saved).is_err());
+        fs::create_dir(&saved).unwrap();
+        assert!(Drive::check_single_file(&saved).is_err());
+        assert!(Drive::single_file(saved, "P:").is_err());
     }
 
     #[test]

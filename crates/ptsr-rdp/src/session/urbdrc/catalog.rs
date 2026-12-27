@@ -247,6 +247,7 @@ impl UsbCatalog {
         &self,
         chosen: &Descriptor,
         permit: Permit,
+        cancelled: impl FnOnce() -> bool,
     ) -> Result<UsbDvc, Refusal> {
         let selection = self.inventory.lock().ok().and_then(|state| {
             let entry = state.entries.iter().find(|e| &e.descriptor == chosen)?;
@@ -265,7 +266,16 @@ impl UsbCatalog {
         };
         // No inventory lock across open, claim, preflight or a transfer.
         bind(&self.policy, permit, chosen.clone(), generation, |p| {
-            open(p)
+            if cancelled() || !p.pending() {
+                p.close();
+                return Err(Refusal::Revoked);
+            }
+            // bind rechecks presence on success. On failure, observe any withdrawal
+            // during the claim before a late adapter error can become terminal.
+            match open(p) {
+                Err(_) if !p.pending() => Err(p.refusal().unwrap_or(Refusal::Revoked)),
+                result => result,
+            }
         })
     }
 }
@@ -329,4 +339,38 @@ impl PeripheralBackend for UsbCatalog {
         }
         self.base.open(descriptor, permit)
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn a4_cancelled_usb_claim_never_enters_endpoint_factory() {
+    use crate::session::peripheral::DesktopBinding;
+    use ptsr_model::rdp::peripheral::State;
+
+    struct Empty;
+    impl PeripheralBackend for Empty {
+        fn support(&self, _: Kind) -> Support {
+            Support::NoTransport
+        }
+        fn catalog(&self) -> Catalog {
+            Catalog::default()
+        }
+        fn open(&self, _: &Descriptor, _: &Permit) -> Result<Link, Refusal> {
+            panic!("generic adapter called for USB")
+        }
+    }
+    let catalog = UsbCatalog::inert(Arc::new(Empty), Arc::new(|_| panic!("USB opened")));
+    let list = catalog.catalog();
+    let selected = &list.devices()[0];
+    let (control, permit) = selected.allow_once();
+    DesktopBinding::check(catalog.as_ref(), selected, &permit).unwrap();
+    assert_eq!(control.state(), State::Granted);
+    let binding = DesktopBinding::prepare_unless(catalog.clone(), selected, permit, || true);
+    assert_eq!(binding.err(), Some(Refusal::Revoked));
+    assert_eq!(control.state(), State::Closed);
+    let (control, permit) = selected.allow_once();
+    DesktopBinding::check(catalog.as_ref(), selected, &permit).unwrap();
+    catalog.stop_discovery();
+    assert!(DesktopBinding::prepare(catalog, selected, permit).is_err());
+    assert_eq!(control.state(), State::Denied);
 }

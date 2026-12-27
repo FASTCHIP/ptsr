@@ -169,10 +169,14 @@ async fn exercise(revoke_before_install: bool) -> Option<impl FnOnce(bool)> {
         connected_at: Arc::default(),
         ready: Arc::default(),
     };
-    let mut binding = prepare_usb(&lane, &mut grant)
-        .await
-        .unwrap()
-        .expect("USB from dialog must reach preflight");
+    let admission::Peripheral::Direct(mut binding) =
+        admission::Peripheral::admit(&lane, &target, &mut grant)
+            .await
+            .unwrap()
+            .expect("USB from dialog must reach preflight")
+    else {
+        panic!("a direct attempt must prepare USB before connecting")
+    };
     assert!(binding.take_rdpdr().is_none());
     assert!(grant.is_none());
     assert_eq!(reads.load(Ordering::SeqCst), 1);

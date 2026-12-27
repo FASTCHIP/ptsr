@@ -235,6 +235,60 @@ fn old_key_repeat_and_late_up_do_not_follow_poll() {
 }
 
 #[test]
+fn manual_retry_requires_fresh_pixels_and_recapture() {
+    let mut v = View::live();
+    let old = v.pane;
+    v.run(vec![key(true)], false, &[scan(true)]);
+    v.gate.disconnect();
+    v.state(old, Stage::Closed);
+    v.run(vec![], false, &[]);
+    v.app.ws.reconnect_rdp(old);
+    v.pane = v.app.ws.active.unwrap();
+    assert_ne!(v.pane, old);
+    assert!(matches!(
+        v.queue.recv(),
+        Delivery::Command(Command::ConnectChecked { pane, .. }) if pane == v.pane
+    ));
+    v.gate = v.queue.register_display(v.pane);
+    v.screen = Screen::default();
+    v.state(v.pane, Stage::Connected);
+    v.attach();
+    let blank = v.run(v.click().to_vec(), false, &[]);
+    assert!(has_text(&blank, "Ожидание изображения…"));
+    paint(&v.screen, 28);
+    let out = v.run(v.click().to_vec(), true, &[]);
+    v.pos = center(&out, 28);
+    v.run(vec![scroll()], false, &[]);
+    v.capture();
+    v.run(vec![key(true), key(false)], false, &[]);
+    v.run(burst(), true, &expected());
+}
+
+#[test]
+fn closing_during_retry_cancels_queued_layout_and_input() {
+    let mut v = View::live();
+    let pane = v.pane;
+    let quad = Plan::new(Grid::Quad, 3, Scale::ALL).unwrap().layout();
+    assert!(v.app.ws.send_rdp_layout(pane, quad.into()));
+    v.app.ws.send_rdp(pane, vec![scan(true)]);
+    v.gate.disconnect();
+    v.state(pane, Stage::Connecting);
+    v.app.ws.poll();
+    assert_eq!(v.app.ws.tab(pane).unwrap().stage, Stage::Connecting);
+    v.app.ws.close(pane);
+    // Close has priority: check the FIFO behind it, not just the first delivery.
+    assert!(v.app.ws.send(Command::ListRdpPins));
+    assert!(matches!(
+        v.queue.recv(),
+        Delivery::Close { pane: id, input_rejected: false } if id == pane
+    ));
+    assert!(matches!(
+        v.queue.recv(),
+        Delivery::Command(Command::ListRdpPins)
+    ));
+}
+
+#[test]
 fn both_axes_and_key_at_consecutive_first_frames() {
     let mut v = View::live();
     for red in [22, 23] {

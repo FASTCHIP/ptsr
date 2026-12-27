@@ -717,16 +717,6 @@ fn nla_ui(ui: &mut egui::Ui, lang: Language, mode: &mut ptsr_model::rdp::Nla) {
         ),
     );
     ui.radio_value(mode, Nla::Ntlm, "NLA / NTLM");
-    if ui
-        .radio(
-            matches!(mode, Nla::KerberosOnly { .. }),
-            t("Только Kerberos (без NTLM)", "Kerberos only (no NTLM)"),
-        )
-        .clicked()
-        && !matches!(mode, Nla::KerberosOnly { .. })
-    {
-        *mode = Nla::KerberosOnly { kdc_port: 0 };
-    }
     if cfg!(windows) || *mode == Nla::SystemKerberosOnly {
         ui.radio_value(
             mode,
@@ -744,9 +734,16 @@ fn nla_ui(ui: &mut egui::Ui, lang: Language, mode: &mut ptsr_model::rdp::Nla) {
         ));
     }
     if let Nla::KerberosOnly { kdc_port } = mode {
+        warning(
+            ui,
+            t(
+                "Вход недоступен: в профиле выбран режим «Только Kerberos» с локальным KDC.",
+                "Sign-in unavailable: this profile uses Kerberos only with a local KDC.",
+            ),
+        );
         ui.label(t(
-            "Для локального KDC системный провайдер Kerberos недоступен. Вход заблокирован, перехода на NTLM не будет.",
-            "The system Kerberos provider is unavailable for a local KDC. Login is blocked without NTLM fallback.",
+            "Системный провайдер Kerberos недоступен для этого KDC. Перехода на NTLM не будет.",
+            "The system Kerberos provider is unavailable for this KDC. No NTLM fallback.",
         ));
         ui.horizontal(|ui| {
             ui.label("KDC TCP 127.0.0.1:");
