@@ -236,6 +236,15 @@ def cargo_errors(events, errors):
                          (b'signal 9', 'killed by signal 9'), (b'out of memory', 'out of memory')):
         if text in output:
             notes.add(reason)
+    # Cargo can fail before rustc emits a JSON event (resolution, cache,
+    # lockfile or filesystem errors). Do not dump build-script output.
+    if not notes:
+        for line in errors.decode('utf8', errors='replace').splitlines():
+            if line.startswith('error: ') or line.startswith('  failed to '):
+                text = re.split(r'[/\\\\]|https?:|\s`(?:[A-Za-z]:|rustc |cargo )', line, 1)[0]
+                text = re.sub(r'[^A-Za-z0-9._, +()`@=-]+', ' ', text).strip()
+                if text:
+                    notes.add(text[:160])
     return '; '.join(sorted(notes)[:10]) or 'no structured compiler diagnostic'
 
 
@@ -268,6 +277,10 @@ def check(root, out):
     target = out / 'target'
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE='true',
                CARGO_INCREMENTAL='0', CARGO_TERM_COLOR='never')
+    # The runner keeps all seven library test executables while linking
+    # the desktop and integration tests. Omit debug symbols, not assertions.
+    env.setdefault('CARGO_PROFILE_DEV_DEBUG', '0')
+    env.setdefault('CARGO_PROFILE_TEST_DEBUG', '0')
     for name in ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'DISPLAY', 'WAYLAND_DISPLAY',
                  'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK'):
         env.pop(name, None)
