@@ -14,6 +14,9 @@ BuildRequires:  rust >= 1.94
 BuildRequires:  gcc, gcc-c++, pkgconfig, cmake, make, clang
 BuildRequires:  pkgconfig(xkbcommon), pkgconfig(wayland-client), pkgconfig(x11)
 BuildRequires:  desktop-file-utils
+# MIT GSSAPI, linked by SONAME. No headers or unversioned linker symlink.
+BuildRequires:  krb5-libs >= 1.21
+Requires:       krb5-libs >= 1.21
 Requires:       libxkbcommon, libX11, libXcursor, libXi, libXrandr, libGL
 
 %description

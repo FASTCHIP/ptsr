@@ -18,6 +18,11 @@ pub(crate) enum RdpOnce {
         login: bool,
         slot: Option<ptsr_model::rdp::card::Slot>,
     },
+    OrdinaryCertificate(ptsr_model::rdp::card::Slot),
+    WindowsSession {
+        mode: bool,
+        cards: bool,
+    },
     Peripheral(ptsr_model::rdp::peripheral::Descriptor),
     Audio {
         playback: bool,
@@ -1576,7 +1581,13 @@ impl Workspace {
         let joint = matches!(once, Some(RdpOnce::Resources(_)));
         let no_drive_or_text = matches!(
             once,
-            Some(RdpOnce::NoDriveOrText | RdpOnce::Peripheral(_) | RdpOnce::WindowsCard { .. })
+            Some(
+                RdpOnce::NoDriveOrText
+                    | RdpOnce::Peripheral(_)
+                    | RdpOnce::WindowsCard { .. }
+                    | RdpOnce::OrdinaryCertificate(_)
+                    | RdpOnce::WindowsSession { .. }
+            )
         );
         let command = if let Some(once) = once {
             let target = profile.filter(|p| p.protocol == Protocol::Rdp)?.clone();
@@ -1687,6 +1698,33 @@ impl Workspace {
                         rows,
                         descriptor,
                         permit,
+                    }
+                }
+                RdpOnce::WindowsSession { mode, cards } => {
+                    if !cfg!(all(windows, target_arch = "x86_64")) {
+                        return None;
+                    }
+                    let (control, grant) =
+                        ptsr_model::rdp::card::Grant::windows_session(&target, mode, cards)?;
+                    card = Some(control);
+                    Command::ConnectWindowsCard {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        grant,
+                    }
+                }
+                RdpOnce::OrdinaryCertificate(local) => {
+                    let (control, grant) =
+                        ptsr_model::rdp::card::Grant::ordinary_local(&target, local)?;
+                    card = Some(control);
+                    Command::ConnectWindowsCard {
+                        pane,
+                        target,
+                        cols,
+                        rows,
+                        grant,
                     }
                 }
                 RdpOnce::WindowsCard { login, slot } => {

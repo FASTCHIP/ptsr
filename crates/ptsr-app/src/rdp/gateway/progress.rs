@@ -54,6 +54,14 @@ pub(super) fn fault(lane: &Lane, fault: Fault) -> String {
             "Способ входа на шлюз не поддерживается.",
             "Gateway sign-in method is not supported.",
         ),
+        Fault::KerberosPolicy => lane.text(
+            "RD Gateway: в Linux выберите MIT Kerberos отдельно для шлюза и для NLA цели. Нужны полные DNS-имена и пользователь@ДОМЕН. Без NTLM и прямого подключения.",
+            "RD Gateway: on Linux select MIT Kerberos separately for gateway and target NLA. Use DNS FQDNs and user@REALM. No NTLM or direct fallback.",
+        ),
+        Fault::KerberosUnconfirmed => lane.text(
+            "RD Gateway: взаимная проверка Kerberos для HTTP OUT и IN не подтверждена. Проверьте имя, KDC и привязку TLS. Вход на цель не выполнялся.",
+            "RD Gateway: mutual Kerberos authentication for HTTP OUT and IN was not confirmed. Check the name, KDC and TLS binding. No target sign-in attempted.",
+        ),
         Fault::TransportUnavailable(api) => lane.text(
             &format!("Публичный API канала RD Gateway недоступен: {api}. Канал к цели не открывался."),
             &format!("Public RD Gateway transport API unavailable: {api}. No channel to the target was opened."),

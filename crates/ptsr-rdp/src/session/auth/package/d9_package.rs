@@ -39,8 +39,14 @@ fn gateway_http_binds_negotiation_to_the_verified_leaf() {
 
 #[test]
 fn d9_strict_system_route_matches_supported_platform() {
-    assert_eq!(system_kerberos_available(), cfg!(windows));
-    assert_eq!(client_mode(STRICT, SYSTEM_KERBEROS).is_ok(), cfg!(windows));
+    let supported = cfg!(any(windows, target_os = "linux"));
+    assert_eq!(system_kerberos_available(), supported);
+    assert_eq!(client_mode(STRICT, SYSTEM_KERBEROS).is_ok(), supported);
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        client_mode(STRICT, SYSTEM_KERBEROS),
+        Ok(ClientMode::SystemGss)
+    ));
 }
 
 fn gate(cancelled: &AtomicBool) -> FinalGate<'_> {

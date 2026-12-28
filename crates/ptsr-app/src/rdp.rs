@@ -858,6 +858,15 @@ fn login_label(p: &ProfileMeta, lang: ptsr_model::Language) -> String {
             format!("{target} · NLA / NTLM\n{consent}")
         }
         Nla::Ntlm => format!("{target} · NLA / NTLM"),
+        #[cfg(target_os = "linux")]
+        Nla::SystemKerberosOnly => {
+            let consent = lang.text(
+                "Только для данного входа вы разрешаете системный выбор KDC и передачу введённого пароля проверенному серверу через CredSSP. Без NTLM.",
+                "You authorize system KDC selection and delegation of the entered password to the verified server via CredSSP for this login only. No NTLM fallback.",
+            );
+            format!("Kerberos-only · MIT GSSAPI\n{consent}\n{target}")
+        }
+        #[cfg(not(target_os = "linux"))]
         Nla::SystemKerberosOnly => {
             let consent = lang.text(
                 "Продолжая, вы разрешаете Windows выбрать KDC для Kerberos только для данного входа. Переход на NTLM запрещён.",
@@ -1423,6 +1432,17 @@ async fn session(
     let no_resource_requested = grant.as_ref().is_none_or(|g| matches!(g, crate::LoginGrant::Resources(b)
         if b.files.is_none() && b.print.is_none() && b.card.is_none() && b.audio.is_none() && !b.drive && !b.text));
     let mut grant = grant;
+    // Both actions consume one explicit grant before the profile login. Neither
+    // enters Restricted Admin, password lookup or the gateway selector.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(crate::LoginGrant::WindowsCard(g)) = grant.as_mut()
+        && g.sign_in() == ptsr_model::rdp::card::SignIn::OrdinaryCertificate
+    {
+        if g.is_windows_session() {
+            return card::win_session::run(lane, &store, login, g).await;
+        }
+        return Err(card::ordinary::check(lane, &store, login, g).await);
+    }
     let card_login = card::plan(card::requested(grant.as_ref()), &login.profile)?;
     let peripheral = admission::Peripheral::admit(lane, &login.profile, &mut grant).await?;
     #[cfg(test)]
@@ -1472,7 +1492,7 @@ async fn session(
             store: &store,
             login,
         },
-        gateway::for_attempt(display_only.clone()),
+        gateway::for_profile(lane, &profile, display_only.clone())?,
         |host, port| tokio::net::TcpStream::connect((host, port)),
         card_login,
     )

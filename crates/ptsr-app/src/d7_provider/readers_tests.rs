@@ -84,7 +84,7 @@ fn d7_local_inventory_does_not_offer_ordinary_certificate_login() {
     let (mut p, requests) = panel();
     let view = Screen::default();
     let out = view.frame(&mut p, profile(1), None);
-    assert!(text(&out, "Standard certificate sign-in is unavailable"));
+    assert!(text(&out, "offers standard Windows sign-in"));
     assert!(text(&out, "Restricted Admin"));
     let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
     // egui also marks selectable text labels as clickable.

@@ -329,7 +329,18 @@
         "system_audio::tests::builtin_local_adapter_runs_owner_threads_and_releases_without_devices": "ok",
         "system_audio::tests::missing_adapter_fails_both_permits_and_reports_unavailable": "ok",
         "system_audio::tests::ordinary_start_does_not_advertise_the_simulator": "ok",
-        "system_audio::tests::revoked_selection_is_not_admitted": "ok"
+        "system_audio::tests::revoked_selection_is_not_admitted": "ok",
+        "rdp::card::ordinary::tests::ordinary_completion_never_moves_to_a_new_attempt": "ok",
+        "rdp::card::ordinary::tests::ordinary_failures_are_localized_without_claiming_login_or_fallback": "ok",
+        "rdp::card::ordinary::tests::ordinary_command_with_changed_or_revoked_consent_ends_before_any_provider": "ok",
+        "rdp::card::ordinary::tests::ordinary_live_session_spends_the_original_budget_even_behind_a_full_ui_queue": "ok",
+        "rdp::card::ordinary::tests::ordinary_local_target_or_pin_change_discards_pending_and_queued_replies": "ok",
+        "rdp::gateway::tests::a2_factory_requires_both_explicit_policies_and_distinct_prompts": "ok",
+        "rdp::card::win_session::tests::windows_ordinary_transport_requires_event_and_never_uses_an_ironrdp_retry": "ok",
+        "rdp::gateway::tests::adapter::http::kerberos::a2_http_mutual_out_and_in_mic_reach_tunnel_only_after_final_proof": "ok",
+        "rdp::gateway::tests::adapter::http::kerberos::a2_no_fallback_or_in_for_unconfirmed_out": "ok",
+        "rdp::gateway::tests::adapter::http::kerberos::a2_http_unconfirmed_in_or_late_reply_never_opens_data": "ok",
+        "rdp::gateway::tests::adapter::pinned::a2_saved_pair_rechecks_policy_before_authorize_and_requires_target_trust": "ok"
       },
       "src/lib.rs:ptsr_desktop": {
         "app::card::tests::d7_card_login_only_binds_saved_target_and_dies_with_pane": "ok",
@@ -1412,7 +1423,11 @@
         "ui_fonts::tests::weights_stay_distinct_at_the_default_body_size": "ok",
         "vt::tests::input_bytes_are_counted_per_terminal_and_saturate": "ok",
         "vt::tests::measured_bytes_belong_to_the_receiving_terminal": "ok",
-        "vt::tests::split_utf8_and_vt_move_on_actual_screen": "ok"
+        "vt::tests::split_utf8_and_vt_move_on_actual_screen": "ok",
+        "app::card::tests::ordinary_certificate_rejects_conflicting_intent_epoch_and_queued_target_change": "ok",
+        "app::card::tests::windows_ordinary_ui_separates_mode_and_all_readers_without_scan": "ok",
+        "forms::rdp::nla::a2_gateway_kerberos_opt_in_is_independent_and_localized": "ok",
+        "app::card::tests::ordinary_certificate_consent_ru_en_is_local_and_single_use": "ok"
       },
       "src/lib.rs:ptsr_model": {
         "command_queue::p7_display::live_overflow_and_close_still_preempt_fifo": "ok",
@@ -1675,7 +1690,12 @@
         "sync::tests::refusals_are_distinct_so_a_message_cannot_be_ambiguous": "ok",
         "terminal_replies::tests::drain_keeps_only_a_complete_prefix_and_resets_the_budget": "ok",
         "terminal_replies::tests::fragmented_cursor_query_reports_rendered_position": "ok",
-        "terminal_replies::tests::primary_device_attributes_reply_only_to_a_query": "ok"
+        "terminal_replies::tests::primary_device_attributes_reply_only_to_a_query": "ok",
+        "rdp::card::tests::ordinary_local_refuses_ambiguous_names_and_indirect_routes": "ok",
+        "rdp::card::tests::ordinary_local_insertion_is_not_a_forwarding_capability": "ok",
+        "rdp::card::tests::ordinary_queue_does_not_refresh_expired_consent": "ok",
+        "rdp::card::tests::windows_ordinary_needs_two_choices_and_a_fresh_unforced_direct_target": "ok",
+        "rdp::gateway::tests::a2_gateway_kerberos_requires_an_explicit_saved_grant": "ok"
       },
       "src/lib.rs:ptsr_profiles": {
         "adapter::nla_tests::d9_native_preview_preserves_nla_without_granting_legacy_ntlm": "ok",
@@ -2035,7 +2055,15 @@
         "session::wire::tests::rejects_underlength_activation_header_and_truncated_active_frame": "ok",
         "session::wire::tests::split_header_and_body_survive_timeouts_and_keep_next_pdu_separate": "ok",
         "tls::tests::exact_pin_does_not_override_validity_or_self_signature": "ok",
-        "tls::tests::profile_pin_is_one_bounded_der_certificate": "ok"
+        "tls::tests::profile_pin_is_one_bounded_der_certificate": "ok",
+        "session::auth::package::gss_tests::a2_gss_does_not_acquire_empty_or_implicit_identity": "ok",
+        "session::auth::package::gss_tests::a2_gss_credssp_with_credentials_and_both_bindings": "ok",
+        "session::auth::package::gss_tests::a2_gss_endpoint_uses_each_der_not_pin_or_sspi_header": "ok",
+        "session::auth::package::gss_tests::a2_gss_rejects_foreign_expired_missing_flags_replay_and_cleartext": "ok",
+        "session::auth::package::gss_tests::a2_gss_requires_delegation_mode_and_single_attempt": "ok",
+        "session::ordinary::tests::cancel_removal_and_even_a_local_selection_all_end_in_refusal": "ok",
+        "session::ordinary::tests::other_reader_new_generation_and_ambiguous_snapshot_are_rejected": "ok",
+        "session::ordinary::tests::stopped_missing_package_or_absent_card_never_opens_a_prompt": "ok"
       },
       "src/lib.rs:ptsr_ssh": {
         "metrics::tests::a_host_without_linux_counters_is_not_reported_as_zero": "ok",

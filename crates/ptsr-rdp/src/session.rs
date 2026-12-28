@@ -3,6 +3,8 @@ mod audin;
 mod auth;
 #[cfg(windows)]
 mod card;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod ordinary;
 #[cfg(windows)]
 pub use auth::CardLogin;
 #[cfg(windows)]

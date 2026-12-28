@@ -9,6 +9,77 @@ fn named() -> Gateway {
 }
 
 #[tokio::test]
+async fn a2_saved_pair_rechecks_policy_before_authorize_and_requires_target_trust() {
+    for changed in [false, true] {
+        let mut profile = synthetic_target();
+        let mut route = selected();
+        assert!(route.set_identity("entry@LAB.INVALID"));
+        route.set_system_http(true);
+        profile.username = "desk@LAB.INVALID".into();
+        profile.rdp_options.rd_gateway = Some(route);
+        profile.rdp_options.nla = Nla::SystemKerberosOnly;
+        let (lane, _stop, mut events) = fixture(Language::En);
+        let (driver, _peer) = memory_pair::<true>();
+        let stages = driver.stages.clone();
+        let mut store = FakeStore::new(Some(route), None);
+        let editor = store.clone();
+        let client = connect_routed(
+            &lane,
+            &profile,
+            &mut store,
+            mstsgu::adapter(driver),
+            |link, pin| {
+                assert!(pin.is_none());
+                Ok((link, fixed_cert("bc")))
+            },
+            |_| async { panic!("a gateway must not dial the target directly") },
+        );
+        let ui = async {
+            sign_in(&lane, &mut events, &stages, None).await;
+            let Event::GatewayPassword { request, label, .. } =
+                await_prompt(&mut events, &mut vec![]).await
+            else {
+                panic!("missing independent gateway prompt")
+            };
+            assert!(label.contains("Kerberos") && !label.contains("desk@"));
+            if changed {
+                route.set_system_http(false);
+                editor.change_route(Some(route));
+            }
+            let input = || SecretText::new("memory-only fixture".into());
+            assert!(answer(&lane.gate, Reply::Password(input())).is_err());
+            answer(&lane.gate, Reply::GatewayPassword(request, input())).unwrap();
+            if !changed {
+                let trust = await_prompt(&mut events, &mut vec![]).await;
+                assert!(
+                    matches!(&trust, Event::GatewayTrust { host, name_mismatch: Some(false), .. } if host == "node.invalid")
+                );
+                answer_trust(&lane, &trust, true);
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(client, ui) })
+            .await
+            .unwrap();
+        if changed {
+            assert_eq!(
+                result.err().unwrap().downcast_ref::<Fault>(),
+                Some(&Fault::RouteChanged)
+            );
+            assert_eq!(stages.load(Ordering::SeqCst), 1);
+            assert!(store.pin().is_none());
+        } else {
+            let (socket, _channel, fp) = result.unwrap().unwrap();
+            assert!(matches!(socket, StopSocket::Gateway(..)));
+            assert_eq!(stages.load(Ordering::SeqCst), 2);
+            assert_eq!(store.pin(), Some(fp));
+            let nla = NlaAttempt::trusted(&lane, profile.rdp_options.nla, Ok(())).unwrap();
+            assert!(nla.publish(ptsr_rdp::Protocol::Ntlm).await.is_err());
+        }
+        no_more_prompts(&mut events, &mut vec![]);
+    }
+}
+
+#[tokio::test]
 async fn d8_gateway_trust_and_consent_same_attempt() {
     let (lane, _halt, mut rx) = fixture(Language::En);
     let (driver, mut other) = pair();

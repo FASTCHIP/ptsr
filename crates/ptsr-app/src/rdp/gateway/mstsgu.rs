@@ -62,6 +62,7 @@ pub(super) trait Provider: Send + 'static {
         input: Option<SecretText>,
         host: &str,
         port: u16,
+        cancel: watch::Receiver<bool>,
         consent: &mut GwConsentCallback<'_>,
     ) -> Result<Connected<Self::Stream>, Fault>;
 }
@@ -100,12 +101,13 @@ impl Provider for Iron {
         input: Option<SecretText>,
         host: &str,
         port: u16,
+        _cancel: watch::Receiver<bool>,
         consent: &mut GwConsentCallback<'_>,
     ) -> Result<Connected<GwClient>, Fault> {
         let (gateway, gateway_port, _) = route.parts().ok_or(Fault::InvalidRoute)?;
         let input = input.ok_or(Fault::LoginDeclined)?;
         validate_gateway_input(&input)?;
-        if !route.requires_login() || route.identity().is_empty() {
+        if route.system_http() || !route.requires_login() || route.identity().is_empty() {
             return Err(Fault::LoginMode);
         }
         let target = GwConnectTarget {
@@ -125,6 +127,7 @@ impl Provider for Iron {
             ironrdp_mstsgu::GwSignIn::Http | ironrdp_mstsgu::GwSignIn::Extended => {
                 AuthGrant::Separate
             }
+            ironrdp_mstsgu::GwSignIn::KerberosPair => return Err(Fault::LoginMode),
         };
         Ok(Connected {
             stream: client,
@@ -134,6 +137,9 @@ impl Provider for Iron {
         })
     }
 }
+
+mod linux;
+pub(super) use linux::system_http;
 
 // Only allowlisted local stages and numeric status codes reach the UI. Never
 // forward a provider's source chain (HTTP headers, credentials, peer text).
@@ -358,6 +364,7 @@ impl<P: Provider> Backend for Adapter<P> {
             requested = true;
             false
         };
+        let provider_stop = cancel.clone();
         let Connected {
             stream,
             address,
@@ -367,7 +374,7 @@ impl<P: Provider> Backend for Adapter<P> {
             tokio::select! {
                 biased;
                 _ = cancelled(&mut cancel) => Err(Fault::Cancelled),
-                result = P::connect(provider, &route, input, host, port, &mut decline) => result,
+                result = P::connect(provider, &route, input, host, port, provider_stop, &mut decline) => result,
             }
         })?;
         if requested {

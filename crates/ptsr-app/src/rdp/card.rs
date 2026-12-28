@@ -2,6 +2,11 @@
 use super::*;
 use ptsr_model::rdp::card::{Grant, SignIn, State};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) mod ordinary;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) mod win_session;
+
 pub(super) fn requested(g: Option<&crate::LoginGrant>) -> Option<&Grant> {
     if let Some(crate::LoginGrant::Resources(plan)) = g {
         plan.card.as_ref()
@@ -152,7 +157,7 @@ pub(super) fn bind(grant: Grant, _socket: &StopSocket) -> Result<Option<ptsr_rdp
 mod tests {
     use super::*;
 
-    fn destination() -> ProfileMeta {
+    pub(super) fn destination() -> ProfileMeta {
         ProfileMeta {
             id: "d7".into(),
             protocol: Protocol::Rdp,
@@ -173,7 +178,7 @@ mod tests {
         }
     }
 
-    fn pane() -> (
+    pub(super) fn pane() -> (
         Lane,
         tokio::sync::watch::Sender<bool>,
         std::sync::mpsc::Receiver<Event>,

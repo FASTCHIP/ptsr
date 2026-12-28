@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod d9_package;
+#[cfg(test)]
+mod gss_tests;
 
 use super::Failure;
 use ironrdp_connector::sspi::credssp::{
@@ -18,7 +20,9 @@ use std::sync::Arc;
 
 #[cfg(windows)]
 pub(super) const SYSTEM_KERBEROS: Option<ClientMode> = Some(ClientMode::SystemKerberos);
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(super) const SYSTEM_KERBEROS: Option<ClientMode> = Some(ClientMode::SystemGss);
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) const SYSTEM_KERBEROS: Option<ClientMode> = None;
 
 pub(super) fn system_mode_available() -> bool {
@@ -34,6 +38,8 @@ fn client_mode(mode: Nla, system: Option<ClientMode>) -> Result<ClientMode, Fail
         Nla::SystemKerberosOnly => match system {
             #[cfg(windows)]
             Some(ClientMode::SystemKerberos) => Ok(ClientMode::SystemKerberos),
+            #[cfg(target_os = "linux")]
+            Some(ClientMode::SystemGss) => Ok(ClientMode::SystemGss),
             _ => Err(Failure::ProviderUnavailable),
         },
     }
@@ -160,6 +166,17 @@ impl ProviderFactory for SspiFactory {
             return Err(Failure::Provider);
         }
         let selected = client_mode(mode, SYSTEM_KERBEROS)?;
+        #[cfg(target_os = "linux")]
+        if matches!(selected, ClientMode::SystemGss) {
+            return gss_provider(
+                attempt,
+                host,
+                user,
+                secret,
+                key,
+                ironrdp_connector::sspi::credssp::system_gss::acquire,
+            );
+        }
         let identity = AuthIdentity {
             username: Username::new(user, None).map_err(|_| Failure::Provider)?,
             password: secret.expose().to_owned().into(),
@@ -173,6 +190,8 @@ impl ProviderFactory for SspiFactory {
         )
         .map_err(creation_failure)?;
         Ok(Box::new(SspiProvider {
+            #[cfg(any(target_os = "linux", test))]
+            gss: None,
             #[cfg(windows)]
             card_user: None,
             attempt,
@@ -180,6 +199,46 @@ impl ProviderFactory for SspiFactory {
             final_message: false,
         }))
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gss_provider(
+    attempt: Attempt,
+    host: &str,
+    user: &str,
+    secret: SecretText,
+    key: Vec<u8>,
+    acquire: ironrdp_connector::sspi::credssp::system_gss::Acquire,
+) -> Result<Box<dyn Provider>, Failure> {
+    if !Nla::SystemKerberosOnly.valid_for(host, user)
+        || user.len() > 256
+        || key.is_empty()
+        || secret.expose().is_empty()
+        || secret.expose().contains('\0')
+        || secret.expose().len() > 1024
+    {
+        return Err(Failure::Provider);
+    }
+    let identity = AuthIdentity {
+        username: Username::new(user, None).map_err(|_| Failure::Provider)?,
+        password: secret.expose().to_owned().into(),
+    };
+    let client = CredSspClient::new(
+        key,
+        identity.into(),
+        CredSspMode::WithCredentials,
+        ClientMode::SystemGss,
+        format!("TERMSRV/{host}"),
+    )
+    .map_err(creation_failure)?;
+    Ok(Box::new(SspiProvider {
+        attempt,
+        client,
+        final_message: false,
+        gss: Some(acquire),
+        #[cfg(windows)]
+        card_user: None,
+    }))
 }
 
 #[cfg(windows)]
@@ -196,11 +255,15 @@ pub(super) fn card_provider(
         attempt,
         client,
         final_message: false,
+        #[cfg(test)]
+        gss: None,
         card_user: Some(user.to_owned()),
     }))
 }
 
 struct SspiProvider {
+    #[cfg(any(target_os = "linux", test))]
+    gss: Option<ironrdp_connector::sspi::credssp::system_gss::Acquire>,
     #[cfg(windows)]
     card_user: Option<String>,
     attempt: Attempt,
@@ -209,12 +272,27 @@ struct SspiProvider {
 }
 
 impl Provider for SspiProvider {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", test))]
     fn prepare(&mut self) -> Result<(), Failure> {
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(acquire) = self.gss {
+            return self
+                .client
+                .prepare_gssapi(self.attempt.0.clone(), acquire)
+                .map_err(sspi_failure);
+        }
+        #[cfg(windows)]
         if self.card_user.is_some() {
             return Ok(());
         }
-        self.client.prepare_system_provider().map_err(sspi_failure)
+        #[cfg(windows)]
+        {
+            self.client.prepare_system_provider().map_err(sspi_failure)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
     }
 
     fn initial(&mut self, exchange: &mut Exchange<'_>) -> Result<ProviderStep, Failure> {
@@ -247,6 +325,12 @@ impl Provider for SspiProvider {
     }
 
     fn confirm(self: Box<Self>) -> Result<Confirmation, Failure> {
+        #[cfg(any(target_os = "linux", test))]
+        if self.gss.is_some() {
+            self.client
+                .confirm_gssapi(&self.attempt.0)
+                .map_err(|_| Failure::Unconfirmed)?;
+        }
         #[cfg(windows)]
         if self
             .card_user
@@ -280,7 +364,9 @@ fn sspi_failure(error: SspiError) -> Failure {
         | ErrorKind::MustBeKdc
         | ErrorKind::KdcInvalidRequest
         | ErrorKind::CrossRealmDelegationFailure => Failure::ProviderUnavailable,
-        ErrorKind::DowngradeDetected | ErrorKind::PolicyNtlmOnly => Failure::Unconfirmed,
+        ErrorKind::DowngradeDetected | ErrorKind::PolicyNtlmOnly | ErrorKind::SecurityQosFailed => {
+            Failure::Unconfirmed
+        }
         ErrorKind::LogonDenied
         | ErrorKind::UnknownCredentials
         | ErrorKind::NoCredentials

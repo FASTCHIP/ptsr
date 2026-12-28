@@ -1,8 +1,8 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index b25cdf0f0d8779f9c90bcfa8768103098eef3a07..e14f7f9d2a9eae69480aecd299e29edfaeac2f72 100644
+index b25cdf0f0d8779f9c90bcfa8768103098eef3a07..f10b40b15376c5da34de849cea7e6952cda59238 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -319,9 +319,12 @@ optional = true
+@@ -319,9 +319,13 @@ optional = true
  version = "0.62"
  features = [
      "Win32_Foundation",
@@ -10,6 +10,7 @@ index b25cdf0f0d8779f9c90bcfa8768103098eef3a07..e14f7f9d2a9eae69480aecd299e29edf
      "Win32_System",
      "Win32_NetworkManagement_Dns",
      "Win32_Security_Cryptography",
++    "Win32_Security_Cryptography_UI",
 +    "Win32_Security_Authentication_Identity",
 +    "Win32_Security_Credentials",
  ]
@@ -23,13 +24,14 @@ index 0000000000000000000000000000000000000000..403bfe07f360025441e12ba2423a2bb4
 @@ -0,0 +1 @@
 +sspi 0.24.0 (MIT OR Apache-2.0). PTSR adds the negotiated package check and Windows system Kerberos path, with an explicit one-shot certificate option using the Windows prompt and presence monitoring for a selected smart card. No server acceptance or physical device result is implied.
 diff --git a/src/credssp/mod.rs b/src/credssp/mod.rs
-index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909e4e83fc6 100644
+index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..a273c41d3d473053236a1cbb6a83447bea91596c 100644
 --- a/src/credssp/mod.rs
 +++ b/src/credssp/mod.rs
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,11 @@
  #[cfg(feature = "tsssp")]
  pub mod sspi_cred_ssp;
  mod ts_request;
++pub mod system_gss;
 +#[cfg(windows)]
 +mod system_kerberos;
 +#[cfg(windows)]
@@ -37,7 +39,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
  
  use std::io;
  
-@@ -34,6 +38,73 @@ use crate::{
+@@ -34,6 +39,77 @@ use crate::{
      SecurityStatus, ServerRequestFlags, Sspi, SspiEx, SspiImpl, StreamSizes, Username, negotiate, rcg,
  };
  
@@ -49,11 +51,8 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +    target: String,
 +    bindings: Vec<u8>,
 +}
-+#[cfg(windows)]
-+impl HttpKerberos {
-+    /// RFC 5929 section 4.1 over the DER leaf of the current, verified TLS leg.
-+    /// A certificate pin alone is not the Windows SEC_CHANNEL_BINDINGS structure.
-+    pub fn endpoint_bindings(der: &[u8]) -> crate::Result<Vec<u8>> {
++/// RFC 5929 application_data, not the Windows SEC_CHANNEL_BINDINGS prefix.
++pub fn endpoint_application_data(der: &[u8]) -> crate::Result<Vec<u8>> {
 +        use picky_asn1_x509::{AlgorithmIdentifierParameters, Certificate, HashAlgorithm, oids};
 +        use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 +        let invalid = || Error::new(ErrorKind::InvalidParameter, "Invalid gateway TLS binding");
@@ -74,8 +73,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +            },
 +            _ => return Err(invalid()),
 +        };
-+        let mut bytes = vec![0; 32];
-+        bytes.extend_from_slice(b"tls-server-end-point:");
++        let mut bytes = b"tls-server-end-point:".to_vec();
 +        match hash {
 +            HashAlgorithm::SHA224 => bytes.extend_from_slice(&Sha224::digest(der)),
 +            HashAlgorithm::SHA256 => bytes.extend_from_slice(&Sha256::digest(der)),
@@ -83,7 +81,15 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +            HashAlgorithm::SHA512 => bytes.extend_from_slice(&Sha512::digest(der)),
 +            _ => return Err(invalid()),
 +        }
-+        let len = u32::try_from(bytes.len() - 32).map_err(|_| invalid())?;
++        Ok(bytes)
++}
++#[cfg(windows)]
++impl HttpKerberos {
++    /// SEC_CHANNEL_BINDINGS for the current independently verified TLS leg.
++    pub fn endpoint_bindings(der: &[u8]) -> crate::Result<Vec<u8>> {
++        let mut bytes = vec![0; 32];
++        bytes.extend_from_slice(&endpoint_application_data(der)?);
++        let len = u32::try_from(bytes.len() - 32).map_err(|_| Error::new(ErrorKind::InvalidParameter, "Invalid gateway TLS binding"))?;
 +        bytes[24..28].copy_from_slice(&len.to_le_bytes());
 +        bytes[28..32].copy_from_slice(&32u32.to_le_bytes());
 +        Ok(bytes)
@@ -111,17 +117,19 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
  pub const EARLY_USER_AUTH_RESULT_PDU_SIZE: usize = 4;
  
  const HASH_MAGIC_LEN: usize = 38;
-@@ -226,6 +297,9 @@ enum EndpointType {
+@@ -226,6 +302,11 @@ enum EndpointType {
  /// However, mstsc and other RDP clients send plain NTLM messages (without SPNEGO wrappers) inside CredSSP when Kerberos is not possible.
  #[derive(Debug, Clone)]
  pub enum ClientMode {
 +    /// Windows SSPI Negotiate with a fixed, Kerberos-only package list.
 +    #[cfg(windows)]
 +    SystemKerberos,
++    /// Explicit GSS initiator, usable only after one-shot preparation.
++    SystemGss,
      Negotiate(NegotiateConfig),
      Pku2u(Box<Pku2uConfig>),
      Ntlm(NtlmConfig),
-@@ -239,7 +313,7 @@ pub enum ClientMode {
+@@ -239,7 +320,7 @@ pub enum ClientMode {
  #[derive(Debug)]
  pub struct CredSspClient {
      state: CredSspState,
@@ -130,12 +138,13 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
      credentials: Credentials,
      public_key: Vec<u8>,
      cred_ssp_mode: CredSspMode,
-@@ -247,11 +321,58 @@ pub struct CredSspClient {
+@@ -247,11 +328,60 @@ pub struct CredSspClient {
      credentials_handle: Option<CredentialsBuffers>,
      ts_request_version: u32,
      client_mode: Option<ClientMode>,
 +    #[cfg(windows)]
 +    prepared_system: Option<system_kerberos::Session>,
++    prepared_gss: Option<system_gss::Session>,
      service_principal_name: String,
      remote_guard_ntlm: Option<rcg::NtlmRedirectionPolicy>,
  }
@@ -171,6 +180,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +        }
 +        let context = match &self.context.as_ref()?.sspi_context {
 +            ClientBackend::Library(context) => context,
++            ClientBackend::Gss(session) => return session.completed().then_some(SecurityPackageType::Kerberos),
 +            #[cfg(windows)]
 +            ClientBackend::Windows(context) => return context.completed_package(),
 +        };
@@ -189,19 +199,21 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
      pub fn new(
          public_key: Vec<u8>,
          credentials: Credentials,
-@@ -274,6 +395,8 @@ impl CredSspClient {
+@@ -274,6 +404,9 @@ impl CredSspClient {
              credentials_handle: None,
              ts_request_version: TS_REQUEST_VERSION,
              client_mode: Some(client_mode),
++            prepared_gss: None,
 +            #[cfg(windows)]
 +            prepared_system: None,
              service_principal_name,
              remote_guard_ntlm: None,
          })
-@@ -302,11 +425,33 @@ impl CredSspClient {
+@@ -302,11 +435,34 @@ impl CredSspClient {
              credentials_handle: None,
              ts_request_version,
              client_mode: Some(client_mode),
++            prepared_gss: None,
 +            #[cfg(windows)]
 +            prepared_system: None,
              service_principal_name,
@@ -232,7 +244,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
      #[instrument(fields(state = ?self.state), skip_all)]
      pub fn process(
          &mut self,
-@@ -326,36 +471,39 @@ impl CredSspClient {
+@@ -326,38 +482,52 @@ impl CredSspClient {
          if let Some(ref mut context) = self.context {
              context.check_peer_version(ts_request.version)?;
          } else {
@@ -246,6 +258,9 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +                #[cfg(windows)]
 +                ClientMode::SystemKerberos => ClientBackend::Windows(self.prepared_system.take().ok_or_else(|| {
 +                    Error::new(ErrorKind::OutOfSequence, "System provider was not prepared")
++                })?),
++                ClientMode::SystemGss => ClientBackend::Gss(self.prepared_gss.take().ok_or_else(|| {
++                    Error::new(ErrorKind::OutOfSequence, "GSS provider was not prepared")
 +                })?),
                  ClientMode::Negotiate(negotiate_config) => {
                      let mut negotiate = Negotiate::new_client(negotiate_config)?;
@@ -288,8 +303,18 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +            self.context = Some(context);
          }
  
++        if let Some(ClientBackend::Gss(_)) = self.context.as_ref().map(|c| &c.sspi_context) {
++            if !(5..=TS_REQUEST_VERSION).contains(&ts_request.version) || ts_request.auth_info.is_some()
++                || ts_request.client_nonce.is_some()
++                || (matches!(self.state, CredSspState::NegoToken) && ts_request.pub_key_auth.is_some())
++                || (matches!(self.state, CredSspState::AuthInfo) && ts_request.nego_tokens.is_some()) {
++                return Err(Error::new(ErrorKind::InvalidToken, "Unexpected CredSSP fields"));
++            }
++        }
          ts_request.version = self.ts_request_version;
-@@ -381,23 +529,29 @@ impl CredSspClient {
+ 
+         match self.state {
+@@ -381,23 +551,33 @@ impl CredSspClient {
                      .context
                      .as_mut()
                      .expect("Should not panic because the CredSSP context is set before");
@@ -307,6 +332,10 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 -                    .initialize_security_context_impl(yield_point, &mut builder)
 -                    .await?;
 +                let status = match &mut cred_ssp_context.sspi_context {
++                    ClientBackend::Gss(session) => {
++                        let input = zeroize::Zeroizing::new(std::mem::take(&mut input_token[0].buffer));
++                        session.step(&input, &mut output_token[0].buffer)?
++                    }
 +                    #[cfg(windows)]
 +                    ClientBackend::Windows(session) => session.step(
 +                        &self.service_principal_name,
@@ -333,7 +362,19 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
                      debug!("CredSSp finished NLA stage.");
  
                      let peer_version =
-@@ -540,7 +694,7 @@ impl CredSspClient {
+@@ -464,6 +644,11 @@ impl CredSspClient {
+                         )
+                         .await?,
+                 );
++                if matches!(self.context.as_ref().map(|c| &c.sspi_context), Some(ClientBackend::Gss(_))) {
++                    // Done wrapping the delegated UTF-16 identity. An error
++                    // instead drops the one-shot client at the caller.
++                    self.credentials_handle = None;
++                }
+                 debug!("tscredentials has been written");
+ 
+                 self.state = CredSspState::Final;
+@@ -540,7 +725,7 @@ impl CredSspClient {
              ));
          }
  
@@ -342,13 +383,14 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
              Some(SspiContext::Negotiate(negotiate)) => negotiate.take_remote_guard_session(),
              _ => Err(Error::new(
                  ErrorKind::InternalError,
-@@ -1366,13 +1520,49 @@ impl SspiEx for SspiContext {
+@@ -1366,13 +1551,56 @@ impl SspiEx for SspiContext {
  }
  
  #[derive(Debug)]
 -struct CredSspContext {
 +enum ClientBackend {
 +    Library(SspiContext),
++    Gss(system_gss::Session),
 +    #[cfg(windows)]
 +    Windows(system_kerberos::Session),
 +}
@@ -356,6 +398,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +// Keep the server's concrete context unchanged. Only the client has a native path.
 +trait Backend {
 +    fn library(&mut self) -> Option<&mut SspiContext>;
++    fn gss(&mut self) -> Option<&mut system_gss::Session> { None }
 +    #[cfg(windows)]
 +    fn native(&mut self) -> Option<&mut system_kerberos::Session> { None }
 +}
@@ -365,9 +408,14 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +}
 +
 +impl Backend for ClientBackend {
++    fn gss(&mut self) -> Option<&mut system_gss::Session> {
++        if let Self::Gss(session) = self { Some(session) } else { None }
++    }
++
 +    fn library(&mut self) -> Option<&mut SspiContext> {
 +        match self {
 +            Self::Library(context) => Some(context),
++            Self::Gss(_) => None,
 +            #[cfg(windows)]
 +            Self::Windows(_) => None,
 +        }
@@ -377,7 +425,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
 +    fn native(&mut self) -> Option<&mut system_kerberos::Session> {
 +        match self {
 +            Self::Windows(session) => Some(session),
-+            Self::Library(_) => None,
++            Self::Library(_) | Self::Gss(_) => None,
 +        }
 +    }
 +}
@@ -396,7 +444,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
          Self {
              peer_version: None,
              sspi_context,
-@@ -1453,7 +1643,7 @@ impl CredSspContext {
+@@ -1453,7 +1681,7 @@ impl CredSspContext {
      fn encrypt_public_key_echo(&mut self, public_key: &[u8], endpoint: EndpointType) -> crate::Result<Vec<u8>> {
          let mut public_key = public_key.to_vec();
  
@@ -405,7 +453,26 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
              && endpoint == EndpointType::Server
          {
              integer_increment_le(&mut public_key);
-@@ -1541,7 +1731,7 @@ impl CredSspContext {
+@@ -1505,7 +1733,7 @@ impl CredSspContext {
+         hash_magic: &[u8],
+         client_nonce: &[u8],
+     ) -> crate::Result<()> {
+-        let decrypted_public_key = self.decrypt_message(encrypted_public_key)?;
++        let decrypted_public_key = zeroize::Zeroizing::new(self.decrypt_message(encrypted_public_key)?);
+ 
+         let mut data = hash_magic.to_vec();
+         data.extend(client_nonce);
+@@ -1529,7 +1757,8 @@ impl CredSspContext {
+         credentials: &CredentialsBuffers,
+         cred_ssp_mode: CredSspMode,
+     ) -> crate::Result<Vec<u8>> {
+-        self.encrypt_message(&write_ts_credentials(credentials, cred_ssp_mode)?)
++        let plain = zeroize::Zeroizing::new(write_ts_credentials(credentials, cred_ssp_mode)?);
++        self.encrypt_message(&plain)
+     }
+ 
+     async fn encrypt_client_credentials(
+@@ -1541,7 +1770,7 @@ impl CredSspContext {
          ntlm: Option<&rcg::NtlmRedirectionPolicy>,
      ) -> crate::Result<Vec<u8>> {
          if mode == CredSspMode::RemoteGuard {
@@ -414,10 +481,13 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
                  return Err(Error::new(
                      ErrorKind::UnsupportedFunction,
                      "remote credential guard requires the Negotiate security package",
-@@ -1567,6 +1757,10 @@ impl CredSspContext {
+@@ -1567,6 +1796,13 @@ impl CredSspContext {
      }
  
      fn encrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
++        if let Some(session) = self.sspi_context.gss() {
++            return session.message(input, true);
++        }
 +        #[cfg(windows)]
 +        if let Some(session) = self.sspi_context.native() {
 +            return session.protect(input);
@@ -425,7 +495,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
          let mut token = [0; 1024];
          let mut data = input.to_vec();
  
-@@ -1576,6 +1770,7 @@ impl CredSspContext {
+@@ -1576,6 +1812,7 @@ impl CredSspContext {
          ];
  
          self.sspi_context
@@ -433,10 +503,13 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
              .encrypt_message(EncryptionFlags::empty(), &mut buffers)?;
  
          let mut output = SecurityBufferRef::find_buffer(&buffers, BufferType::Token)?
-@@ -1587,6 +1782,10 @@ impl CredSspContext {
+@@ -1587,6 +1824,13 @@ impl CredSspContext {
      }
  
      fn decrypt_message(&mut self, input: &[u8]) -> crate::Result<Vec<u8>> {
++        if let Some(session) = self.sspi_context.gss() {
++            return session.message(input, false);
++        }
 +        #[cfg(windows)]
 +        if let Some(session) = self.sspi_context.native() {
 +            return session.unprotect(input);
@@ -444,7 +517,7 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
          let mut input = input.to_vec();
          let (signature, data) = input.split_at_mut(SIGNATURE_SIZE);
          let mut buffers = vec![
-@@ -1594,7 +1793,8 @@ impl CredSspContext {
+@@ -1594,7 +1838,8 @@ impl CredSspContext {
              SecurityBufferRef::token_buf(signature),
          ];
  
@@ -454,6 +527,1096 @@ index 6f5c5c54f5b53e47101b2f4ef624b1b73b502a0f..e7c55d64c99d033d9e05d13baa6c8909
  
          let output = SecurityBufferRef::buf_data(&buffers, BufferType::Data)?.to_vec();
  
+diff --git a/src/credssp/system_gss.rs b/src/credssp/system_gss.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd4ef25466132dc21a184a8addbe9799645eb027
+--- /dev/null
++++ b/src/credssp/system_gss.rs
+@@ -0,0 +1,441 @@
++//! One explicit password initiator per CredSSP exchange or verified HTTP leg.
++//! Use the concrete Kerberos GSS mechanism, never the default or SPNEGO
++//! credential (which can acquire credentials for other installed mechanisms).
++//! Only the RFC 4178 envelopes are handled here by the pinned ASN.1 codec.
++//! Kerberos tokens, mutual verification, MICs and message protection belong to GSS.
++use std::sync::{Arc, Mutex};
++use std::time::Instant;
++
++use crate::{Error, ErrorKind, Result, SecurityStatus};
++use picky::oids;
++use picky_asn1::wrapper::{
++    ExplicitContextTag0, ExplicitContextTag2, ExplicitContextTag3, ObjectIdentifierAsn1,
++    OctetStringAsn1, Optional,
++};
++use picky_asn1_der::Asn1RawDer;
++use picky_krb::constants::gss_api::{
++    ACCEPT_COMPLETE, ACCEPT_INCOMPLETE, AP_REP_TOKEN_ID, AP_REQ_TOKEN_ID,
++};
++use picky_krb::gss_api::{
++    ApplicationTag0, GssApiNegInit, KrbMessage, MechType, MechTypeList, NegTokenInit, NegTokenTarg,
++    NegTokenTarg1,
++};
++use zeroize::Zeroize as _;
++pub use zeroize::Zeroizing;
++
++// Only Linux builds the private MIT ABI adapter. No dynamic symbol lookup.
++#[cfg(target_os = "linux")]
++mod mit;
++#[cfg(target_os = "linux")]
++pub use mit::{acquire, offline_name_check};
++
++pub const KRB5: &[u8] = b"\x2a\x86\x48\x86\xf7\x12\x01\x02\x02";
++// RFC 2744 GSS_C_* flags (not Windows ISC_RET_* values).
++pub const REQUIRED: u32 = 2 | 4 | 8 | 16 | 32; // MUTUAL, REPLAY, SEQUENCE, CONF, INTEG
++const FORBIDDEN: u32 = 1 | 64 | 32768; // DELEG, ANON, DELEG_POLICY
++
++fn rejected() -> Error {
++    Error::new(
++        ErrorKind::SecurityQosFailed,
++        "Kerberos context not confirmed",
++    )
++}
++
++/// The allocation is retained throughout the exchange. No shared login cache.
++#[derive(Clone)]
++#[non_exhaustive]
++pub struct Scope {
++    pub owner: Arc<()>,
++    pub user: String,
++    pub service: String,
++    pub binding: Vec<u8>,
++}
++
++/// Before completion these describe the explicit credential and imported target;
++/// after completion the names, flags, mechanism and lifetime must be inquired
++/// from the actual security context, not copied from the acquisition request.
++pub struct Facts {
++    pub scope: Scope,
++    pub mechanism: Vec<u8>,
++    pub expires: Instant,
++    pub flags: u32,
++    pub local: bool,
++    pub complete: bool,
++}
++
++pub trait Initiator: Send {
++    fn inquire(&mut self) -> Result<Facts>;
++    fn init(&mut self, peer: Option<&[u8]>) -> Result<Vec<u8>>;
++    fn message(&mut self, input: &[u8], outgoing: bool) -> Result<(Vec<u8>, bool)>;
++    fn get_mic(&mut self, list: &[u8]) -> Result<Vec<u8>>;
++    fn verify_mic(&mut self, list: &[u8], mic: &[u8]) -> Result<()>;
++}
++
++pub type Acquire = fn(&Scope, &str) -> Result<Box<dyn Initiator>>;
++
++impl super::CredSspClient {
++    /// Bind the native initiator and the delegated credentials to the same
++    /// identity, target and attempt. No default handle or library negotiation.
++    pub fn prepare_gssapi(&mut self, owner: Arc<()>, acquire: Acquire) -> Result<()> {
++        use super::{ClientMode, CredSspMode, TS_REQUEST_VERSION};
++        use crate::{AuthIdentityBuffers, Credentials, CredentialsBuffers};
++        use secrecy::ExposeSecret as _;
++        let invalid = || Error::new(ErrorKind::WrongCredentialHandle, "Invalid GSS initiator");
++        if !matches!(self.client_mode, Some(ClientMode::SystemGss))
++            || self.prepared_gss.is_some()
++            || self.cred_ssp_mode != CredSspMode::WithCredentials
++            || self.public_key.is_empty()
++            || !self.service_principal_name.starts_with("TERMSRV/")
++            || self.ts_request_version != TS_REQUEST_VERSION
++        {
++            return Err(invalid());
++        }
++        let Credentials::AuthIdentity(identity) = &mut self.credentials else {
++            return Err(invalid());
++        };
++        // Consume the SecretString even on a failed acquisition. Only the
++        // zeroizing UTF-16 identity is needed later for TSCredentials.
++        let password = std::mem::replace(&mut identity.password, String::new().into());
++        let session = Session::open(
++            owner,
++            identity.username.inner(),
++            &self.service_principal_name,
++            password.expose_secret(),
++            Vec::new(),
++            acquire,
++        )?;
++        self.credentials_handle = Some(CredentialsBuffers::AuthIdentity(
++            AuthIdentityBuffers::from_utf8(identity.username.inner(), "", password.expose_secret()),
++        ));
++        self.prepared_gss = Some(session);
++        Ok(())
++    }
++
++    pub fn confirm_gssapi(&self, owner: &Arc<()>) -> Result<()> {
++        if matches!(self.state, super::CredSspState::Final)
++            && let Some(super::ClientBackend::Gss(session)) =
++                self.context.as_ref().map(|c| &c.sspi_context)
++        {
++            return session.confirm(owner);
++        }
++        Err(rejected())
++    }
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Stage {
++    Fresh,
++    Mutual,
++    Mic { verified: bool },
++    Complete,
++    Failed,
++}
++
++pub struct Session {
++    expected: Scope,
++    // Inquiry can be called via &CredSspClient. MIT handles may move across
++    // threads but must never be accessed concurrently, even by two readers.
++    native: Mutex<Box<dyn Initiator>>,
++    stage: Stage,
++}
++
++impl std::fmt::Debug for Session {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("KerberosSession")
++    }
++}
++
++fn fqdn(name: &str) -> bool {
++    name.len() <= 253
++        && name.contains('.')
++        && name
++            .rsplit('.')
++            .next()
++            .is_some_and(|s| s.bytes().any(|b| b.is_ascii_alphabetic()))
++        && name.split('.').all(|s| {
++            (1..=63).contains(&s.len())
++                && !s.starts_with('-')
++                && !s.ends_with('-')
++                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
++        })
++}
++
++fn list() -> MechTypeList {
++    MechTypeList::from(vec![MechType::from(oids::krb5())])
++}
++
++fn envelope(bytes: &[u8], id: [u8; 2]) -> Result<()> {
++    let mut outer =
++        KrbMessage::<Asn1RawDer>::decode_application_krb_message(bytes).map_err(|_| rejected())?;
++    // The pinned decoder intentionally accepts the first TLV in a stream.
++    // Here a mechanism token must contain exactly one canonical envelope.
++    let msg = &outer.0;
++    let valid = msg.krb5_oid.0 == oids::krb5()
++        && msg.krb5_token_id == id
++        && msg.krb_msg.0.first() == Some(&if id == AP_REQ_TOKEN_ID { 0x6e } else { 0x6f })
++        && picky_asn1_der::to_vec(&outer).is_ok_and(|v| Zeroizing::new(v).as_slice() == bytes);
++    outer.0.krb_msg.0.zeroize();
++    if !valid {
++        return Err(rejected());
++    }
++    Ok(())
++}
++
++fn offer(token: Vec<u8>) -> Result<Vec<u8>> {
++    let mut init = ApplicationTag0(GssApiNegInit {
++        oid: ObjectIdentifierAsn1::from(oids::spnego()),
++        neg_token_init: ExplicitContextTag0::from(NegTokenInit {
++            mech_types: Optional::from(Some(ExplicitContextTag0::from(list()))),
++            req_flags: Optional::from(None),
++            mech_token: Optional::from(Some(ExplicitContextTag2::from(OctetStringAsn1::from(
++                token,
++            )))),
++            mech_list_mic: Optional::from(None),
++        }),
++    });
++    let encoded = picky_asn1_der::to_vec(&init).map_err(|_| rejected());
++    if let Some(field) = &mut init.0.neg_token_init.0.mech_token.0 {
++        field.0.0.zeroize();
++    }
++    encoded
++}
++
++struct Response(NegTokenTarg1);
++impl Drop for Response {
++    fn drop(&mut self) {
++        if let Some(token) = &mut self.0.0.response_token.0 {
++            token.0.0.zeroize();
++        }
++        if let Some(mic) = &mut self.0.0.mech_list_mic.0 {
++            mic.0.0.zeroize();
++        }
++    }
++}
++fn response(bytes: &[u8]) -> Result<Response> {
++    let decoded = Response(picky_asn1_der::from_bytes(bytes).map_err(|_| rejected())?);
++    // Reject ignored, repeated, truncated and trailing fields even if a lenient
++    // OPTIONAL decoder accepted a prefix. Never log decoder diagnostics.
++    if Zeroizing::new(picky_asn1_der::to_vec(&decoded.0).map_err(|_| rejected())?).as_slice()
++        != bytes
++    {
++        return Err(rejected());
++    }
++    Ok(decoded)
++}
++
++impl Session {
++    pub fn open(
++        owner: Arc<()>,
++        user: &str,
++        spn: &str,
++        password: &str,
++        binding: Vec<u8>,
++        acquire: Acquire,
++    ) -> Result<Self> {
++        let (account, realm) = user.split_once('@').ok_or_else(rejected)?;
++        let (kind, host) = spn.split_once('/').ok_or_else(rejected)?;
++        let valid = match kind {
++            "TERMSRV" => binding.is_empty() && password.len() <= 1024,
++            "HTTP" => {
++                binding
++                    .strip_prefix(b"tls-server-end-point:")
++                    .is_some_and(|b| matches!(b.len(), 28 | 32 | 48 | 64))
++                    && password.len() <= 64 * 1024
++            }
++            _ => false,
++        };
++        if !valid
++            || account.is_empty()
++            || user.len() > 256
++            || !fqdn(host)
++            || !fqdn(realm)
++            || account.contains(['/', '\\'])
++            || account
++                .chars()
++                .any(|ch| ch.is_control() || ch.is_whitespace())
++            || password.is_empty()
++            || password.contains('\0')
++        {
++            return Err(rejected());
++        }
++        let expected = Scope {
++            owner,
++            user: user.to_owned(),
++            service: format!("{spn}@{realm}"),
++            binding,
++        };
++        let native = Mutex::new(acquire(&expected, password)?);
++        let session = Self {
++            expected,
++            native,
++            stage: Stage::Fresh,
++        };
++        session.check(false)?;
++        Ok(session)
++    }
++
++    fn check(&self, complete: bool) -> Result<()> {
++        let facts = self.native.lock().map_err(|_| rejected())?.inquire()?;
++        if !Arc::ptr_eq(&facts.scope.owner, &self.expected.owner)
++            || facts.scope.user != self.expected.user
++            || facts.scope.service != self.expected.service
++            || facts.scope.binding != self.expected.binding
++            || facts.mechanism != KRB5
++            || facts.expires <= Instant::now()
++            || !facts.local
++            || facts.complete != complete
++            || facts.flags & FORBIDDEN != 0
++            || (complete && facts.flags & REQUIRED != REQUIRED)
++        {
++            return Err(rejected());
++        }
++        Ok(())
++    }
++
++    pub fn confirm(&self, owner: &Arc<()>) -> Result<()> {
++        if self.stage != Stage::Complete || !Arc::ptr_eq(owner, &self.expected.owner) {
++            return Err(rejected());
++        }
++        self.check(true)
++    }
++
++    pub fn pending(&self, owner: &Arc<()>) -> Result<()> {
++        if !Arc::ptr_eq(owner, &self.expected.owner) {
++            return Err(rejected());
++        }
++        match self.stage {
++            Stage::Mutual => self.check(false),
++            Stage::Mic { .. } => self.check(true),
++            _ => Err(rejected()),
++        }
++    }
++
++    pub fn step(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<SecurityStatus> {
++        output.zeroize();
++        // Every error is terminal, including errors after GSS advanced a sequence.
++        let stage = std::mem::replace(&mut self.stage, Stage::Failed);
++        match stage {
++            Stage::Fresh if input.is_empty() => {
++                self.check(false)?;
++                let mut token =
++                    Zeroizing::new(self.native.get_mut().map_err(|_| rejected())?.init(None)?);
++                self.check(false)?;
++                envelope(&token, AP_REQ_TOKEN_ID)?;
++                *output = offer(std::mem::take(&mut *token))?;
++                self.stage = Stage::Mutual;
++                Ok(SecurityStatus::ContinueNeeded)
++            }
++            Stage::Mutual | Stage::Mic { .. } if !input.is_empty() => {
++                let mut decoded = response(input)?;
++                let reply = &mut decoded.0.0;
++                let state = reply.neg_result.0.take().ok_or_else(rejected)?.0.0;
++                let mic = reply.mech_list_mic.0.as_ref().map(|m| m.0.0.as_slice());
++                let mechanism_list = picky_asn1_der::to_vec(&list()).map_err(|_| rejected())?;
++                if let Stage::Mic { verified } = stage {
++                    self.check(true)?;
++                    if state != ACCEPT_COMPLETE
++                        || reply.response_token.0.is_some()
++                        || reply.supported_mech.0.is_some()
++                        || verified == mic.is_some()
++                    {
++                        return Err(rejected());
++                    }
++                    if let Some(mic) = mic {
++                        self.native
++                            .get_mut()
++                            .map_err(|_| rejected())?
++                            .verify_mic(&mechanism_list, mic)?;
++                    }
++                } else {
++                    self.check(false)?;
++                    if reply.supported_mech.0.as_ref().ok_or_else(rejected)?.0.0 != oids::krb5()
++                        || !(state == ACCEPT_COMPLETE
++                            || state == ACCEPT_INCOMPLETE
++                            || state == [10, 1, 3])
++                    {
++                        return Err(rejected());
++                    }
++                    let token = reply
++                        .response_token
++                        .0
++                        .as_ref()
++                        .ok_or_else(rejected)?
++                        .0
++                        .0
++                        .as_slice();
++                    envelope(token, AP_REP_TOKEN_ID)?;
++                    let last = Zeroizing::new(
++                        self.native
++                            .get_mut()
++                            .map_err(|_| rejected())?
++                            .init(Some(token))?,
++                    );
++                    if !last.is_empty() {
++                        return Err(rejected());
++                    }
++                    self.check(true)?;
++                    if let Some(mic) = mic {
++                        self.native
++                            .get_mut()
++                            .map_err(|_| rejected())?
++                            .verify_mic(&mechanism_list, mic)?;
++                    }
++                    if state != ACCEPT_COMPLETE {
++                        // RFC 4178 request-mic / accept-incomplete. Do not mark the
++                        // session complete while a MIC or final accept is owed.
++                        let proof = self
++                            .native
++                            .get_mut()
++                            .map_err(|_| rejected())?
++                            .get_mic(&mechanism_list)?;
++                        if proof.is_empty() {
++                            return Err(rejected());
++                        }
++                        let response = Response(NegTokenTarg1::from(NegTokenTarg {
++                            neg_result: Optional::from(None),
++                            supported_mech: Optional::from(None),
++                            response_token: Optional::from(None),
++                            mech_list_mic: Optional::from(Some(ExplicitContextTag3::from(
++                                OctetStringAsn1::from(proof),
++                            ))),
++                        }));
++                        self.check(true)?;
++                        *output = picky_asn1_der::to_vec(&response.0).map_err(|_| rejected())?;
++                        self.stage = Stage::Mic {
++                            verified: mic.is_some(),
++                        };
++                        return Ok(SecurityStatus::ContinueNeeded);
++                    }
++                }
++                self.check(true)?;
++                self.stage = Stage::Complete;
++                Ok(SecurityStatus::Ok)
++            }
++            _ => Err(rejected()),
++        }
++    }
++
++    pub(super) fn completed(&self) -> bool {
++        self.confirm(&self.expected.owner).is_ok()
++    }
++
++    pub(super) fn message(&mut self, input: &[u8], outgoing: bool) -> Result<Vec<u8>> {
++        let stage = std::mem::replace(&mut self.stage, Stage::Failed);
++        if stage != Stage::Complete || input.is_empty() {
++            return Err(rejected());
++        }
++        self.check(true)?;
++        let (bytes, confidential) = self
++            .native
++            .get_mut()
++            .map_err(|_| rejected())?
++            .message(input, outgoing)?;
++        let mut bytes = Zeroizing::new(bytes);
++        if !confidential || bytes.is_empty() {
++            return Err(rejected());
++        }
++        self.check(true)?;
++        self.stage = Stage::Complete;
++        Ok(std::mem::take(&mut *bytes))
++    }
++}
+diff --git a/src/credssp/system_gss/mit.rs b/src/credssp/system_gss/mit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a259de42dede0e3ea1d0f501073603582d472d8d
+--- /dev/null
++++ b/src/credssp/system_gss/mit.rs
+@@ -0,0 +1,637 @@
++//! MIT krb5 1.21, gssapi.h and gssapi_ext.h. No krb5 context, cache name,
++//! keytab, exported session key, credential store or process-global settings.
++//! All handles and owned C outputs are guarded even on error paths.
++use std::ffi::{c_int, c_void};
++use std::ptr::{null, null_mut};
++use std::slice;
++use std::time::{Duration, Instant};
++
++use super::{FORBIDDEN, Facts, Initiator, KRB5, REQUIRED, Scope, rejected};
++use crate::{Error, ErrorKind, Result};
++use zeroize::Zeroize;
++
++type Handle = *mut c_void;
++const PRINCIPAL: &[u8] = b"\x2a\x86\x48\x86\xf7\x12\x01\x02\x02\x01"; // GSS_KRB5_NT_PRINCIPAL_NAME
++const INITIATE: c_int = 1;
++const CONTINUE_NEEDED: u32 = 1;
++
++#[repr(C)]
++struct Oid {
++    length: u32,
++    elements: *const u8,
++}
++#[repr(C)]
++struct Oids {
++    count: usize,
++    elements: *const Oid,
++}
++#[repr(C)]
++#[derive(Default)]
++struct Buffer {
++    length: usize,
++    value: Handle,
++}
++#[repr(C)]
++#[derive(Default)]
++struct Bindings {
++    initiator_addrtype: u32,
++    initiator_address: Buffer,
++    acceptor_addrtype: u32,
++    acceptor_address: Buffer,
++    application_data: Buffer,
++}
++
++// SAFETY: C ABI declarations mirror MIT's OM_uint32, gss_buffer_desc,
++// gss_OID_desc, gss_OID_set_desc, gss_channel_bindings_struct and opaque
++// pointer handles. const denotes an input, not a change to the ABI.
++#[link(name = "libgssapi_krb5.so.2", kind = "dylib", modifiers = "+verbatim")]
++unsafe extern "C" {
++    fn gss_import_name(
++        minor: *mut u32,
++        input: *const Buffer,
++        kind: *const Oid,
++        name: *mut Handle,
++    ) -> u32;
++    fn gss_canonicalize_name(
++        minor: *mut u32,
++        name: Handle,
++        mech: *const Oid,
++        result: *mut Handle,
++    ) -> u32;
++    fn gss_display_name(
++        minor: *mut u32,
++        name: Handle,
++        out: *mut Buffer,
++        kind: *mut *const Oid,
++    ) -> u32;
++    fn gss_release_name(minor: *mut u32, name: *mut Handle) -> u32;
++    fn gss_release_buffer(minor: *mut u32, buffer: *mut Buffer) -> u32;
++    fn gss_release_oid_set(minor: *mut u32, set: *mut *mut Oids) -> u32;
++    fn gss_inquire_names_for_mech(minor: *mut u32, mech: *const Oid, names: *mut *mut Oids) -> u32;
++    fn gss_test_oid_set_member(
++        minor: *mut u32,
++        oid: *const Oid,
++        set: *const Oids,
++        present: *mut c_int,
++    ) -> u32;
++    fn gss_acquire_cred_with_password(
++        minor: *mut u32,
++        name: Handle,
++        password: *const Buffer,
++        lifetime: u32,
++        mechs: *const Oids,
++        usage: c_int,
++        cred: *mut Handle,
++        actual: *mut *mut Oids,
++        remaining: *mut u32,
++    ) -> u32;
++    fn gss_inquire_cred(
++        minor: *mut u32,
++        cred: Handle,
++        name: *mut Handle,
++        lifetime: *mut u32,
++        usage: *mut c_int,
++        mechs: *mut *mut Oids,
++    ) -> u32;
++    fn gss_release_cred(minor: *mut u32, cred: *mut Handle) -> u32;
++    fn gss_init_sec_context(
++        minor: *mut u32,
++        cred: Handle,
++        context: *mut Handle,
++        target: Handle,
++        mech: *const Oid,
++        flags: u32,
++        time: u32,
++        bindings: *const Bindings,
++        peer: *const Buffer,
++        actual: *mut *const Oid,
++        token: *mut Buffer,
++        returned_flags: *mut u32,
++        lifetime: *mut u32,
++    ) -> u32;
++    fn gss_inquire_context(
++        minor: *mut u32,
++        context: Handle,
++        source: *mut Handle,
++        target: *mut Handle,
++        lifetime: *mut u32,
++        mech: *mut *const Oid,
++        flags: *mut u32,
++        local: *mut c_int,
++        open: *mut c_int,
++    ) -> u32;
++    fn gss_delete_sec_context(minor: *mut u32, context: *mut Handle, token: *mut Buffer) -> u32;
++    fn gss_wrap(
++        minor: *mut u32,
++        context: Handle,
++        conf: c_int,
++        qop: u32,
++        input: *const Buffer,
++        encrypted: *mut c_int,
++        output: *mut Buffer,
++    ) -> u32;
++    fn gss_unwrap(
++        minor: *mut u32,
++        context: Handle,
++        input: *const Buffer,
++        output: *mut Buffer,
++        encrypted: *mut c_int,
++        qop: *mut u32,
++    ) -> u32;
++    fn gss_get_mic(
++        minor: *mut u32,
++        context: Handle,
++        qop: u32,
++        input: *const Buffer,
++        output: *mut Buffer,
++    ) -> u32;
++    fn gss_verify_mic(
++        minor: *mut u32,
++        context: Handle,
++        input: *const Buffer,
++        mic: *const Buffer,
++        qop: *mut u32,
++    ) -> u32;
++}
++
++// No GSS_ERROR masking: duplicate, old, unsequenced and gap tokens all fail.
++fn success(major: u32) -> Result<()> {
++    if major != 0 {
++        return Err(rejected());
++    }
++    Ok(())
++}
++
++impl Oid {
++    fn new(bytes: &'static [u8]) -> Self {
++        Self {
++            length: bytes.len() as u32,
++            elements: bytes.as_ptr(),
++        }
++    }
++}
++
++// SAFETY contract: oid is null or the borrowed mechanism OID returned by MIT,
++// and its containing context is still live. The caller never releases this OID.
++unsafe fn kerberos(oid: *const Oid) -> Result<Vec<u8>> {
++    // SAFETY: input contract; as_ref handles the null case.
++    let oid = unsafe { oid.as_ref() }.ok_or_else(rejected)?;
++    if oid.length as usize != KRB5.len() || oid.elements.is_null() {
++        return Err(rejected());
++    }
++    // SAFETY: MIT owns the OID contents and guarantees length readable bytes.
++    let value = unsafe { slice::from_raw_parts(oid.elements, KRB5.len()) };
++    if value != KRB5 {
++        return Err(rejected());
++    }
++    Ok(value.to_vec())
++}
++
++#[derive(Default)]
++struct Set(*mut Oids);
++impl Set {
++    fn single_kerberos(&self) -> Result<Vec<u8>> {
++        // SAFETY: only initialized by MIT output parameters, released by Drop.
++        let set = unsafe { self.0.as_ref() }.ok_or_else(rejected)?;
++        if set.count != 1 {
++            return Err(rejected());
++        }
++        // SAFETY: the single element belongs to this live MIT set.
++        unsafe { kerberos(set.elements) }
++    }
++}
++impl Drop for Set {
++    fn drop(&mut self) {
++        if !self.0.is_null() {
++            // SAFETY: unique MIT-allocated set, never our borrowed desired set.
++            unsafe {
++                gss_release_oid_set(&mut 0, &mut self.0);
++            }
++        }
++    }
++}
++
++impl Buffer {
++    // Use only during the synchronous call borrowing the original slice. GSS
++    // input buffers are read-only even though the C descriptor uses void*.
++    fn input(bytes: &[u8]) -> Self {
++        Self {
++            length: bytes.len(),
++            value: bytes.as_ptr().cast_mut().cast(),
++        }
++    }
++}
++
++#[derive(Default)]
++struct Output(Buffer);
++impl Output {
++    fn bytes(&self) -> Result<Vec<u8>> {
++        if self.0.length == 0 {
++            return Ok(Vec::new());
++        }
++        if self.0.value.is_null() || self.0.length > 1024 * 1024 {
++            return Err(rejected());
++        }
++        // SAFETY: the private Output only holds MIT-allocated output data. It
++        // remains initialized and live until Drop; no borrowed slice escapes.
++        Ok(unsafe { slice::from_raw_parts(self.0.value.cast::<u8>(), self.0.length) }.to_vec())
++    }
++}
++impl Drop for Output {
++    fn drop(&mut self) {
++        if !self.0.value.is_null() {
++            if self.0.length > 0 && self.0.length <= isize::MAX as usize {
++                // SAFETY: MIT returned an exclusively owned writable allocation
++                // (including unwrap plaintext); no Rust references remain.
++                unsafe { slice::from_raw_parts_mut(self.0.value.cast::<u8>(), self.0.length) }
++                    .zeroize();
++            }
++            // SAFETY: release once with the allocator paired to the output.
++            unsafe {
++                gss_release_buffer(&mut 0, &mut self.0);
++            }
++        }
++    }
++}
++
++#[derive(Default)]
++struct Name(Handle);
++impl Name {
++    fn principal(text: &str) -> Result<Self> {
++        let mut name = Self::default();
++        let mut canonical = Self::default();
++        // SAFETY: explicit length and static name-type OID, input lives through
++        // the call. Outputs are guarded independently even on failure.
++        success(unsafe {
++            gss_import_name(
++                &mut 0,
++                &Buffer::input(text.as_bytes()),
++                &Oid::new(PRINCIPAL),
++                &mut name.0,
++            )
++        })?;
++        if name.0.is_null() {
++            return Err(rejected());
++        }
++        // SAFETY: imported handle is live; canonical is a new owned name. A
++        // literal principal avoids host-based service DNS canonicalization.
++        success(unsafe {
++            gss_canonicalize_name(&mut 0, name.0, &Oid::new(KRB5), &mut canonical.0)
++        })?;
++        if canonical.display()? != text {
++            return Err(rejected());
++        }
++        Ok(canonical)
++    }
++
++    fn display(&self) -> Result<String> {
++        if self.0.is_null() {
++            return Err(rejected());
++        }
++        let mut out = Output::default();
++        // SAFETY: live name and fresh output; the optional name-type is unused.
++        success(unsafe { gss_display_name(&mut 0, self.0, &mut out.0, null_mut()) })?;
++        String::from_utf8(out.bytes()?).map_err(|_| rejected())
++    }
++}
++impl Drop for Name {
++    fn drop(&mut self) {
++        if !self.0.is_null() {
++            // SAFETY: each import/canonicalize/inquiry returns an owned name.
++            unsafe {
++                gss_release_name(&mut 0, &mut self.0);
++            }
++        }
++    }
++}
++
++#[derive(Default)]
++struct Credential(Handle);
++impl Drop for Credential {
++    fn drop(&mut self) {
++        if !self.0.is_null() {
++            // SAFETY: sole owner of the explicit initiator credential.
++            unsafe {
++                gss_release_cred(&mut 0, &mut self.0);
++            }
++        }
++    }
++}
++#[derive(Default)]
++struct Context(Handle);
++impl Drop for Context {
++    fn drop(&mut self) {
++        if !self.0.is_null() {
++            // SAFETY: single owner, also covers partial negotiation. No output
++            // token requested and no further use after deletion.
++            unsafe {
++                gss_delete_sec_context(&mut 0, &mut self.0, null_mut());
++            }
++        }
++    }
++}
++
++struct Mit {
++    context: Context,
++    credential: Credential,
++    target: Name,
++    scope: Scope,
++    complete: bool,
++    pending_flags: u32,
++    expiry: Instant,
++}
++// SAFETY: MIT krb5 is thread-safe; no raw pointers to thread-local or stack
++// input survive calls. The handles move together, are not Clone/Sync and are
++// used exclusively via &mut self behind the Session mutex, including inquiry.
++unsafe impl Send for Mit {}
++
++fn expiry(seconds: u32) -> Result<Instant> {
++    if seconds == 0 {
++        return Err(rejected());
++    }
++    Instant::now()
++        .checked_add(Duration::from_secs(u64::from(seconds)))
++        .ok_or_else(rejected)
++}
++
++pub fn acquire(scope: &Scope, password: &str) -> Result<Box<dyn Initiator>> {
++    if password.is_empty() || password.contains('\0') {
++        return Err(rejected());
++    }
++    let user = Name::principal(&scope.user)?;
++    let target = Name::principal(&scope.service)?;
++    let krb = Oid::new(KRB5);
++    let desired = Oids {
++        count: 1,
++        elements: &krb,
++    };
++    let mut credential = Credential::default();
++    let mut actual = Set::default();
++    let mut remaining = 0;
++    // SAFETY: non-null canonical UPN, non-empty borrowed password, singleton
++    // mechanism set, all inputs live for the call; MIT owns its private MEMORY
++    // credential and returns no borrowed password. Never use GSS_C_NO_CREDENTIAL.
++    let status = unsafe {
++        gss_acquire_cred_with_password(
++            &mut 0,
++            user.0,
++            &Buffer::input(password.as_bytes()),
++            0,
++            &desired,
++            INITIATE,
++            &mut credential.0,
++            &mut actual.0,
++            &mut remaining,
++        )
++    };
++    if status != 0 || credential.0.is_null() {
++        return Err(Error::new(
++            ErrorKind::NoCredentials,
++            "Kerberos credential unavailable",
++        ));
++    }
++    actual.single_kerberos()?;
++    Ok(Box::new(Mit {
++        context: Context::default(),
++        credential,
++        target,
++        scope: scope.clone(),
++        complete: false,
++        pending_flags: 0,
++        expiry: expiry(remaining)?,
++    }))
++}
++
++impl Initiator for Mit {
++    fn inquire(&mut self) -> Result<Facts> {
++        let mut source = Name::default();
++        let mut remaining = 0;
++        let mut flags = 0;
++        let (service, mechanism) = if self.complete {
++            let mut target = Name::default();
++            let mut mech = null();
++            let (mut local, mut open) = (0, 0);
++            // SAFETY: complete live context. Names are fresh owned outputs, mech
++            // is borrowed from MIT and is checked while the context is held.
++            success(unsafe {
++                gss_inquire_context(
++                    &mut 0,
++                    self.context.0,
++                    &mut source.0,
++                    &mut target.0,
++                    &mut remaining,
++                    &mut mech,
++                    &mut flags,
++                    &mut local,
++                    &mut open,
++                )
++            })?;
++            if local != 1 || open != 1 || remaining == u32::MAX {
++                return Err(rejected());
++            }
++            // SAFETY: borrowed OID returned by the successful inquiry above.
++            (target.display()?, unsafe { kerberos(mech)? })
++        } else {
++            flags = self.pending_flags;
++            // A partial context need not be open or have a context lifetime.
++            // Check the *actual* initiator credential and canonical target, not
++            // an inferred final result. Null would mean ambient credentials.
++            if self.credential.0.is_null() {
++                return Err(rejected());
++            }
++            let mut usage = -1;
++            let mut mechanisms = Set::default();
++            // SAFETY: live explicit credential; names and OID set owned by RAII.
++            success(unsafe {
++                gss_inquire_cred(
++                    &mut 0,
++                    self.credential.0,
++                    &mut source.0,
++                    &mut remaining,
++                    &mut usage,
++                    &mut mechanisms.0,
++                )
++            })?;
++            if usage != INITIATE {
++                return Err(rejected());
++            }
++            (self.target.display()?, mechanisms.single_kerberos()?)
++        };
++        self.expiry = self.expiry.min(expiry(remaining)?);
++        Ok(Facts {
++            scope: Scope {
++                owner: self.scope.owner.clone(),
++                user: source.display()?,
++                service,
++                binding: self.scope.binding.clone(),
++            },
++            mechanism,
++            expires: self.expiry,
++            flags,
++            local: true,
++            complete: self.complete,
++        })
++    }
++
++    fn init(&mut self, peer: Option<&[u8]>) -> Result<Vec<u8>> {
++        if self.complete
++            || self.credential.0.is_null()
++            || self.context.0.is_null() != peer.is_none()
++        {
++            return Err(rejected());
++        }
++        let input = peer.map(Buffer::input);
++        let binding = (!self.scope.binding.is_empty()).then(|| Bindings {
++            application_data: Buffer::input(&self.scope.binding),
++            ..Bindings::default()
++        });
++        let mut actual = null();
++        let krb = Oid::new(KRB5);
++        let mut output = Output::default();
++        let (mut flags, mut seconds) = (0, 0);
++        // SAFETY: exclusive in/out context; live credential and literal target.
++        // The same owned binding bytes are borrowed on every step, including
++        // the first. Null descriptors denote absent peer / no NLA HTTP CBT.
++        let status = unsafe {
++            gss_init_sec_context(
++                &mut 0,
++                self.credential.0,
++                &mut self.context.0,
++                self.target.0,
++                &krb,
++                REQUIRED,
++                0,
++                binding.as_ref().map_or(null(), std::ptr::from_ref),
++                input.as_ref().map_or(null(), std::ptr::from_ref),
++                &mut actual,
++                &mut output.0,
++                &mut flags,
++                &mut seconds,
++            )
++        };
++        let expected = if peer.is_none() { CONTINUE_NEEDED } else { 0 };
++        if status != expected || self.context.0.is_null() || flags & FORBIDDEN != 0 {
++            return Err(Error::new(
++                ErrorKind::MutualAuthFailed,
++                "Kerberos negotiation failed",
++            ));
++        }
++        // SAFETY: borrowed OID from a successful/continuing init; the context
++        // is live. A null result is never treated as proof of Kerberos.
++        unsafe {
++            kerberos(actual)?;
++        }
++        if status == CONTINUE_NEEDED {
++            // Before completion GSS may not yet report a context lifetime.
++            // Never extend a shorter bound returned with the first token.
++            self.pending_flags = flags;
++            if seconds != 0 {
++                self.expiry = self.expiry.min(expiry(seconds)?);
++            }
++        } else {
++            if flags & REQUIRED != REQUIRED || seconds == u32::MAX {
++                return Err(rejected());
++            }
++            self.expiry = self.expiry.min(expiry(seconds)?);
++            self.complete = true;
++        }
++        output.bytes()
++    }
++
++    fn message(&mut self, input: &[u8], outgoing: bool) -> Result<(Vec<u8>, bool)> {
++        if !self.complete {
++            return Err(rejected());
++        }
++        let mut out = Output::default();
++        let (mut confidential, mut qop) = (0, 0);
++        let data = Buffer::input(input);
++        // SAFETY: established context with exclusive sequenced access. Read-only
++        // input and distinct owned output, valid writable conf_state and QOP.
++        success(unsafe {
++            if outgoing {
++                gss_wrap(
++                    &mut 0,
++                    self.context.0,
++                    1,
++                    0,
++                    &data,
++                    &mut confidential,
++                    &mut out.0,
++                )
++            } else {
++                gss_unwrap(
++                    &mut 0,
++                    self.context.0,
++                    &data,
++                    &mut out.0,
++                    &mut confidential,
++                    &mut qop,
++                )
++            }
++        })?;
++        if confidential != 1 || qop != 0 {
++            return Err(rejected());
++        }
++        Ok((out.bytes()?, confidential == 1))
++    }
++
++    fn get_mic(&mut self, list: &[u8]) -> Result<Vec<u8>> {
++        if !self.complete {
++            return Err(rejected());
++        }
++        let mut out = Output::default();
++        // SAFETY: established unique context, borrowed DER and owned MIC output.
++        success(unsafe {
++            gss_get_mic(&mut 0, self.context.0, 0, &Buffer::input(list), &mut out.0)
++        })?;
++        out.bytes()
++    }
++
++    fn verify_mic(&mut self, list: &[u8], mic: &[u8]) -> Result<()> {
++        if !self.complete || mic.is_empty() {
++            return Err(rejected());
++        }
++        let mut qop = 0;
++        // SAFETY: established unique context and live read-only list and MIC.
++        success(unsafe {
++            gss_verify_mic(
++                &mut 0,
++                self.context.0,
++                &Buffer::input(list),
++                &Buffer::input(mic),
++                &mut qop,
++            )
++        })?;
++        if qop != 0 {
++            return Err(rejected());
++        }
++        Ok(())
++    }
++}
++
++/// Offline ABI smoke test. No credential acquisition/inquiry, context, ticket,
++/// host-based canonicalization, login, name service or KDC request.
++pub fn offline_name_check() -> Result<()> {
++    let mut names = Set::default();
++    let mut present = 0;
++    // SAFETY: static mechanism OID, owned output guarded by Set.
++    success(unsafe { gss_inquire_names_for_mech(&mut 0, &Oid::new(KRB5), &mut names.0) })?;
++    if names.0.is_null() {
++        return Err(rejected());
++    }
++    // SAFETY: live returned set; explicit static type OID and writable int.
++    success(unsafe {
++        gss_test_oid_set_member(&mut 0, &Oid::new(PRINCIPAL), names.0, &mut present)
++    })?;
++    if present != 1 {
++        return Err(rejected());
++    }
++    for literal in [
++        "fixture@LAB.INVALID",
++        "TERMSRV/node.lab.invalid@LAB.INVALID",
++        "HTTP/gw.lab.invalid@LAB.INVALID",
++    ] {
++        drop(Name::principal(literal)?);
++    }
++    Ok(())
++}
 diff --git a/src/credssp/system_kerberos.rs b/src/credssp/system_kerberos.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..57594ff9fcaff85e8324022bf89dd9f53851b2c3
@@ -702,12 +1865,72 @@ index 0000000000000000000000000000000000000000..57594ff9fcaff85e8324022bf89dd9f5
 +        Ok(part(&stream, &buffers[1])?.to_vec())
 +    }
 +}
+diff --git a/src/credssp/ts_request/mod.rs b/src/credssp/ts_request/mod.rs
+index 3c938b19bcaefbd6608a394c0105bab29039d78a..ead501b14de318eb73689650915f3d0512794226 100644
+--- a/src/credssp/ts_request/mod.rs
++++ b/src/credssp/ts_request/mod.rs
+@@ -311,7 +311,7 @@ fn write_smart_card_credentials(credentials: &crate::SmartCardIdentityBuffers) -
+     Ok(SecretBox::new(Box::new(picky_asn1_der::to_vec(&smart_card_creds)?)))
+ }
+ 
+-#[instrument(level = "trace", ret)]
++#[instrument(level = "trace", skip_all)]
+ pub fn write_ts_credentials(credentials: &CredentialsBuffers, cred_ssp_mode: CredSspMode) -> Result<Vec<u8>> {
+     if cred_ssp_mode == CredSspMode::RemoteGuard {
+         // Never fall back to delegating the user's credentials.
+@@ -345,15 +345,18 @@ pub fn write_ts_credentials(credentials: &CredentialsBuffers, cred_ssp_mode: Cre
+         }
+     };
+ 
+-    let ts_creds = TsCredentials {
++    let mut ts_creds = TsCredentials {
+         cred_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![creds_type])),
+         credentials: ExplicitContextTag1::from(OctetStringAsn1::from(encoded_credentials.expose_secret().to_vec())),
+     };
+ 
+-    Ok(picky_asn1_der::to_vec(&ts_creds)?)
++    // The OCTET STRING is a second plaintext copy, independent of SecretBox.
++    let encoded = picky_asn1_der::to_vec(&ts_creds);
++    zeroize::Zeroize::zeroize(&mut ts_creds.credentials.0.0);
++    Ok(encoded?)
+ }
+ 
+-#[instrument(ret, level = "debug")]
++#[instrument(skip_all, level = "debug")]
+ fn write_password_credentials(
+     credentials: &AuthIdentityBuffers,
+     cred_ssp_mode: CredSspMode,
+@@ -373,18 +376,18 @@ fn write_password_credentials(
+     let ts_credentials_sequence_len = ber::sizeof_sequence(ts_credentials_len);
+     let password_credentials_len = sizeof_ts_password_creds(identity)?;
+ 
+-    let mut buffer = Vec::with_capacity(ts_credentials_sequence_len.into());
++    let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(ts_credentials_sequence_len.into()));
+ 
+     /* TSPasswordCreds (SEQUENCE) */
+-    ber::write_sequence_tag(&mut buffer, password_credentials_len)?;
++    ber::write_sequence_tag(&mut *buffer, password_credentials_len)?;
+     /* [0] domainName (OCTET STRING) */
+-    ber::write_sequence_octet_string(&mut buffer, 0, identity.domain.as_bytes_le())?;
++    ber::write_sequence_octet_string(&mut *buffer, 0, identity.domain.as_bytes_le())?;
+     /* [1] userName (OCTET STRING) */
+-    ber::write_sequence_octet_string(&mut buffer, 1, identity.user.as_bytes_le())?;
++    ber::write_sequence_octet_string(&mut *buffer, 1, identity.user.as_bytes_le())?;
+     /* [2] password (OCTET STRING) */
+-    ber::write_sequence_octet_string(&mut buffer, 2, identity.password.expose_secret().0.as_bytes_le())?;
++    ber::write_sequence_octet_string(&mut *buffer, 2, identity.password.expose_secret().0.as_bytes_le())?;
+ 
+-    Ok(SecretBox::new(Box::new(buffer)))
++    Ok(SecretBox::new(Box::new(std::mem::take(&mut *buffer))))
+ }
+ 
+ fn read_password_credentials(data: impl AsRef<[u8]>) -> Result<AuthIdentityBuffers> {
 diff --git a/src/credssp/windows_card.rs b/src/credssp/windows_card.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..374465096f15e7eb5d70665900225f1a6ff2520b
+index 0000000000000000000000000000000000000000..e23a5bf5188c9395d59199fe04c406f6afcf605f
 --- /dev/null
 +++ b/src/credssp/windows_card.rs
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,259 @@
 +//! Additional Windows adapters used only by the explicit PTSR card path.
 +//! No password or PIN unpacking, storage lookup, persistence, or key export.
 +use super::system_kerberos::Session;
@@ -718,6 +1941,11 @@ index 0000000000000000000000000000000000000000..374465096f15e7eb5d70665900225f1a
 +};
 +use windows::Win32::Security::{Authentication::Identity::*, Credentials::*};
 +use windows::core::{PCWSTR, PWSTR, w};
++
++#[cfg(target_arch = "x86_64")]
++pub mod activex;
++#[cfg(target_arch = "x86_64")]
++pub mod ordinary;
 +
 +fn denied() -> Error {
 +    Error::new(
@@ -961,4 +2189,1078 @@ index 0000000000000000000000000000000000000000..374465096f15e7eb5d70665900225f1a
 +    pub fn current(&self) -> bool {
 +        self.0.generation(&self.1.name) == Some(self.1.generation)
 +    }
++}
+diff --git a/src/credssp/windows_card/activex.rs b/src/credssp/windows_card/activex.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..15067b978ff53005d70c02921ceb9439dc988c22
+--- /dev/null
++++ b/src/credssp/windows_card/activex.rs
+@@ -0,0 +1,327 @@
++//! Windows x64 only: host the OS RDP control, never a command or a browser.
++//! All COM objects, windows and strings live on one STA. No opaque password
++//! interfaces, saved credentials, virtual channels or scriptable inputs.
++mod events;
++mod host;
++use std::{
++    ffi::c_void,
++    ptr::{NonNull, null_mut},
++    time::{Duration, Instant},
++};
++use windows::core::{BSTR, GUID};
++
++type Ptr = *mut c_void;
++type Hr = i32;
++type Result<T> = std::result::Result<T, Failure>;
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Failure {
++    Setup,
++    Policy,
++    Connect,
++    Cancelled,
++    Timeout,
++    Refused,
++}
++fn ok(hr: Hr) -> Result<()> {
++    if hr == 0 {
++        Ok(())
++    } else {
++        Err(Failure::Policy)
++    }
++}
++const CONTROL: GUID = GUID::from_u128(0xa0c63c30_f08d_4ab4_907c_34905d770c7d);
++const UNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
++const FACTORY: GUID = GUID::from_u128(0x00000001_0000_0000_c000_000000000046);
++const PERSIST: GUID = GUID::from_u128(0x7fd52380_4e07_101b_ae2d_08002b2ec713);
++const CLIENT: GUID = GUID::from_u128(0x7ed92c39_eb38_4927_a70a_708ac5a59321);
++const ADVANCED: GUID = GUID::from_u128(0x89acb528_2557_4d16_8625_226a30e97e9a);
++const TRANSPORT: GUID = GUID::from_u128(0x720298c0_a099_46f5_9f82_96921bae4701);
++const NATIVE: GUID = GUID::from_u128(0x4f6996d5_d7b1_412c_b0ff_063718566907);
++const EXTENDED: GUID = GUID::from_u128(0x302d8188_0052_4807_806a_362b628f9ac5);
++
++/// One +1 reference from an explicit QI, factory or documented accessor.
++/// No Send, Sync or Clone. All interface slots are private and invariant.
++struct Com(NonNull<c_void>);
++impl Com {
++    fn ptr(&self) -> Ptr {
++        self.0.as_ptr()
++    }
++    // SAFETY contract: a successful call must initialize one owned COM pointer.
++    unsafe fn out(f: impl FnOnce(*mut Ptr) -> Hr) -> Result<Self> {
++        let mut p = null_mut();
++        ok(f(&mut p))?;
++        NonNull::new(p).map(Self).ok_or(Failure::Setup)
++    }
++    /// SAFETY: index and T must match this exact queried interface on x64,
++    /// including the IUnknown/IDispatch prefix. No caller-supplied slot.
++    unsafe fn slot<T: Copy>(&self, index: usize) -> T {
++        assert_eq!(size_of::<T>(), size_of::<Ptr>());
++        // SAFETY: COM's first word is the immutable vtable for this reference.
++        unsafe {
++            let table = *self.ptr().cast::<*const Ptr>();
++            std::mem::transmute_copy(&*table.add(index))
++        }
++    }
++    fn query(&self, iid: &GUID) -> Result<Com> {
++        // SAFETY: IUnknown::QueryInterface is slot 0 for every COM interface.
++        unsafe {
++            let f = self.slot::<unsafe extern "system" fn(Ptr, *const GUID, *mut Ptr) -> Hr>(0);
++            Com::out(|p| f(self.ptr(), iid, p))
++        }
++    }
++    unsafe fn action(&self, index: usize) -> Result<()> {
++        // SAFETY: caller supplies a parameterless HRESULT member of this interface.
++        unsafe {
++            ok(self.slot::<unsafe extern "system" fn(Ptr) -> Hr>(index)(
++                self.ptr(),
++            ))
++        }
++    }
++    unsafe fn setting(&self, index: usize, iid: &GUID) -> Result<Com> {
++        // SAFETY: IMsRdpClient10 properties below return one owned interface;
++        // narrow it by QI before invoking members of the returned object.
++        unsafe {
++            let f = self.slot::<unsafe extern "system" fn(Ptr, *mut Ptr) -> Hr>(index);
++            Com::out(|p| f(self.ptr(), p))?.query(iid)
++        }
++    }
++    unsafe fn put_text(&self, index: usize, s: &str) -> Result<()> {
++        let text = BSTR::from(s);
++        // SAFETY: input BSTR stays alive for the call and is not transferred.
++        unsafe {
++            ok(self
++                .slot::<unsafe extern "system" fn(Ptr, *const u16) -> Hr>(
++                    index,
++                )(self.ptr(), text.as_ptr()))
++        }
++    }
++    unsafe fn pair<T: Default + Copy + PartialEq>(&self, index: usize, value: T) -> Result<()> {
++        let mut got = T::default();
++        // SAFETY: each entry below is a checked put/get pair with the same
++        // ABI type: VARIANT_BOOL = i16, LONG = i32, ULONG/UINT = u32.
++        unsafe {
++            let set = self.slot::<unsafe extern "system" fn(Ptr, T) -> Hr>(index);
++            let get = self.slot::<unsafe extern "system" fn(Ptr, *mut T) -> Hr>(index + 1);
++            ok(set(self.ptr(), value))?;
++            ok(get(self.ptr(), &mut got))?;
++        }
++        if got != value {
++            return Err(Failure::Policy);
++        }
++        Ok(())
++    }
++}
++impl Drop for Com {
++    fn drop(&mut self) {
++        // SAFETY: unique owned reference; IUnknown::Release is slot 2.
++        unsafe {
++            self.slot::<unsafe extern "system" fn(Ptr) -> u32>(2)(self.ptr());
++        }
++    }
++}
++
++/// Non-owning VARIANTARG for short-lived VT_BOOL and VT_BSTR inputs only.
++#[repr(C)]
++struct Arg {
++    kind: u16,
++    reserved: [u16; 3],
++    value: usize,
++    extra: usize,
++}
++const _: () = assert!(size_of::<Arg>() == 24);
++struct Extended(Com);
++impl Extended {
++    fn put(&self, name: &str, mut arg: Arg) -> Result<()> {
++        let name = BSTR::from(name);
++        // SAFETY: queried IMsRdpExtendedSettings, put_Property(BSTR, VARIANT*).
++        unsafe {
++            let set = self
++                .0
++                .slot::<unsafe extern "system" fn(Ptr, *const u16, *mut Arg) -> Hr>(3);
++            ok(set(self.0.ptr(), name.as_ptr(), &mut arg))
++        }
++    }
++    fn require_ordinary(&self) -> Result<()> {
++        for name in [
++            "RestrictedLogon",
++            "RedirectedAuthentication",
++            "DisableCredentialsDelegation",
++            "EnableLocationRedirection",
++            "EnableRdsAadAuth",
++            "RedirectTextProcessing",
++        ] {
++            self.put(
++                name,
++                Arg {
++                    kind: 11,
++                    reserved: [0; 3],
++                    value: 0,
++                    extra: 0,
++                },
++            )?;
++        }
++        self.put(
++            "DisableAutoReconnectComponent",
++            Arg {
++                kind: 11,
++                reserved: [0; 3],
++                value: 0xffff,
++                extra: 0,
++            },
++        )?;
++        // Windows 11 24H2+. An older client must fail, not fall back to TLS-only RDP.
++        let credssp = BSTR::from("CredSSP");
++        self.put(
++            "allowed security protocols",
++            Arg {
++                kind: 8,
++                reserved: [0; 3],
++                value: credssp.as_ptr() as usize,
++                extra: 0,
++            },
++        )
++    }
++}
++// Property slots are from the x64 MSTSCAX type library. No ClearTextPassword,
++// Password, SendKeys, script channels, RDP file or client-supplied credential.
++const NATIVE_BOOL: &[(usize, bool)] = &[
++    (63, true),  // AllowPromptingForCredentials
++    (45, false), // AllowCredentialSaving
++    (47, true),  // PromptForCredsOnClient
++    (19, true),  // PromptForCredentials
++    (21, true),  // NegotiateSecurityLayer
++    (23, true),  // EnableCredSspSupport
++    (25, false), // RedirectDynamicDrives
++    (27, false), // RedirectDynamicDevices
++    (17, true),  // ShowRedirectionWarningDialog
++];
++const ADVANCED_BOOL: &[(usize, bool)] = &[
++    (155, true),  // PublicMode
++    (139, false), // EnableAutoReconnect
++    (176, false), // ConnectToAdministerServer
++    (121, false), // RedirectDrives
++    (123, false), // RedirectPrinters
++    (125, false), // RedirectPorts
++    (149, false), // RedirectClipboard
++    (157, false), // RedirectDevices
++    (159, false), // RedirectPOSDevices
++    (178, false), // AudioCaptureRedirectionMode
++    (104, true),  // SmartSizing
++];
++struct Client(Com);
++impl Client {
++    fn configure(&self, host: &str, port: u16, upn: &str) -> Result<()> {
++        let native = self.0.query(&NATIVE)?;
++        // SAFETY: self is IMsRdpClient10. Read-only slots 65/52 are
++        // AdvancedSettings9 and TransportSettings. QI pins the property ABI.
++        let (advanced, transport) = unsafe {
++            (
++                self.0.setting(65, &ADVANCED)?,
++                self.0.setting(52, &TRANSPORT)?,
++            )
++        };
++        let ext = Extended(self.0.query(&EXTENDED)?);
++        // SAFETY: the tables above only name adjacent VARIANT_BOOL pairs for
++        // IMsRdpClientNonScriptable5 and IMsRdpClientAdvancedSettings8.
++        unsafe {
++            self.0.put_text(7, host)?;
++            self.0.put_text(11, upn)?;
++            self.0.pair(18, 1280i32)?;
++            self.0.pair(20, 800i32)?;
++            transport.pair(9, 0u32)?; // TSC_PROXY_MODE_NONE_DIRECT
++            advanced.pair(35, i32::from(port))?;
++            for &(idx, v) in NATIVE_BOOL {
++                native.pair(idx, if v { -1i16 } else { 0i16 })?;
++            }
++            for &(idx, v) in ADVANCED_BOOL {
++                advanced.pair(idx, if v { -1i16 } else { 0i16 })?;
++            }
++            advanced.pair(147, 1u32)?; // AuthenticationLevel: abort if server authentication fails
++            advanced.pair(151, 2u32)?; // no audio redirection
++        }
++        ext.require_ordinary()?;
++        // SAFETY: RedirectSmartCards is the last put/get pair. This method is
++        // reached only after the two independent one-shot choices in PTSR.
++        unsafe { advanced.pair(127, -1i16) }
++    }
++}
++struct Connection<'a>(&'a Client);
++impl Drop for Connection<'_> {
++    fn drop(&mut self) {
++        // SAFETY: IMsTscAx::Disconnect, once even if cancellation wins Connect.
++        let _ = unsafe { self.0.0.action(34) };
++    }
++}
++/// Blocking: call on a dedicated STA. Invokes `on_login` only on the control's
++/// OnLoginComplete event; the event reports neither the factor nor the package.
++pub fn run(
++    host: &str,
++    port: u16,
++    upn: &str,
++    all_cards: bool,
++    live: impl Fn() -> bool,
++    mut on_login: impl FnMut(),
++) -> Result<()> {
++    if !all_cards
++        || port == 0
++        || host.len() > 253
++        || !host.contains('.')
++        || !host
++            .bytes()
++            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
++        || upn.len() > 256
++        || !upn.contains('@')
++        || upn.chars().any(|c| c.is_control() || c.is_whitespace())
++    {
++        return Err(Failure::Policy);
++    }
++    if !live() {
++        return Err(Failure::Cancelled);
++    }
++    let apartment = host::Apartment::new()?;
++    let frame = host::Frame::new(&apartment, host, port)?;
++    let (client, _container) = frame.attach()?;
++    client.configure(host, port, upn)?;
++    let watch = events::Watch::new(&client)?;
++    if !live() {
++        return Err(Failure::Cancelled);
++    }
++    frame.show();
++    if !live() {
++        return Err(Failure::Cancelled);
++    }
++    let _connection = Connection(&client);
++    // SAFETY: the only Connect call, reached after every setting and subscription.
++    unsafe { client.0.action(33) }.map_err(|_| Failure::Connect)?;
++    let began = Instant::now();
++    let mut logged = false;
++    loop {
++        if !live() {
++            return Err(Failure::Cancelled);
++        }
++        if !frame.pump()? {
++            return Err(Failure::Cancelled);
++        }
++        if !live() {
++            return Err(Failure::Cancelled);
++        }
++        let state = watch.state();
++        if state.failed {
++            return Err(Failure::Refused);
++        }
++        if state.closed {
++            return if logged {
++                Ok(())
++            } else {
++                Err(Failure::Refused)
++            };
++        }
++        if !logged && began.elapsed() > Duration::from_secs(120) {
++            return Err(Failure::Timeout);
++        }
++        if !logged && state.login {
++            logged = true;
++            on_login();
++        }
++    }
++}
+diff --git a/src/credssp/windows_card/activex/events.rs b/src/credssp/windows_card/activex/events.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a1b41e76285af1207551138be38dfcf21adb2ea
+--- /dev/null
++++ b/src/credssp/windows_card/activex/events.rs
+@@ -0,0 +1,167 @@
++//! Advise only the fixed IMsTscAxEvents dispinterface. Never inspect event
++//! parameters (including text, key data, and user names) or persist any event.
++use super::*;
++use std::sync::{
++    Arc,
++    atomic::{AtomicU8, Ordering},
++};
++const DISPATCH: GUID = GUID::from_u128(0x00020400_0000_0000_c000_000000000046);
++const EVENTS: GUID = GUID::from_u128(0x336d5562_efa8_482e_8cb3_c5c0fc7a7db6);
++const POINTS: GUID = GUID::from_u128(0xb196b284_bab4_101a_b69c_00aa00341d07);
++const LOGIN: u8 = 1;
++const CLOSED: u8 = 2;
++const FAILURE: u8 = 4;
++#[repr(C)]
++struct Sink {
++    table: &'static Vtable,
++    flags: AtomicU8,
++}
++#[repr(C)]
++struct Vtable {
++    query: unsafe extern "system" fn(Ptr, *const GUID, *mut Ptr) -> Hr,
++    add: unsafe extern "system" fn(Ptr) -> u32,
++    release: unsafe extern "system" fn(Ptr) -> u32,
++    count: unsafe extern "system" fn(Ptr, *mut u32) -> Hr,
++    info: unsafe extern "system" fn(Ptr, u32, u32, *mut Ptr) -> Hr,
++    ids: unsafe extern "system" fn(Ptr, *const GUID, Ptr, u32, u32, Ptr) -> Hr,
++    invoke: unsafe extern "system" fn(Ptr, i32, *const GUID, u32, u16, Ptr, Ptr, Ptr, Ptr) -> Hr,
++}
++const POINTER: Hr = 0x80004003u32 as i32;
++const UNSUPPORTED: Hr = 0x80004001u32 as i32;
++unsafe extern "system" fn query(p: Ptr, i: *const GUID, out: *mut Ptr) -> Hr {
++    if i.is_null() || out.is_null() {
++        return POINTER;
++    }
++    // SAFETY: IUnknown caller supplies a readable IID and writable output;
++    // all three supported identifiers designate the very same dispatch sink.
++    unsafe {
++        *out = null_mut();
++        if *i == DISPATCH || *i == UNKNOWN || *i == EVENTS {
++            add(p);
++            *out = p;
++            0
++        } else {
++            0x80004002u32 as i32
++        }
++    }
++}
++unsafe extern "system" fn add(p: Ptr) -> u32 {
++    // SAFETY: COM only sees Arc::as_ptr while the owner holds a strong ref.
++    // Every successful QI/Advise takes its own reference before returning.
++    unsafe { Arc::increment_strong_count(p.cast::<Sink>()) };
++    // SAFETY: observe the new strong count without consuming the caller's ref.
++    let view = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(p.cast::<Sink>()) });
++    Arc::strong_count(&view) as u32
++}
++unsafe extern "system" fn release(p: Ptr) -> u32 {
++    // SAFETY: the incoming reference originated from AddRef. Drop exactly it.
++    let reference = unsafe { Arc::from_raw(p.cast::<Sink>()) };
++    let left = Arc::strong_count(&reference).saturating_sub(1);
++    drop(reference);
++    left as u32
++}
++unsafe extern "system" fn count(_: Ptr, n: *mut u32) -> Hr {
++    if n.is_null() {
++        return POINTER;
++    }
++    // SAFETY: caller-provided UINT output. This sink has no type metadata.
++    unsafe { *n = 0 };
++    0
++}
++unsafe extern "system" fn info(_: Ptr, _: u32, _: u32, _: *mut Ptr) -> Hr {
++    UNSUPPORTED
++}
++unsafe extern "system" fn ids(_: Ptr, _: *const GUID, _: Ptr, _: u32, _: u32, _: Ptr) -> Hr {
++    UNSUPPORTED
++}
++unsafe extern "system" fn invoke(
++    p: Ptr,
++    id: i32,
++    _: *const GUID,
++    _: u32,
++    _: u16,
++    _: Ptr,
++    _: Ptr,
++    _: Ptr,
++    _: Ptr,
++) -> Hr {
++    let signal = match id {
++        3 => LOGIN,                   // OnLoginComplete, NOT OnConnected or Connect's HRESULT
++        4 => CLOSED,                  // OnDisconnected
++        10 | 17 | 33 | 34 => FAILURE, // fatal error or unexpected automatic reconnect
++        _ => return 0,
++    };
++    // SAFETY: the source holds a reference throughout IDispatch::Invoke;
++    // no reentry into COM, no allocation and no panicking callbacks here.
++    unsafe { &*p.cast::<Sink>() }
++        .flags
++        .fetch_or(signal, Ordering::Release);
++    0
++}
++static TABLE: Vtable = Vtable {
++    query,
++    add,
++    release,
++    count,
++    info,
++    ids,
++    invoke,
++};
++pub(super) struct Watch {
++    point: Com,
++    sink: Arc<Sink>,
++    cookie: u32,
++}
++pub(super) struct State {
++    pub login: bool,
++    pub closed: bool,
++    pub failed: bool,
++}
++impl Watch {
++    pub(super) fn new(client: &Client) -> Result<Self> {
++        let points = client.0.query(&POINTS)?;
++        let sink = Arc::new(Sink {
++            table: &TABLE,
++            flags: AtomicU8::new(0),
++        });
++        let mut cookie = 0;
++        // SAFETY: FindConnectionPoint(EVENTS) returns IConnectionPoint. Advise
++        // takes an IUnknown and writes one DWORD. The Arc outlives Unadvise.
++        let point = unsafe {
++            let find =
++                points.slot::<unsafe extern "system" fn(Ptr, *const GUID, *mut Ptr) -> Hr>(4);
++            let point = Com::out(|v| find(points.ptr(), &EVENTS, v))?;
++            let advise = point.slot::<unsafe extern "system" fn(Ptr, Ptr, *mut u32) -> Hr>(5);
++            ok(advise(
++                point.ptr(),
++                Arc::as_ptr(&sink).cast_mut().cast(),
++                &mut cookie,
++            ))?;
++            point
++        };
++        Ok(Self {
++            point,
++            sink,
++            cookie,
++        })
++    }
++    pub(super) fn state(&self) -> State {
++        let f = self.sink.flags.load(Ordering::Acquire);
++        State {
++            login: f & LOGIN != 0,
++            closed: f & CLOSED != 0,
++            failed: f & FAILURE != 0,
++        }
++    }
++}
++impl Drop for Watch {
++    fn drop(&mut self) {
++        // SAFETY: the cookie belongs to this exact successful Advise.
++        unsafe {
++            let stop = self
++                .point
++                .slot::<unsafe extern "system" fn(Ptr, u32) -> Hr>(6);
++            stop(self.point.ptr(), self.cookie);
++        }
++    }
++}
+diff --git a/src/credssp/windows_card/activex/host.rs b/src/credssp/windows_card/activex/host.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebd94aa436e56c2213e83f55d6771c0f306a636e
+--- /dev/null
++++ b/src/credssp/windows_card/activex/host.rs
+@@ -0,0 +1,286 @@
++//! Single-apartment Win32 host. No COM registration or third-party search path.
++use super::*;
++use std::{marker::PhantomData, ptr::null, sync::OnceLock};
++#[repr(C)]
++struct Class {
++    style: u32,
++    proc: unsafe extern "system" fn(Ptr, u32, usize, isize) -> isize,
++    extra_class: i32,
++    extra_window: i32,
++    instance: Ptr,
++    icon: Ptr,
++    cursor: Ptr,
++    background: Ptr,
++    menu: *const u16,
++    name: *const u16,
++}
++#[derive(Default)]
++#[repr(C)]
++struct Message {
++    window: Ptr,
++    id: u32,
++    w: usize,
++    l: isize,
++    time: u32,
++    x: i32,
++    y: i32,
++    private: u32,
++}
++const _: () = assert!(size_of::<Message>() == 48 && size_of::<Class>() == 72);
++#[link(name = "ole32")]
++unsafe extern "system" {
++    fn OleInitialize(reserved: Ptr) -> Hr;
++    fn OleUninitialize();
++}
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetModuleHandleW(name: *const u16) -> Ptr;
++    fn GetSystemDirectoryW(buf: *mut u16, count: u32) -> u32;
++    fn LoadLibraryExW(name: *const u16, file: Ptr, flags: u32) -> Ptr;
++    fn GetProcAddress(module: Ptr, entry: *const u8) -> Ptr;
++}
++#[link(name = "user32")]
++unsafe extern "system" {
++    fn RegisterClassW(class: *const Class) -> u16;
++    fn DefWindowProcW(window: Ptr, id: u32, w: usize, l: isize) -> isize;
++    fn CreateWindowExW(
++        ext: u32,
++        class: *const u16,
++        title: *const u16,
++        style: u32,
++        x: i32,
++        y: i32,
++        w: i32,
++        h: i32,
++        parent: Ptr,
++        menu: Ptr,
++        instance: Ptr,
++        arg: Ptr,
++    ) -> Ptr;
++    fn ShowWindow(window: Ptr, show: i32) -> i32;
++    fn SetFocus(window: Ptr) -> Ptr;
++    fn DestroyWindow(window: Ptr) -> i32;
++    fn IsWindow(window: Ptr) -> i32;
++    fn GetClientRect(window: Ptr, rect: *mut [i32; 4]) -> i32;
++    fn MoveWindow(window: Ptr, x: i32, y: i32, w: i32, h: i32, paint: i32) -> i32;
++    fn PeekMessageW(msg: *mut Message, window: Ptr, first: u32, last: u32, remove: u32) -> i32;
++    fn TranslateMessage(msg: *const Message) -> i32;
++    fn DispatchMessageW(msg: *const Message) -> isize;
++    fn MsgWaitForMultipleObjectsEx(
++        count: u32,
++        handles: *const Ptr,
++        ms: u32,
++        mask: u32,
++        flags: u32,
++    ) -> u32;
++}
++type Attach = unsafe extern "system" fn(Ptr, Ptr, *mut Ptr) -> Hr;
++type Factory = unsafe extern "system" fn(*const GUID, *const GUID, *mut Ptr) -> Hr;
++struct Api {
++    attach: Attach,
++    factory: Factory,
++}
++fn wide(s: &str) -> Vec<u16> {
++    s.encode_utf16().chain([0]).collect()
++}
++const CLASS: &str = "PTSR.WindowsCard.Frame.1";
++fn load(name: &str) -> Option<Ptr> {
++    let mut path = vec![0u16; 32768];
++    // SAFETY: writable buffer, explicit length; accept only a complete path.
++    let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
++    if len == 0 || len >= path.len() {
++        return None;
++    }
++    path.truncate(len);
++    path.push(92);
++    path.extend(wide(name));
++    // SAFETY: these two fixed absolute system paths and SYSTEM32-only dependency
++    // search exclude cwd and application plugins. OnceLock pins both DLLs for
++    // process lifetime because ATL may leave class procedures registered.
++    NonNull::new(unsafe { LoadLibraryExW(path.as_ptr(), null_mut(), 0x800) }).map(NonNull::as_ptr)
++}
++fn api() -> Result<&'static Api> {
++    static API: OnceLock<Option<Api>> = OnceLock::new();
++    API.get_or_init(|| {
++        let atl = load("atl.dll")?;
++        let rdp = load("mstscax.dll")?;
++        let name = wide(CLASS);
++        // SAFETY: resolve only named documented exports from system DLLs. Each
++        // function pointer uses the corresponding x64 Win32 signature. The class
++        // is process-local; a name collision is a hard failure, not reuse.
++        unsafe {
++            let attach = NonNull::new(GetProcAddress(atl, c"AtlAxAttachControl".as_ptr().cast()))?;
++            let factory = NonNull::new(GetProcAddress(rdp, c"DllGetClassObject".as_ptr().cast()))?;
++            let instance = GetModuleHandleW(null());
++            if instance.is_null() {
++                return None;
++            }
++            let class = Class {
++                style: 0,
++                proc: DefWindowProcW,
++                extra_class: 0,
++                extra_window: 0,
++                instance,
++                icon: null_mut(),
++                cursor: null_mut(),
++                background: 6usize as Ptr,
++                menu: null(),
++                name: name.as_ptr(),
++            };
++            if RegisterClassW(&class) == 0 {
++                return None;
++            }
++            Some(Api {
++                attach: std::mem::transmute::<Ptr, Attach>(attach.as_ptr()),
++                factory: std::mem::transmute::<Ptr, Factory>(factory.as_ptr()),
++            })
++        }
++    })
++    .as_ref()
++    .ok_or(Failure::Setup)
++}
++pub(super) struct Apartment(PhantomData<Ptr>);
++impl Apartment {
++    pub(super) fn new() -> Result<Self> {
++        // SAFETY: reserved must be null; balance both S_OK and S_FALSE.
++        if unsafe { OleInitialize(null_mut()) } < 0 {
++            return Err(Failure::Setup);
++        }
++        Ok(Self(PhantomData))
++    }
++}
++impl Drop for Apartment {
++    fn drop(&mut self) {
++        // SAFETY: last guard to leave this same dedicated STA.
++        unsafe { OleUninitialize() };
++    }
++}
++pub(super) struct Frame<'a> {
++    window: Ptr,
++    child: Ptr,
++    size: std::cell::Cell<(i32, i32)>,
++    _apartment: &'a Apartment,
++}
++impl<'a> Frame<'a> {
++    pub(super) fn new(apartment: &'a Apartment, host: &str, port: u16) -> Result<Self> {
++        api()?;
++        let class = wide(CLASS);
++        let title = wide(&format!("PTSR — {host}:{port} — Windows RDP"));
++        let child_class = wide("Static");
++        // SAFETY: fixed class names and null-terminated title; the frame is initially
++        // hidden. Only this process's new child is given to ATL. No host HWND lookup.
++        let (window, child) = unsafe {
++            let h = GetModuleHandleW(null());
++            let w = CreateWindowExW(
++                0,
++                class.as_ptr(),
++                title.as_ptr(),
++                0x02cf0000,
++                i32::MIN,
++                i32::MIN,
++                1120,
++                750,
++                null_mut(),
++                null_mut(),
++                h,
++                null_mut(),
++            );
++            if w.is_null() {
++                return Err(Failure::Setup);
++            }
++            let child = CreateWindowExW(
++                0,
++                child_class.as_ptr(),
++                null(),
++                0x56000000,
++                0,
++                0,
++                1080,
++                685,
++                w,
++                null_mut(),
++                h,
++                null_mut(),
++            );
++            if child.is_null() {
++                DestroyWindow(w);
++                return Err(Failure::Setup);
++            }
++            (w, child)
++        };
++        Ok(Self {
++            window,
++            child,
++            size: std::cell::Cell::new((0, 0)),
++            _apartment: apartment,
++        })
++    }
++    pub(super) fn attach(&self) -> Result<(Client, Com)> {
++        let api = api()?;
++        // SAFETY: IClassFactory::CreateInstance, no aggregation, never a remote
++        // COM activation. The control must be initialized before AtlAxAttachControl.
++        unsafe {
++            let factory = Com::out(|p| (api.factory)(&CONTROL, &FACTORY, p))?;
++            let create =
++                factory.slot::<unsafe extern "system" fn(Ptr, Ptr, *const GUID, *mut Ptr) -> Hr>(3);
++            let unknown = Com::out(|p| create(factory.ptr(), null_mut(), &UNKNOWN, p))?;
++            unknown.query(&PERSIST)?.action(8)?; // IPersistStreamInit::InitNew
++            let client = Client(unknown.query(&CLIENT)?);
++            let container = Com::out(|p| (api.attach)(unknown.ptr(), self.child, p))?;
++            Ok((client, container))
++        }
++    }
++    pub(super) fn show(&self) {
++        // SAFETY: owned windows of this STA, only after successful configuration.
++        unsafe {
++            ShowWindow(self.window, 5);
++            SetFocus(self.child);
++        }
++    }
++    pub(super) fn pump(&self) -> Result<bool> {
++        let mut m = Message::default();
++        let mut rect = [0; 4];
++        // SAFETY: poll only this dedicated thread's queue, delegate input to
++        // the control unmodified, touch neither global input nor the clipboard.
++        unsafe {
++            if MsgWaitForMultipleObjectsEx(0, null(), 50, 0x04ff, 4) == u32::MAX {
++                return Err(Failure::Setup);
++            }
++            for _ in 0..64 {
++                if PeekMessageW(&mut m, null_mut(), 0, 0, 1) == 0 {
++                    break;
++                }
++                if m.id == 0x12 || (m.window == self.window && m.id == 0x10) {
++                    return Ok(false);
++                }
++                TranslateMessage(&m);
++                DispatchMessageW(&m);
++                if IsWindow(self.window) == 0 {
++                    return Ok(false);
++                }
++            }
++            if GetClientRect(self.window, &mut rect) == 0 {
++                return Ok(false);
++            }
++            let dims = (rect[2], rect[3]);
++            if dims.0 > 0 && dims.1 > 0 && dims != self.size.get() {
++                if MoveWindow(self.child, 0, 0, dims.0, dims.1, 1) == 0 {
++                    return Err(Failure::Setup);
++                }
++                self.size.set(dims);
++            }
++        }
++        Ok(true)
++    }
++}
++impl Drop for Frame<'_> {
++    fn drop(&mut self) {
++        // SAFETY: Disconnect, Unadvise and the local COM references drop first;
++        // destroying the parent tears down its child and the ATL window host.
++        unsafe {
++            if IsWindow(self.window) != 0 {
++                DestroyWindow(self.window);
++            }
++        }
++    }
++}
+diff --git a/src/credssp/windows_card/ordinary.rs b/src/credssp/windows_card/ordinary.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7fba4f96af7ae61d078eed8100bd1f5654d0a89
+--- /dev/null
++++ b/src/credssp/windows_card/ordinary.rs
+@@ -0,0 +1,270 @@
++//! Local checks for ordinary sign-in, NOT a credential or a TLS context.
++//! No generic credential prompt, default identity, key acquisition or serialization.
++use super::{ACTIVE, Presence, Prompt, denied};
++use crate::Result;
++use std::{ptr, ptr::NonNull, sync::atomic::Ordering};
++use windows::Win32::Foundation::{CRYPT_E_NOT_FOUND, GetLastError};
++use windows::Win32::Security::{
++    Authentication::Identity::{FreeContextBuffer, QuerySecurityPackageInfoW, SecPkgInfoW},
++    Credentials::TS_SSP_NAME,
++    Cryptography::{UI::CryptUIDlgSelectCertificateFromStore, *},
++};
++use windows::core::{PCWSTR, PSTR, w};
++use zeroize::Zeroizing;
++
++struct Package(NonNull<SecPkgInfoW>);
++impl Drop for Package {
++    fn drop(&mut self) {
++        // SAFETY: sole owner of the successful QuerySecurityPackageInfoW allocation.
++        let _ = unsafe { FreeContextBuffer(self.0.as_ptr().cast()) };
++    }
++}
++
++/// Query only the named system SSP. This is discovery, not evidence that a
++/// particular context negotiated Kerberos, authenticated a peer or delegated.
++pub fn tsssp_installed() -> bool {
++    // SAFETY: TS_SSP_NAME is the SDK's static terminated package name.
++    let Ok(raw) = (unsafe { QuerySecurityPackageInfoW(TS_SSP_NAME) }) else {
++        return false;
++    };
++    let Some(package) = NonNull::new(raw).map(Package) else {
++        return false;
++    };
++    // SAFETY: the successful call owns this SecPkgInfoW until Package drops.
++    let info = unsafe { package.0.as_ref() };
++    let name = PCWSTR(info.Name);
++    if name.is_null() || info.cbMaxToken == 0 {
++        return false;
++    }
++    // SAFETY: non-null terminated package name within the live SSPI result.
++    unsafe { name.as_wide() }
++        .iter()
++        .copied()
++        .eq("TSSSP".encode_utf16())
++}
++
++struct Store(HCERTSTORE);
++impl Drop for Store {
++    fn drop(&mut self) {
++        // SAFETY: one successful open, ordinary (non-forcing) close exactly once.
++        let _ = unsafe { CertCloseStore(Some(self.0), 0) };
++    }
++}
++
++struct Context(*mut CERT_CONTEXT);
++impl Drop for Context {
++    fn drop(&mut self) {
++        if !self.0.is_null() {
++            // SAFETY: one outstanding reference from the picker or the last find.
++            let _ = unsafe { CertFreeCertificateContext(Some(self.0)) };
++        }
++    }
++}
++
++impl Context {
++    /// A public certificate property is a filter, not proof of key possession.
++    fn matches(&self, user: &str, reader: &str) -> bool {
++        // SAFETY: only non-null contexts owned by this guard are examined.
++        let Some(cert) = (unsafe { self.0.as_ref() }) else {
++            return false;
++        };
++        if cert.pCertInfo.is_null() {
++            return false;
++        }
++        // SAFETY: certificate info is borrowed from the live context; use current time.
++        if unsafe { CertVerifyTimeValidity(None, cert.pCertInfo) } != 0 {
++            return false;
++        }
++        let mut usage = [0u8; 2];
++        // SAFETY: CryptoAPI receives the correct encoding, live info and a bounded output.
++        if unsafe { CertGetIntendedKeyUsage(cert.dwCertEncodingType, cert.pCertInfo, &mut usage) }
++            .is_err()
++            || u32::from(usage[0]) & CERT_DIGITAL_SIGNATURE_KEY_USAGE == 0
++        {
++            return false;
++        }
++        let mut upn = Zeroizing::new([0u16; 258]);
++        // SAFETY: only the public UPN is requested, in a caller-sized UTF-16 buffer.
++        let count =
++            unsafe { CertGetNameStringW(cert, CERT_NAME_UPN_TYPE, 0, None, Some(&mut upn[..])) };
++        if !(2..=257).contains(&count)
++            || !upn[..count as usize]
++                .iter()
++                .copied()
++                .eq(user.encode_utf16().chain([0]))
++        {
++            return false;
++        }
++        let mut name = Zeroizing::new([0u16; 128]);
++        let mut size = size_of_val(&name[..]) as u32;
++        // SAFETY: request only the public reader name, with byte capacity including NUL.
++        if unsafe {
++            CertGetCertificateContextProperty(
++                cert,
++                CERT_SMART_CARD_READER_PROP_ID,
++                Some(name.as_mut_ptr().cast()),
++                &mut size,
++            )
++        }
++        .is_err()
++            || size % 2 != 0
++        {
++            return false;
++        }
++        name.get(..(size / 2) as usize)
++            .is_some_and(|text| text.iter().copied().eq(reader.encode_utf16().chain([0])))
++    }
++}
++
++/// Opaque and thread-local. In particular this is NOT an SSPI auth identity,
++/// a KERB_CERTIFICATE_LOGON or a valid CREDSSP_CRED.pSpnegoCred argument.
++pub struct Selection {
++    _selected: Context,
++    _choices: Store,
++    _source: Store,
++}
++
++/// Only public Smart Card Logon certificates matching the approved UPN and
++/// reader are linked into a private, ephemeral picker. No certificate bytes,
++/// private key handles or credential-manager entries are returned to PTSR.
++pub fn select(
++    host: &str,
++    port: u16,
++    user: &str,
++    watch: &Presence,
++    cancelled: &dyn Fn() -> bool,
++) -> Result<Option<Selection>> {
++    if host.is_empty()
++        || host.len() > 253
++        || port == 0
++        || !host
++            .bytes()
++            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
++        || user.is_empty()
++        || user.len() > 256
++        || user.chars().any(|c| c.is_control() || c.is_whitespace())
++        || cancelled()
++        || ACTIVE.swap(true, Ordering::AcqRel)
++    {
++        return Err(denied());
++    }
++    let _prompt = Prompt;
++    if cancelled() || !watch.current() {
++        return Err(denied());
++    }
++    // SAFETY: the system provider receives a static store name. Never create
++    // a missing store, write to it, or open a key provider for a certificate.
++    let source = Store(
++        unsafe {
++            CertOpenStore(
++                CERT_STORE_PROV_SYSTEM_W,
++                Default::default(),
++                None,
++                CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_CURRENT_USER)
++                    | CERT_STORE_READONLY_FLAG
++                    | CERT_STORE_OPEN_EXISTING_FLAG,
++                Some(w!("MY").as_ptr().cast()),
++            )
++        }
++        .map_err(|_| denied())?,
++    );
++    // SAFETY: a private memory store needs no provider parameter or key handle.
++    let choices = Store(
++        unsafe {
++            CertOpenStore(
++                CERT_STORE_PROV_MEMORY,
++                Default::default(),
++                None,
++                CERT_STORE_CREATE_NEW_FLAG,
++                None,
++            )
++        }
++        .map_err(|_| denied())?,
++    );
++    let mut oid = PSTR(szOID_KP_SMARTCARD_LOGON.0.cast_mut());
++    let usage = CTL_USAGE {
++        cUsageIdentifier: 1,
++        rgpszUsageIdentifier: &mut oid,
++    };
++    let mut cursor = Context(ptr::null_mut());
++    let mut count = 0;
++    let reader = watch.1.name();
++    loop {
++        if cancelled() {
++            return Err(denied());
++        }
++        let previous = NonNull::new(cursor.0).map(|p| p.as_ptr().cast_const());
++        // SAFETY: this read-only EKU query borrows the SDK OID and its array.
++        // Find consumes the previous reference even on failure. Immediately
++        // replace it with the sole new reference (or null) before any exit.
++        cursor.0 = unsafe {
++            CertFindCertificateInStore(
++                source.0,
++                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
++                CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG.0,
++                CERT_FIND_ENHKEY_USAGE,
++                Some(ptr::from_ref(&usage).cast()),
++                previous,
++            )
++        };
++        if cursor.0.is_null() {
++            // SAFETY: read the calling thread's status immediately after Find.
++            if unsafe { GetLastError() }.0 != CRYPT_E_NOT_FOUND.0.cast_unsigned() {
++                return Err(denied());
++            }
++            break;
++        }
++        count += 1;
++        if count > 256 {
++            return Err(denied());
++        }
++        if cursor.matches(user, reader) {
++            // SAFETY: the destination is private memory. A link retains its
++            // own reference to this live context; no key property is fetched.
++            unsafe { CertAddCertificateLinkToStore(choices.0, cursor.0, CERT_STORE_ADD_NEW, None) }
++                .map_err(|_| denied())?;
++        }
++    }
++    if cancelled() || !watch.current() {
++        return Err(denied());
++    }
++    // SAFETY: enumerate only the temporary store, starting at its first entry.
++    let first = Context(unsafe { CertEnumCertificatesInStore(choices.0, None) });
++    if first.0.is_null() {
++        return Err(denied());
++    }
++    let message = Zeroizing::new(format!(
++        "TERMSRV/{host} : {port}\n{user}\n{reader}\nТолько проверка / Local check only"
++    ));
++    let text: Zeroizing<Vec<u16>> = Zeroizing::new(message.encode_utf16().chain([0]).collect());
++    if cancelled() {
++        return Err(denied());
++    }
++    // SAFETY: both terminated strings and the filtered store outlive this
++    // synchronous certificate-only dialog. There is no credential output.
++    let selected = Context(unsafe {
++        CryptUIDlgSelectCertificateFromStore(
++            choices.0,
++            None,
++            w!("PTSR • RDP"),
++            PCWSTR(text.as_ptr()),
++            0,
++            0,
++            ptr::null(),
++        )
++    });
++    if cancelled() || !watch.current() {
++        return Err(denied());
++    }
++    if selected.0.is_null() {
++        return Ok(None);
++    }
++    if !selected.matches(user, reader) {
++        return Err(denied());
++    }
++    Ok(Some(Selection {
++        _selected: selected,
++        _choices: choices,
++        _source: source,
++    }))
 +}

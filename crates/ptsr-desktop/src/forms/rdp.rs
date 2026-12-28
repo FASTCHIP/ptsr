@@ -676,6 +676,9 @@ impl ProfileForm {
                     "Имя сохраняется: DOMAIN\\user или user@domain, до 128 символов ASCII. Пароль шлюза запрашивается отдельно при каждом входе.",
                     "Saved name: DOMAIN\\user or user@domain, up to 128 ASCII characters. A separate gateway password is requested each time.",
                 ));
+                if cfg!(target_os = "linux") || route.system_http() {
+                    gateway_kerberos_ui(ui, lang, route);
+                }
             }
             if let Some(message) = self.rd_gateway_warning(lang) {
                 warning(ui, &message);
@@ -704,6 +707,41 @@ impl ProfileForm {
     }
 }
 
+fn gateway_kerberos_ui(
+    ui: &mut egui::Ui,
+    lang: Language,
+    route: &mut ptsr_model::rdp::gateway::Gateway,
+) {
+    let mut enabled = route.system_http();
+    if ui
+        .checkbox(
+            &mut enabled,
+            lang.text(
+                "Шлюз: только Kerberos · MIT GSSAPI (HTTP OUT и IN)",
+                "Gateway: Kerberos only · MIT GSSAPI (HTTP OUT and IN)",
+            ),
+        )
+        .changed()
+    {
+        route.set_system_http(enabled);
+    }
+    if enabled {
+        ui.small(lang.text(
+            "Linux: выберите также Kerberos для NLA. Нужны полное DNS-имя шлюза и отдельное имя пользователь@ДОМЕН. Системный KDC, проверка обоих TLS. Без NTLM и прямого подключения.",
+            "Linux: also select Kerberos for NLA. Use the gateway DNS FQDN and a separate user@REALM. System KDC, both TLS connections verified. No NTLM or direct fallback.",
+        ));
+        if !route.is_complete() {
+            warning(
+                ui,
+                lang.text(
+                    "Проверьте FQDN, отпечаток и UPN шлюза.",
+                    "Check the gateway FQDN, fingerprint and UPN.",
+                ),
+            );
+        }
+    }
+}
+
 fn nla_ui(ui: &mut egui::Ui, lang: Language, mode: &mut ptsr_model::rdp::Nla) {
     use ptsr_model::rdp::Nla;
     let t = |a, b| lang.text(a, b);
@@ -717,17 +755,26 @@ fn nla_ui(ui: &mut egui::Ui, lang: Language, mode: &mut ptsr_model::rdp::Nla) {
         ),
     );
     ui.radio_value(mode, Nla::Ntlm, "NLA / NTLM");
-    if cfg!(windows) || *mode == Nla::SystemKerberosOnly {
+    if cfg!(any(windows, target_os = "linux")) || *mode == Nla::SystemKerberosOnly {
         ui.radio_value(
             mode,
             Nla::SystemKerberosOnly,
-            t(
-                "Только Kerberos · Windows SSPI",
-                "Kerberos only · Windows SSPI",
-            ),
+            if cfg!(target_os = "linux") {
+                t("Только Kerberos · MIT GSSAPI", "Kerberos only · MIT GSSAPI")
+            } else {
+                t(
+                    "Только Kerberos · Windows SSPI",
+                    "Kerberos only · Windows SSPI",
+                )
+            },
         );
     }
-    if *mode == Nla::SystemKerberosOnly {
+    if *mode == Nla::SystemKerberosOnly && cfg!(target_os = "linux") {
+        ui.small(t(
+            "Укажите полное DNS-имя и пользователь@ДОМЕН. KDC выбирает система. Для каждого входа нужен новый ввод пароля для CredSSP. Для шлюза отдельно включите Kerberos HTTP. Без NTLM.",
+            "Use a DNS FQDN and user@REALM. The system selects the KDC. Enter a password for CredSSP on each login. For a gateway, separately enable HTTP Kerberos. No NTLM fallback.",
+        ));
+    } else if *mode == Nla::SystemKerberosOnly {
         ui.small(t(
             "Требуется Windows. KDC выбирает система. Нужны полное DNS-имя и пользователь@ДОМЕН. Без перехода на NTLM.",
             "Requires Windows. The system selects the KDC. Use a DNS FQDN and user@REALM. No NTLM fallback.",

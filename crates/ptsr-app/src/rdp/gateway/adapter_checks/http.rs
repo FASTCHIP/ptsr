@@ -12,6 +12,8 @@ use tokio::io::{
 };
 use tokio::time::timeout;
 
+mod kerberos;
+
 const LIMIT: Duration = Duration::from_secs(3);
 const CHALLENGE: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fixture\"\r\nContent-Length: 0\r\n\r\n";
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -21,6 +23,10 @@ const PACKET: &[u8] = &[13, 0, 0, 0, 8, 0, 0, 0];
 
 // Consume only one request head. Do not log or retain authentication fields.
 async fn head(peer: &mut DuplexStream, leg: &str, auth: bool) -> String {
+    request_head(peer, leg, auth, false).await
+}
+
+async fn request_head(peer: &mut DuplexStream, leg: &str, auth: bool, kerberos: bool) -> String {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
         assert!(bytes.len() < 8192);
@@ -37,6 +43,12 @@ async fn head(peer: &mut DuplexStream, leg: &str, auth: bool) -> String {
             .map(|(_, v)| v.trim())
     };
     assert!(field("Authorization").is_some() == auth);
+    if kerberos && auth {
+        assert!(
+            field("Authorization")
+                .is_some_and(|s| s.starts_with("Negotiate ") && !s.contains("NTLM"))
+        );
+    }
     assert!(field("Upgrade").is_none());
     assert!(field("Host") == Some("gateway.test"));
     let id = field("Rdg-Connection-Id").unwrap();

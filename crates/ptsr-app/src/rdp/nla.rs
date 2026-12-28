@@ -4,6 +4,12 @@ use ptsr_model::{Language, PasswordChange, ProfileDraft};
 use std::time::Duration;
 use tokio::sync::watch;
 
+const SYSTEM_LABEL: &str = if cfg!(target_os = "linux") {
+    "Kerberos-only · MIT GSSAPI"
+} else {
+    "Kerberos-only · Windows SSPI"
+};
+
 fn draft(name: &str, host: &str, port: u16, user: &str, nla: Nla) -> ProfileDraft {
     ProfileDraft {
         icon: None,
@@ -97,8 +103,12 @@ fn labels_explain_consent_and_never_claim_ntlm_for_kerberos() {
     p.rdp_options.nla = Nla::SystemKerberosOnly;
     for lang in [Language::En, Language::Ru] {
         let label = login_label(&p, lang);
-        assert!(label.contains("Kerberos-only · Windows SSPI"));
-        assert!(label.contains(lang.text("только для данного входа", "for this login only")));
+        assert!(label.contains(SYSTEM_LABEL));
+        assert!(
+            label
+                .to_lowercase()
+                .contains(lang.text("только для данного входа", "for this login only"))
+        );
         assert!(!label.contains("127.0.0.1"));
     }
 }
@@ -294,7 +304,7 @@ async fn legacy_confirm_and_kerberos_always_prompt_and_ignore_stored_secret() {
             Nla::SystemKerberosOnly,
             "desk.lab.invalid",
             "qa@LAB.INVALID",
-            "Kerberos-only · Windows SSPI",
+            SYSTEM_LABEL,
         ),
     ] {
         let (source, mut login) = memory_login(mode, host, user);
@@ -668,8 +678,8 @@ async fn d9_strict_system_choice_reaches_only_confirmed_screen() {
     let result = nla_transport(&lane, mode, "desk.lab.invalid", "qa@LAB.INVALID", || {
         opens += 1
     });
-    assert_eq!(result.is_ok(), cfg!(windows));
-    assert_eq!(opens, usize::from(cfg!(windows)));
+    assert_eq!(result.is_ok(), cfg!(any(windows, target_os = "linux")));
+    assert_eq!(opens, usize::from(cfg!(any(windows, target_os = "linux"))));
     if result.is_err() {
         assert!(events.try_recv().is_err());
         return;

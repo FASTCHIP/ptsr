@@ -79,6 +79,7 @@ impl<const INPUT: bool> mstsgu::Provider for Memory<INPUT> {
         input: Option<SecretText>,
         host: &str,
         port: u16,
+        _cancel: watch::Receiver<bool>,
         consent: &mut GwConsentCallback<'_>,
     ) -> Result<mstsgu::Connected<DuplexStream>, Fault> {
         assert_eq!((host, port), ("node.invalid", 3389));

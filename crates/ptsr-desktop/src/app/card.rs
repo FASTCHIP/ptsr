@@ -3,7 +3,7 @@ use super::{Language, ProfileMeta, Protocol, Ui, dialogs::security_clicked, egui
 use crate::state::RdpOnce;
 use ptsr_model::rdp::{
     Nla,
-    card::{Control, SignIn, Slot, State},
+    card::{Control, SignIn, Slot, State, ordinary_target},
 };
 use std::{
     sync::{
@@ -25,6 +25,9 @@ pub(crate) struct Choice {
     id: u64,
     revision: u64,
     scan: fn() -> Rows,
+    ordinary: bool,
+    windows: bool,
+    all_cards: bool,
     login: bool,
     share: bool,
     selected: Option<usize>,
@@ -40,6 +43,9 @@ impl Choice {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             revision: 0,
             scan,
+            ordinary: false,
+            windows: false,
+            all_cards: false,
             login: false,
             share: false,
             selected: None,
@@ -110,6 +116,24 @@ impl Choice {
         self.rows.as_ref()?.get(self.selected?)
     }
     fn valid(&self, epoch: u64) -> bool {
+        if self.windows || self.all_cards {
+            return self.windows
+                && self.all_cards
+                && !self.ordinary
+                && !self.login
+                && !self.share
+                && self.epoch == epoch
+                && cfg!(all(windows, target_arch = "x86_64"))
+                && ptsr_model::rdp::card::windows_target(&self.profile);
+        }
+        if self.ordinary {
+            return self.epoch == epoch
+                && cfg!(all(windows, target_arch = "x86_64"))
+                && !self.login
+                && !self.share
+                && ordinary_target(&self.profile)
+                && self.selected().is_some();
+        }
         self.profile.protocol == Protocol::Rdp
             && self.profile.gateway.is_none()
             && !self.profile.username.trim().is_empty()
@@ -121,6 +145,19 @@ impl Choice {
     pub(super) fn take(self, epoch: u64) -> Option<(ProfileMeta, RdpOnce)> {
         if !self.valid(epoch) {
             return None;
+        }
+        if self.windows {
+            return Some((
+                self.profile,
+                RdpOnce::WindowsSession {
+                    mode: self.windows,
+                    cards: self.all_cards,
+                },
+            ));
+        }
+        if self.ordinary {
+            let local = self.selected()?.clone();
+            return Some((self.profile, RdpOnce::OrdinaryCertificate(local)));
         }
         let slot = if self.share {
             Some(self.selected()?.clone())
@@ -188,6 +225,88 @@ impl Choice {
             });
         }
     }
+    fn windows_choice(&mut self, ui: &mut Ui, lang: Language) -> bool {
+        let t = |a, b| lang.text(a, b);
+        if !cfg!(all(windows, target_arch = "x86_64"))
+            || !ptsr_model::rdp::card::windows_target(&self.profile)
+        {
+            return false;
+        }
+        if ui
+            .add_enabled(
+                !self.login && !self.share && !self.ordinary,
+                egui::Checkbox::new(
+                    &mut self.windows,
+                    t(
+                        "Обычный вход Windows по смарт-карте",
+                        "Standard Windows smart-card sign-in",
+                    ),
+                ),
+            )
+            .changed()
+        {
+            self.all_cards = false;
+            self.clear();
+        }
+        if !self.windows {
+            return false;
+        }
+        ui.label(t("Окно PTSR с компонентом Windows 11 24H2+. В системном запросе выберите смарт-карту и проверьте имя пользователя. PIN вводите только в Windows.","PTSR window with the Windows 11 24H2+ control. Select your smart card and check the account in the Windows prompt. Only enter the PIN in Windows."));
+        ui.small(t("Windows проверяет сертификат сервера. CredSSP: Windows может выбрать NTLM; окно не ограничено картой. Без Restricted Admin и автоповтора. Профили с закреплённым сертификатом сервера не поддерживаются.","Windows validates the server. CredSSP may negotiate NTLM; the prompt can offer other methods. No Restricted Admin or automatic retry. A saved server pin is not supported."));
+        ui.separator();
+        if ui
+            .checkbox(
+                &mut self.all_cards,
+                t(
+                    "Разрешить этому серверу доступ ко ВСЕМ смарт-картам на время сеанса",
+                    "Allow this server to access ALL smart cards for this session",
+                ),
+            )
+            .changed()
+        {
+            self.revision += 1;
+        }
+        ui.small(t("Это не выбор одного считывателя. Приложения сеанса смогут обращаться и к картам, добавленным позднее. Отзыв закроет сеанс.","This is not a single-reader grant. Session apps may also access cards inserted later. Revoking closes this session."));
+        true
+    }
+    fn local_check(&mut self, ui: &mut Ui, lang: Language) -> bool {
+        let t = |a, b| lang.text(a, b);
+        let local = cfg!(all(windows, target_arch = "x86_64")) && ordinary_target(&self.profile);
+        if ui
+            .add_enabled(
+                local && !self.login && !self.share,
+                egui::Checkbox::new(
+                    &mut self.ordinary,
+                    t(
+                        "Обычный вход по смарт-карте: локальная проверка",
+                        "Standard smart-card sign-in: local check",
+                    ),
+                ),
+            )
+            .changed()
+        {
+            // A scan for login can never become consent to redirect, or vice versa.
+            self.clear();
+        }
+        if self.ordinary {
+            ui.label(t(
+                "Здесь только проверка, без делегирования через CredSSP. Можно проверить наличие TSSSP и выбрать сертификат в Windows. Без подключения, пароля и перенаправления карты.",
+                "Local check only; no CredSSP delegation. You can check for TSSSP and select a certificate in Windows. No connection, password or card forwarding.",
+            ));
+            ui.small(t(
+                "Выберите карту только для этой проверки. Разрешение действует 90 секунд после подтверждения.",
+                "Choose a card for this check only. Consent expires 90 seconds after confirmation.",
+            ));
+            self.readers(ui, lang);
+        } else if !local {
+            ui.small(t(
+                "Для проверки нужны Windows x64, прямой маршрут, полное DNS-имя, пользователь@домен и выбор системного Kerberos в профиле.",
+                "Checking requires Windows x64, direct RDP, FQDN, user@domain and system Kerberos selected in the profile.",
+            ));
+        }
+        self.ordinary
+    }
+
     pub(super) fn ui(
         &mut self,
         ui: &mut Ui,
@@ -200,6 +319,9 @@ impl Choice {
         ui.heading(t("Смарт-карты Windows • RDP", "Windows smart cards • RDP"));
         if !ready || self.epoch != epoch || profile != Some(&self.profile) {
             self.clear();
+            self.ordinary = false;
+            self.windows = false;
+            self.all_cards = false;
             self.login = false;
             self.share = false;
             ui.label(t(
@@ -216,9 +338,12 @@ impl Choice {
                 if let Some(g)=p.rdp_options.rd_gateway && let Some((host,port,_))=g.parts(){ui.label(format!("RD Gateway: {host}:{port} · {}",g.identity()));}
                 ui.separator();
                 ui.label(t("Одна попытка. Без диска, буфера обмена и автоповтора. Профиль не изменится.","One attempt. No drive, clipboard or automatic retry. Profile stays unchanged."));
+                if self.windows_choice(ui,lang) || self.local_check(ui, lang) {
+                    return;
+                }
                 let can_login=self.can_login();
                 if ui.add_enabled(can_login,egui::Checkbox::new(&mut self.login,t("Restricted Admin: сертификат карты Windows","Restricted Admin: Windows card certificate"))).changed(){self.revision+=1;}
-                ui.small(t("Обычный вход по сертификату недоступен. Для Restricted Admin нужны полное DNS-имя, пользователь@домен, системный Kerberos и права администратора сервера.","Standard certificate sign-in is unavailable. Restricted Admin requires FQDN, user@domain, system Kerberos and server administrator rights."));
+                ui.small(t("Для Restricted Admin нужны полное DNS-имя, пользователь@домен, системный Kerberos и права администратора сервера.","Restricted Admin requires FQDN, user@domain, system Kerberos and server administrator rights."));
                 if self.login{ui.label(t("В окне Windows выберите сертификат карты. На пароль не переключаемся.","Select a card certificate in Windows. No password fallback."));}
                 else{ui.label(t("Вход — как в профиле.","Sign-in follows the saved profile."));}
                 ui.separator();
@@ -230,9 +355,10 @@ impl Choice {
                 }
             });
             ui.separator();
+            if self.ordinary && let Some(slot)=self.selected(){ui.label(format!("{}: {}",t("Только локально","Local only"),slot.name()));}
             if self.share && let Some(slot)=self.selected(){ui.label(format!("{}: {}",t("Доступ","Forward"),slot.name()));}
             ui.push_id(("card-confirm",self.confirmation_id()),|ui|{
-                let action=if self.login {t("Разово: Restricted Admin","Connect once: Restricted Admin")} else {t("Подключиться один раз","Connect once")};
+                let action=if self.windows {t("Войти через Windows один раз","Connect via Windows once")} else if self.ordinary {t("Разово проверить и выбрать сертификат","Check once and select certificate")} else if self.login {t("Разово: Restricted Admin","Connect once: Restricted Admin")} else {t("Подключиться один раз","Connect once")};
                 let button=ui.add_enabled(self.valid(epoch),egui::Button::new(action));
                 security_clicked(&button)
             }).inner
@@ -249,6 +375,26 @@ pub(super) fn status(ui: &mut Ui, lang: Language, control: &Control) {
                 "Выбран Restricted Admin с сертификатом Windows.",
                 "Restricted Admin with a Windows certificate selected.",
             ));
+        }
+        SignIn::OrdinaryCertificate if control.redirect() => {
+            if control.state() == State::Requested {
+                ui.label(t(
+                    "Отдельное окно Windows RDP • разрешены все смарт-карты.",
+                    "Windows RDP window • all smart cards allowed.",
+                ));
+                if security_clicked(&ui.button(t(
+                    "Отозвать доступ и отключиться",
+                    "Revoke access and disconnect",
+                ))) {
+                    control.stop();
+                }
+            } else {
+                ui.label(t(
+                    "Разрешение Windows отозвано.",
+                    "Windows permission revoked.",
+                ));
+            }
+            return;
         }
         SignIn::OrdinaryCertificate => {
             ui.label(t(
@@ -349,6 +495,78 @@ mod tests {
             data: None,
         })
     }
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn windows_ordinary_ui_separates_mode_and_all_readers_without_scan() {
+        use crate::app::tests::has_text;
+        for lang in [Language::En, Language::Ru] {
+            let t = |a, b| lang.text(a, b);
+            let (mut app, _events, commands) = fixture();
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            // Apply the fixture's initial snapshot before selecting its profile.
+            let _ = frame_at(&mut app, &ctx, 0.05, vec![], egui::vec2(1100., 800.));
+            let mut p = select(&mut app);
+            p.host = "win.lab.invalid".into();
+            p.rdp_options.rd_gateway = None;
+            p.gateway = None;
+            app.ws.snapshot.profiles[0] = p.clone();
+            app.ws.snapshot.settings.language = lang;
+            let epoch = app.ws.book_epoch;
+            let mut choice =
+                Choice::new(p.clone(), epoch, || panic!("mode selection must not scan"));
+            let mut draw = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = choice.ui(ui, lang, Some(&p), epoch, true);
+                    },
+                )
+            };
+            let out = draw(vec![]);
+            let mode = t(
+                "Обычный вход Windows по смарт-карте",
+                "Standard Windows smart-card sign-in",
+            );
+            draw(vec![press(&out, mode)]);
+            let out = draw(vec![]);
+            let grant = t(
+                "Разрешить этому серверу доступ ко ВСЕМ смарт-картам на время сеанса",
+                "Allow this server to access ALL smart cards for this session",
+            );
+            assert!(has_text(&out, grant));
+            draw(vec![press(&out, grant)]);
+            let _ = draw(vec![]);
+            assert!(choice.valid(epoch) && !choice.valid(epoch + 1));
+            let (target, once) = choice.take(epoch).unwrap();
+            app.ws.confirm_rdp_once(target, once);
+            let Command::ConnectWindowsCard {
+                pane,
+                target,
+                mut grant,
+                ..
+            } = commands.try_recv().unwrap()
+            else {
+                panic!("no card command")
+            };
+            let Content::Desktop(view) = &app.ws.tab(pane).unwrap().content else {
+                panic!()
+            };
+            let control = view.card.as_ref().unwrap();
+            assert!(view.no_drive_or_text && control.redirect() && grant.is_windows_session());
+            assert!(
+                grant.slot().is_none() && !grant.announce() && grant.take_check(&target).is_none()
+            );
+            let permit = grant.take_windows(&target).unwrap();
+            assert!(permit.live());
+            control.stop();
+            assert!(!permit.live());
+            assert!(commands.try_recv().is_err());
+        }
+    }
     fn select(app: &mut PtsrApp) -> ProfileMeta {
         app.ws.snapshot.settings.language = Language::En;
         let p = &mut app.ws.snapshot.profiles[0];
@@ -359,6 +577,180 @@ mod tests {
         let saved = p.clone();
         app.ws.pick(&saved.id);
         saved
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn select_ordinary(app: &mut PtsrApp) -> ProfileMeta {
+        let mut p = select(app);
+        assert!(!ordinary_target(&p));
+        p.rdp_options.nla = Nla::SystemKerberosOnly;
+        app.ws.snapshot.profiles[0] = p.clone();
+        p
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn ordinary_certificate_consent_ru_en_is_local_and_single_use() {
+        use crate::app::tests::has_text;
+        struct LocalOnly;
+        impl ProviderPanel for LocalOnly {
+            fn card_catalog(&self) -> Option<fn() -> Rows> {
+                Some(|| Some(vec![Slot::new("Synthetic local", 9)?]))
+            }
+            fn show(&mut self, _: &mut Ui, _: Language, _: ProviderTarget) -> bool {
+                false
+            }
+            fn end_pass(&mut self) {}
+        }
+        for lang in [Language::En, Language::Ru] {
+            let t = |a, b| lang.text(a, b);
+            let (mut app, _events, commands) = fixture();
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let size = egui::vec2(1100., 800.);
+            let mut time = 0.;
+            let mut step = |app: &mut PtsrApp, events| {
+                time += 0.05;
+                frame_at(app, &ctx, time, events, size)
+            };
+            step(&mut app, vec![]);
+            let saved = select_ordinary(&mut app);
+            app.ws.snapshot.settings.language = lang;
+            app.provider = Some(Box::new(LocalOnly));
+            let menu = |app: &mut PtsrApp, events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.connection_menu(ui, lang),
+                )
+            };
+            let out = menu(&mut app, vec![]);
+            menu(
+                &mut app,
+                vec![press(
+                    &out,
+                    t("RDP: смарт-карты Windows…", "RDP: Windows smart cards…"),
+                )],
+            );
+            for _ in 0..3 {
+                step(&mut app, vec![]);
+            }
+            let out = step(&mut app, vec![]);
+            let toggle = t(
+                "Обычный вход по смарт-карте: локальная проверка",
+                "Standard smart-card sign-in: local check",
+            );
+            step(&mut app, vec![press(&out, toggle)]);
+            let out = step(&mut app, vec![]);
+            assert!(has_text(&out, "TSSSP") && !has_text(&out, "Restricted Admin"));
+            assert!(!has_text(
+                &out,
+                t(
+                    "Разрешить удалённым приложениям",
+                    "Allow remote applications"
+                )
+            ));
+            assert!(
+                matches!(&app.dialog,Some(Dialog::WindowsCard(c)) if c.ordinary && !c.valid(app.ws.book_epoch) && c.pending.is_none())
+            );
+            let scan = t("Найти карты на этом ПК", "Scan this PC for cards");
+            let submit = t(
+                "Разово проверить и выбрать сертификат",
+                "Check once and select certificate",
+            );
+            let mut stale = None;
+            for pass in 0..2 {
+                let out = step(&mut app, vec![]);
+                step(&mut app, vec![press(&out, scan)]);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !matches!(&app.dialog, Some(Dialog::WindowsCard(c)) if c.rows.is_some()) {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                    step(&mut app, vec![]);
+                }
+                let out = step(&mut app, vec![]);
+                step(&mut app, vec![press(&out, "Synthetic local")]);
+                let out = step(&mut app, vec![]);
+                let confirm = press(&out, submit);
+                assert!(commands.try_recv().is_err());
+                if pass == 0 {
+                    stale = Some(confirm);
+                    step(&mut app, vec![press(&out, toggle)]);
+                    assert!(
+                        matches!(&app.dialog,Some(Dialog::WindowsCard(c)) if !c.ordinary && c.rows.is_none() && !c.share && !c.login)
+                    );
+                    let out = step(&mut app, vec![]);
+                    step(&mut app, vec![press(&out, toggle)]);
+                } else {
+                    step(&mut app, vec![stale.take().unwrap()]);
+                    assert!(commands.try_recv().is_err());
+                    step(&mut app, vec![confirm]);
+                }
+            }
+            let Command::ConnectWindowsCard {
+                pane,
+                target,
+                mut grant,
+                ..
+            } = commands.try_recv().unwrap()
+            else {
+                panic!("expected a dedicated smart-card command");
+            };
+            assert!(target == saved && app.ws.profile() == Some(&saved));
+            let Content::Desktop(view) = &app.ws.tab(pane).unwrap().content else {
+                panic!()
+            };
+            let control = view.card.as_ref().unwrap();
+            assert!(view.no_drive_or_text && !control.redirect() && !grant.announce());
+            assert!(grant.sign_in() == SignIn::OrdinaryCertificate && grant.slot().is_none());
+            let check = grant.take_check(&target).unwrap();
+            assert!(
+                check.live() && Some(check.insertion()) == Slot::new("Synthetic local", 9).as_ref()
+            );
+            assert_eq!(
+                check.destination(),
+                (saved.host.as_str(), saved.port, saved.username.as_str())
+            );
+            assert!(grant.take_check(&target).is_none());
+            app.ws.cancel_rdp_login(pane);
+            assert!(!check.live());
+            app.ws.reconnect_rdp(pane);
+            assert!(
+                commands
+                    .try_iter()
+                    .all(|c| matches!(c, Command::Close(_) | Command::SaveLayout(_)))
+            );
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn ordinary_certificate_rejects_conflicting_intent_epoch_and_queued_target_change() {
+        let (mut app, _events, commands) = fixture();
+        let ctx = Context::default();
+        frame_at(&mut app, &ctx, 0., vec![], egui::vec2(800., 500.));
+        let mut p = select_ordinary(&mut app);
+        let local = Slot::new("A", 1).unwrap();
+        let mut choice = Choice::new(p.clone(), 42, || panic!("unexpected scan"));
+        choice.ordinary = true;
+        choice.rows = Some(vec![local.clone()]);
+        choice.selected = Some(0);
+        assert!(choice.valid(42) && !choice.valid(43));
+        choice.login = true;
+        assert!(!choice.valid(42));
+        choice.login = false;
+        choice.share = true;
+        assert!(choice.take(42).is_none());
+        app.ws
+            .confirm_rdp_once(p.clone(), RdpOnce::OrdinaryCertificate(local));
+        let Command::ConnectWindowsCard { mut grant, .. } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        p.username = "changed@fixture.invalid".into();
+        assert!(grant.take_check(&p).is_none() && grant.state() == State::Denied);
+        assert!(grant.take_check(app.ws.profile().unwrap()).is_none());
     }
     #[test]
     fn d7_reader_consent_via_menu_is_single_session_and_never_implicit() {

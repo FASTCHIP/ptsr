@@ -409,6 +409,9 @@ fn reconnect_resize(scenario: Scenario) {
     );
     assert_eq!(screens.len(), 2, "one screen per connection");
     let live = screens.last().expect("live screen").clone();
+    assert!(!live.same_session(&screens[0]));
+    let generation = live.generation();
+    let mechanism = live.nla_package().expect("second login is active");
     let resize = |width, height| {
         tx.send(Command::RdpResize {
             pane: PANE,
@@ -540,18 +543,31 @@ fn reconnect_resize(scenario: Scenario) {
     }
 
     // A reallocated buffer or a partially repainted desktop is not success.
+    let mut reactivated = false;
     let mut new_size_frames = 0u32;
     let mut uniform = false;
     let deadline = Instant::now() + Duration::from_secs(if client_request { 10 } else { 30 });
-    while Instant::now() < deadline && !(new_size_frames >= 2 && uniform) {
+    while Instant::now() < deadline && !(reactivated && new_size_frames >= 2 && uniform) {
         for event in rx.try_iter() {
             match event {
                 Event::State {
                     pane: PANE,
                     stage: Stage::Failed | Stage::Closed | Stage::Connected,
                     ..
+                } => panic!("lost second session"),
+                // Reactivation republishes the same surface with a fresh input
+                // generation. A different surface would mean another login.
+                Event::RdpScreen { pane: PANE, screen } => {
+                    assert!(!reactivated, "unexpected second reactivation");
+                    assert!(screen.same_session(&live), "unexpected replacement session");
+                    assert_eq!(screen.generation(), generation.wrapping_add(1));
+                    assert!(screen.nla_package() == Some(mechanism));
+                    assert_eq!(
+                        screen.layout().expect("confirmed layout").size(),
+                        (640, 480)
+                    );
+                    reactivated = true;
                 }
-                | Event::RdpScreen { pane: PANE, .. } => panic!("lost second session"),
                 _ => {}
             }
         }
@@ -569,6 +585,11 @@ fn reconnect_resize(scenario: Scenario) {
         }
     }
     eprintln!("QA_CLIENT 640x480 frames={new_size_frames} full_repaint={uniform}");
+    assert!(reactivated, "missing reactivation of the second session");
+    assert!(
+        !live.activation_expired(),
+        "second session closed during repaint"
+    );
     assert!(
         uniform,
         "the reconnected session never took the new size the server sent"

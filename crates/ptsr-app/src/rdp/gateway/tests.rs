@@ -967,6 +967,50 @@ fn synthetic_target() -> ProfileMeta {
     }
 }
 
+#[test]
+fn a2_factory_requires_both_explicit_policies_and_distinct_prompts() {
+    let mut profile = synthetic_target();
+    profile.username = "desk@LAB.INVALID".into();
+    profile.rdp_options.nla = Nla::SystemKerberosOnly;
+    let mut gw = route("edge.invalid:8443", "ac");
+    assert!(gw.set_identity("entry@LAB.INVALID"));
+    assert_eq!(strict_pair(&profile, gw, true), Err(Fault::KerberosPolicy));
+    assert_eq!(strict_pair(&profile, gw, false), Ok(false));
+    gw.set_system_http(true);
+    profile.rdp_options.rd_gateway = Some(gw);
+    let saved = serde_json::to_vec(&profile.rdp_options).unwrap();
+    let decoded: ptsr_model::rdp::Options = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(decoded, profile.rdp_options);
+    assert_eq!(
+        ironrdp_mstsgu::GwClient::system_kerberos_available(),
+        cfg!(target_os = "linux")
+    );
+    assert_eq!(strict_pair(&profile, gw, true), Ok(true));
+    assert_eq!(strict_pair(&profile, gw, false), Err(Fault::KerberosPolicy));
+    for lang in [Language::En, Language::Ru] {
+        let (lane, _stop, _events) = fixture(lang);
+        let choice = for_profile(&lane, &profile, None);
+        assert_eq!(choice.is_ok(), cfg!(target_os = "linux"));
+        if let Ok(provider) = choice {
+            assert!(provider.needs_input());
+        }
+        let label = gateway_password_label(&lane, &gw, "edge.invalid", 8443);
+        assert!(label.contains("entry@LAB.INVALID") && !label.contains("desk@"));
+        assert!(
+            label.contains("KDC")
+                && label.contains("TLS")
+                && label.contains("OUT")
+                && label.contains("IN")
+        );
+        assert!(label.contains(lang.text("отдельно", "separately")));
+    }
+    profile.host = "127.0.0.1".into();
+    assert_eq!(strict_pair(&profile, gw, true), Err(Fault::KerberosPolicy));
+    profile.host = "node.invalid".into();
+    profile.rdp_options.nla = Nla::default();
+    assert_eq!(strict_pair(&profile, gw, true), Err(Fault::KerberosPolicy));
+}
+
 fn client(
     lane: Lane,
     mut store: FakeStore,

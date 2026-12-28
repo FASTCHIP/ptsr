@@ -9,7 +9,44 @@ use ptsr_model::rdp::gateway::Gateway;
 mod mstsgu;
 mod progress;
 mod tunnel;
-pub(super) use mstsgu::for_attempt;
+pub(super) fn for_profile(
+    lane: &Lane,
+    profile: &ProfileMeta,
+    gate: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Arc<dyn Backend>> {
+    if let Some(route) = profile.rdp_options.rd_gateway {
+        let strict = strict_pair(profile, route, cfg!(target_os = "linux"))
+            .map_err(|fault| fault.into_error(lane))?;
+        if strict {
+            if !ironrdp_mstsgu::GwClient::system_kerberos_available() {
+                return Err(Fault::KerberosPolicy.into_error(lane));
+            }
+            return Ok(mstsgu::system_http(profile, route, lane.stop.clone(), gate));
+        }
+    }
+    Ok(mstsgu::for_attempt(gate))
+}
+
+fn strict_pair(profile: &ProfileMeta, route: Gateway, linux: bool) -> Result<bool, Fault> {
+    let system = profile.rdp_options.nla == Nla::SystemKerberosOnly;
+    if !(route.system_http() || linux && system) {
+        return Ok(false);
+    }
+    if !linux
+        || !system
+        || !route.system_http()
+        || !route.is_complete()
+        || !profile
+            .rdp_options
+            .nla
+            .valid_for(&profile.host, &profile.username)
+        || profile.port == 0
+        || !ptsr_rdp::session::system_kerberos_available()
+    {
+        return Err(Fault::KerberosPolicy);
+    }
+    Ok(true)
+}
 #[cfg(test)]
 pub(super) use mstsgu::installed;
 
@@ -64,6 +101,8 @@ pub(super) enum Fault {
     TransportUnavailable(&'static str),
     AuthRefused,
     LoginMode,
+    KerberosPolicy,
+    KerberosUnconfirmed,
     ClientValidationConfig,
     UnsupportedFeature,
     GatewayTrust,
@@ -100,6 +139,8 @@ impl std::fmt::Display for Fault {
             Self::TransportUnavailable(_) => "RD Gateway transport API unavailable",
             Self::AuthRefused => "RD Gateway authorization refused",
             Self::LoginMode => "RD Gateway separate sign-in required",
+            Self::KerberosPolicy => "RD Gateway Kerberos policy required",
+            Self::KerberosUnconfirmed => "RD Gateway Kerberos not confirmed",
             Self::ClientValidationConfig => "Invalid RD Gateway client validation configuration",
             Self::UnsupportedFeature => "Unsupported RD Gateway library feature",
             Self::GatewayTrust => "RD Gateway identity rejected",
@@ -332,10 +373,7 @@ pub(super) async fn establish<T: Send + 'static>(
                 Event::GatewayPassword {
                     pane: lane.id,
                     request,
-                    label: format!(
-                        "RD Gateway {gateway_host}:{gateway_port} — {}",
-                        route.identity()
-                    ),
+                    label: gateway_password_label(lane, &route, &gateway_host, gateway_port),
                 },
             )
             .await
@@ -429,6 +467,17 @@ pub(super) async fn establish<T: Send + 'static>(
     )?;
     active(lane)?;
     Ok((stop, candidate, certificate.fingerprint))
+}
+
+fn gateway_password_label(lane: &Lane, route: &Gateway, host: &str, port: u16) -> String {
+    let mut label = format!("RD Gateway {host}:{port} — {}", route.identity());
+    if route.system_http() {
+        label.push_str(lane.lang.text(
+            "\nТолько для этого входа на шлюз: системный KDC, Kerberos (HTTP OUT и IN) с привязкой к TLS. Без NTLM. Пароль цели вводится отдельно.",
+            "\nFor this gateway login only: system KDC, Kerberos (HTTP OUT and IN) bound to TLS. No NTLM. The target password is entered separately.",
+        ));
+    }
+    label
 }
 
 /// Even after a live session, route consent covers one attempt only.

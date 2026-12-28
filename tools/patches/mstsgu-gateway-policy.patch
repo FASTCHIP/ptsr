@@ -1,14 +1,21 @@
 diff --git a/src/gateway_policy.rs b/src/gateway_policy.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d2e29e65c0ea9b8b14392b92352e70a0ff6a4d9a
+index 0000000000000000000000000000000000000000..dfdfc669ed8b551702a982d5cebcd1e5f5988bac
 --- /dev/null
 +++ b/src/gateway_policy.rs
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,190 @@
 +//! Strict one-attempt gateway transport. No failure-only validation callback.
 +use core::net::SocketAddr;
 +
 +use super::packet_io::{self, GatewayEndpoint};
 +use super::{CertificateValidation, Error, GwClient, GwConnectTarget, GwConsentCallback, GwErrorKind};
++
++fn system_initiator() -> Result<sspi::credssp::system_gss::Acquire, Error> {
++    #[cfg(target_os = "linux")]
++    { Ok(sspi::credssp::system_gss::acquire) }
++    #[cfg(not(target_os = "linux"))]
++    { Err(Error::new("MIT GSSAPI", GwErrorKind::UnsupportedFeature)) }
++}
 +
 +fn rejected() -> Error {
 +    Error::new("gateway trust", GwErrorKind::GatewayIdentity)
@@ -90,6 +97,12 @@ index 0000000000000000000000000000000000000000..d2e29e65c0ea9b8b14392b92352e70a0
 +}
 +
 +impl GwClient {
++    /// Ask the very same factory used by the pinned client. No login, GSS
++    /// acquisition, certificate or KDC lookup happens during this preflight.
++    pub fn system_kerberos_available() -> bool {
++        system_initiator().is_ok()
++    }
++
 +    /// Strict TLS and leaf check only. No target or sign-in data is supplied here.
 +    pub async fn prepare_pinned(endpoint: &str, policy: GwPinPolicy) -> Result<GwVerifiedGateway, Error> {
 +        let gateway = packet_io::parse_gateway_endpoint(endpoint)?;
@@ -113,6 +126,25 @@ index 0000000000000000000000000000000000000000..d2e29e65c0ea9b8b14392b92352e70a0
 +        server_port: u16,
 +        consent: &mut GwConsentCallback<'_>,
 +    ) -> Result<(GwClient, SocketAddr, GwSignIn), Error> {
++        Self::connect_pair(verified, target, client_name, server_port, consent, None).await
++    }
++
++    /// Strict system Kerberos is selected explicitly, never by parsing a UPN.
++    /// No password is installed on the target used by general/extended auth.
++    pub async fn connect_pinned_kerberos(
++        verified: GwVerifiedGateway, target: GwConnectTarget, server_port: u16,
++        password: &str, active: impl Fn() -> bool + Send + Sync + 'static,
++        consent: &mut GwConsentCallback<'_>,
++    ) -> Result<(GwClient, SocketAddr, GwSignIn), Error> {
++        let pair = packet_io::kerberos::Pair::new(&verified.gateway.host, &target, password,
++            std::sync::Arc::new(active), system_initiator()?)?;
++        Self::connect_pair(verified, target, "PTSR", server_port, consent, Some(pair)).await
++    }
++
++    async fn connect_pair(
++        verified: GwVerifiedGateway, target: GwConnectTarget, client_name: &str,
++        server_port: u16, consent: &mut GwConsentCallback<'_>, mut pair: Option<packet_io::kerberos::Pair>,
++    ) -> Result<(GwClient, SocketAddr, GwSignIn), Error> {
 +        if verified.endpoint != target.gw_endpoint || server_port == 0 || target.server.is_empty() {
 +            return Err(Error::new("gateway route", GwErrorKind::InvalidGwTarget));
 +        }
@@ -122,18 +154,36 @@ index 0000000000000000000000000000000000000000..d2e29e65c0ea9b8b14392b92352e70a0
 +            &verified.gateway.host,
 +            &target,
 +            false, // Paired RDG HTTP, independently verified TLS on both legs.
++            pair.as_mut(),
 +            || async { verified.policy.open_leg(&verified.gateway).await.map(|leg| leg.0) },
 +        )
 +        .await?;
-+        let client =
-+            Self::connect_ws_with_reauth(target, client_name, server_port, transport, None, Some(consent)).await?;
-+        // HTTP success is gated in authenticated_rdg_request on each leg.
-+        // Extended SSPI produces a client only after handshake and tunnel auth.
-+        let proof = match client.session_authentication() {
-+            super::GwSessionAuthentication::Http => GwSignIn::Http,
-+            super::GwSessionAuthentication::NtlmSspi => GwSignIn::Extended,
-+        };
++        let (client, proof) = Self::finish_pair(target, client_name, server_port, transport, pair, Some(consent)).await?;
 +        Ok((client, local, proof))
++    }
++
++    pub(crate) async fn finish_pair(
++        target: GwConnectTarget, client_name: &str, server_port: u16,
++        transport: packet_io::GatewayTransport, mut pair: Option<packet_io::kerberos::Pair>,
++        consent: Option<&mut GwConsentCallback<'_>>,
++    ) -> Result<(Self, GwSignIn), Error> {
++        // Keep both contexts (not the password) until the last handoff. A
++        // successful HTTP exchange may have expired while establishing TSGU.
++        if let Some(pair) = &mut pair {
++            pair.confirm_http(transport.session_authentication).await?;
++        }
++        let client = Self::connect_ws_with_reauth(target, client_name, server_port, transport, None, consent).await?;
++        let proof = if let Some(pair) = &mut pair {
++            pair.confirm_http(client.session_authentication()).await?;
++            GwSignIn::KerberosPair
++        } else {
++            // Existing HTTP or extended sign-in is never proof of GSS.
++            match client.session_authentication() {
++                super::GwSessionAuthentication::Http => GwSignIn::Http,
++                super::GwSessionAuthentication::NtlmSspi => GwSignIn::Extended,
++            }
++        };
++        Ok((client, proof))
 +    }
 +}
 +
@@ -141,9 +191,11 @@ index 0000000000000000000000000000000000000000..d2e29e65c0ea9b8b14392b92352e70a0
 +pub enum GwSignIn {
 +    Http,
 +    Extended,
++    /// Two separately confirmed, still-live GSS initiators on pinned TLS.
++    KerberosPair,
 +}
 diff --git a/src/http_auth.rs b/src/http_auth.rs
-index 3a68ea7e72c879f22f5c8d6126b2f370e1255327..32a3923da42697000013abdecf9c5d8033fb6ad3 100644
+index 3a68ea7e72c879f22f5c8d6126b2f370e1255327..d82c301771f9036e1fedc75a1d84a5b903ad0055 100644
 --- a/src/http_auth.rs
 +++ b/src/http_auth.rs
 @@ -29,6 +29,8 @@ pub enum AuthStep {
@@ -193,6 +245,15 @@ index 3a68ea7e72c879f22f5c8d6126b2f370e1255327..32a3923da42697000013abdecf9c5d80
              AuthBackend::Ntlm {
                  ntlm,
                  credentials_handle,
+@@ -541,7 +566,7 @@ fn default_context_flags() -> ClientRequestFlags {
+         | ClientRequestFlags::MUTUAL_AUTH
+ }
+ 
+-fn iter_auth_challenges<'a, I>(values: I) -> impl Iterator<Item = &'a str>
++pub(crate) fn iter_auth_challenges<'a, I>(values: I) -> impl Iterator<Item = &'a str>
+ where
+     I: IntoIterator<Item = &'a str>,
+ {
 diff --git a/src/lib.rs b/src/lib.rs
 index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..f49a496a5a7b5bef2ce9f33974887223cf13e320 100644
 --- a/src/lib.rs
@@ -457,33 +518,41 @@ index 04a7e7244658a756a0bc83c9f1ce38f4e5b4dce5..f49a496a5a7b5bef2ce9f33974887223
      }
  }
 diff --git a/src/packet_io.rs b/src/packet_io.rs
-index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747cb50694f 100644
+index 8205c24bf68bb8548df373b3ea9b2e7940019d14..42499acf70ef1392812c34d39f7bd5a66541cc28 100644
 --- a/src/packet_io.rs
 +++ b/src/packet_io.rs
-@@ -135,12 +135,32 @@ impl AsyncWrite for BufferedGatewayStream {
+@@ -1,5 +1,7 @@
+ //! Packet I/O over the MS-TSGU HTTPS WebSocket or dual HTTP transport.
+ 
++pub(crate) mod kerberos;
++
+ use core::convert::Infallible;
+ use core::fmt;
+ use core::net::IpAddr;
+@@ -135,12 +137,32 @@ impl AsyncWrite for BufferedGatewayStream {
      }
  }
  
 +pub(crate) struct HttpLeg {
 +    stream: GatewayStream,
-+    #[cfg(windows)]
 +    leaf: Option<Vec<u8>>,
++    tls: Option<std::sync::Arc<()>>,
 +}
 +
 +impl HttpLeg {
 +    fn standard(stream: GatewayStream) -> Self {
-+        Self { stream, #[cfg(windows)] leaf: None }
++        Self { stream, leaf: None, tls: None }
 +    }
 +
 +    #[cfg(feature = "rustls")]
-+    pub(crate) fn pinned(stream: GatewayStream, _leaf: Vec<u8>) -> Self {
-+        Self { stream, #[cfg(windows)] leaf: Some(_leaf) }
++    pub(crate) fn pinned(stream: GatewayStream, leaf: Vec<u8>) -> Self {
++        Self { stream, leaf: Some(leaf), tls: Some(std::sync::Arc::new(())) }
 +    }
 +}
 +
  struct RdgRequestContext<'a> {
-+    #[cfg(windows)]
 +    leaf: Option<Vec<u8>>,
++    tls: Option<std::sync::Arc<()>>,
      method: &'a str,
      gw_host: &'a str,
      connection_id: &'a str,
@@ -493,7 +562,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
  }
  
  /// Session cookies returned by an RD Gateway or its load balancer.
-@@ -262,7 +282,28 @@ impl PacketIo {
+@@ -262,7 +284,28 @@ impl PacketIo {
                  }
                  Ok(Some(msg.into_data()))
              }
@@ -523,16 +592,16 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
          }
      }
  
-@@ -312,7 +353,7 @@ pub(crate) async fn open_gateway_transport(
+@@ -312,7 +355,7 @@ pub(crate) async fn open_gateway_transport(
          port: gateway.port,
          endpoint: gateway.endpoint,
      };
 -    open_transport_with_out_stream(stream, client_addr, &gw_host, target, move || async move {
-+    open_transport_with_out_stream(HttpLeg::standard(stream), client_addr, &gw_host, target, true, move || async move {
++    open_transport_with_out_stream(HttpLeg::standard(stream), client_addr, &gw_host, target, true, None, move || async move {
          let (stream, _) = open_gateway_tcp(&in_gateway, proxy.as_ref()).await?;
          upgrade_gateway_tls(
              stream,
-@@ -321,7 +362,7 @@ pub(crate) async fn open_gateway_transport(
+@@ -321,7 +364,7 @@ pub(crate) async fn open_gateway_transport(
              certificate_validation,
              certificate_validation_callback,
          )
@@ -541,7 +610,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
      })
      .await
  }
-@@ -862,20 +903,21 @@ fn select_gateway_tls_upgrade(
+@@ -862,20 +905,22 @@ fn select_gateway_tls_upgrade(
      }
  }
  
@@ -553,6 +622,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
      gw_host: &str,
      target: &GwConnectTarget,
 +    websocket_upgrade: bool,
++    mut pair: Option<&mut kerberos::Pair>,
      open_in_stream: F,
  ) -> Result<(GatewayTransport, core::net::SocketAddr), Error>
  where
@@ -567,7 +637,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
      let (mut out_sender, out_conn) = hyper::client::conn::http1::handshake(out_io)
          .await
          .map_err(|e| custom_err!("http/1 out handshake", e))?;
-@@ -886,8 +928,8 @@ where
+@@ -886,8 +931,8 @@ where
              result = &mut out_conn => {
                  match result {
                      Ok(parts) => Some(parts),
@@ -578,11 +648,11 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
                          None
                      }
                  }
-@@ -898,23 +940,27 @@ where
+@@ -898,23 +943,27 @@ where
  
      let mut cookies = GatewayCookies::default();
      let context = RdgRequestContext {
-+        #[cfg(windows)]
++        tls: out_stream.tls,
 +        leaf: out_stream.leaf,
          method: "RDG_OUT_DATA",
          gw_host,
@@ -592,7 +662,8 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
 +        websocket_upgrade,
 +        require_system: cfg!(windows) && !websocket_upgrade && target.gw_user.contains('@'),
      };
-     let authenticated = authenticated_rdg_request(&mut out_sender, &context, &spn, &mut cookies, None).await?;
+-    let authenticated = authenticated_rdg_request(&mut out_sender, &context, &spn, &mut cookies, None).await?;
++    let authenticated = authenticated_rdg_request(&mut out_sender, &context, &spn, &mut cookies, None, pair.as_deref_mut()).await?;
      let session_authentication = authenticated.session_authentication;
      let response = authenticated.response;
  
@@ -609,7 +680,16 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
              let (sink, stream) = stream.split();
              Ok((
                  GatewayTransport {
-@@ -933,6 +979,7 @@ where
+@@ -927,12 +976,16 @@ where
+         http::StatusCode::OK => {
+             let mut out_body = response.into_body();
+             let out_buf = skip_out_seed(&mut out_body).await?;
++            if let Some(pair) = &pair {
++                pair.check(1, &connection_id).await?;
++            }
+             drop(out_sender);
+             let out_conn = tokio::spawn(async move {
+                 let _ = out_conn_jh.await;
              });
              let io = open_in_channel(
                  open_in_stream().await?,
@@ -617,7 +697,20 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
                  gw_host,
                  target,
                  &connection_id,
-@@ -953,17 +1000,15 @@ where
+@@ -943,8 +996,12 @@ where
+                 out_stop_tx,
+                 out_conn,
+                 session_authentication,
++                pair.as_deref_mut(),
+             )
+             .await?;
++            if let Some(pair) = &pair {
++                pair.check(2, &connection_id).await?;
++            }
+             Ok((
+                 GatewayTransport {
+                     io,
+@@ -953,17 +1010,15 @@ where
                  client_addr,
              ))
          }
@@ -639,7 +732,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
  ) -> Result<GatewayTransport, Error> {
      let target = GwConnectTarget {
          gw_endpoint: "gateway.test:443".to_owned(),
-@@ -976,13 +1021,13 @@ pub(crate) async fn open_test_transport(
+@@ -976,13 +1031,14 @@ pub(crate) async fn open_test_transport(
          .parse()
          .map_err(|e| custom_err!("parse test client address", e))?;
      open_transport_with_out_stream(
@@ -649,6 +742,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
          "gateway.test",
          &target,
 +        websocket_upgrade,
++        None,
          move || async move {
 -            let stream: GatewayStream = Box::new(in_stream);
 -            Ok(stream)
@@ -656,7 +750,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
          },
      )
      .await
-@@ -994,7 +1039,8 @@ pub(crate) async fn open_test_transport(
+@@ -994,7 +1050,8 @@ pub(crate) async fn open_test_transport(
      reason = "carries both established dual HTTP channel states"
  )]
  async fn open_in_channel(
@@ -666,9 +760,11 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
      gw_host: &str,
      target: &GwConnectTarget,
      connection_id: &str,
-@@ -1006,47 +1052,45 @@ async fn open_in_channel(
+@@ -1005,48 +1062,54 @@ async fn open_in_channel(
+     out_stop_tx: oneshot::Sender<()>,
      out_conn: tokio::task::JoinHandle<()>,
      session_authentication: GwSessionAuthentication,
++    mut pair: Option<&mut kerberos::Pair>,
  ) -> Result<PacketIo, Error> {
 -    let in_io = hyper_util::rt::tokio::TokioIo::new(in_stream);
 +    let in_io = hyper_util::rt::tokio::TokioIo::new(in_stream.stream);
@@ -684,7 +780,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
      });
  
      let context = RdgRequestContext {
-+        #[cfg(windows)]
++        tls: in_stream.tls,
 +        leaf: in_stream.leaf,
          method: "RDG_IN_DATA",
          gw_host,
@@ -694,7 +790,8 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
 +        require_system,
      };
      let authenticated =
-         authenticated_rdg_request(&mut in_sender, &context, spn, cookies, Some(session_authentication)).await?;
+-        authenticated_rdg_request(&mut in_sender, &context, spn, cookies, Some(session_authentication)).await?;
++        authenticated_rdg_request(&mut in_sender, &context, spn, cookies, Some(session_authentication), pair.as_deref_mut()).await?;
      let response = authenticated.response;
 -    if response.status() != http::StatusCode::OK {
 -        let status = response.status();
@@ -702,12 +799,19 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
 -        return Err(Error::new("rdg in data", GwErrorKind::HttpStatus(status.as_u16())));
 -    }
      drain_response_body(response.into_body(), "drain rdg in authentication body").await?;
++    let live = if let Some(pair) = pair {
++        pair.check(2, connection_id).await?;
++        Some(pair.guard())
++    } else { None };
  
      let (in_tx, in_body) = BodyChannel::<Bytes>::new(16);
      let write_req = build_rdg_request(&context, None, false, cookies, in_body.boxed(), true)?;
  
      let in_response = tokio::spawn(async move {
 +        in_sender.ready().await.map_err(|e| custom_err!("INREADY", e))?;
++        if live.is_some_and(|active| !active()) {
++            return Err(Error::new("system gateway Kerberos", GwErrorKind::SignInUnconfirmed));
++        }
          let response = in_sender
              .send_request(write_req)
              .await
@@ -722,7 +826,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
      });
  
      Ok(PacketIo::DualHttp {
-@@ -1060,6 +1104,16 @@ async fn open_in_channel(
+@@ -1060,13 +1123,27 @@ async fn open_in_channel(
      })
  }
  
@@ -739,7 +843,18 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
  async fn authenticated_rdg_request(
      sender: &mut hyper::client::conn::http1::SendRequest<RdgBody>,
      context: &RdgRequestContext<'_>,
-@@ -1083,42 +1137,89 @@ async fn authenticated_rdg_request(
+     spn: &str,
+     cookies: &mut GatewayCookies,
+     requested_session_authentication: Option<GwSessionAuthentication>,
++    pair: Option<&mut kerberos::Pair>,
+ ) -> Result<AuthenticatedRdgResponse, Error> {
++    if let Some(pair) = pair {
++        return pair.authenticate(sender, context, spn, cookies, requested_session_authentication).await;
++    }
+     let mut http_auth: Option<GatewayHttpAuth> = None;
+     let mut session_authentication = requested_session_authentication.unwrap_or_default();
+     let mut authorization =
+@@ -1083,42 +1160,89 @@ async fn authenticated_rdg_request(
              empty_rdg_body(),
              false,
          )?;
@@ -849,7 +964,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
          }
  
          let challenges: Vec<String> = www_authenticate_values(response.headers())
-@@ -1131,7 +1232,8 @@ async fn authenticated_rdg_request(
+@@ -1131,7 +1255,8 @@ async fn authenticated_rdg_request(
          let pass = context.target.gw_pass.clone();
          let smart_card = context.target.smart_card.clone();
          let target_name = spn.to_owned();
@@ -859,7 +974,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
              && http_auth.is_none()
              && smart_card.is_none()
              && challenges
-@@ -1150,8 +1252,15 @@ async fn authenticated_rdg_request(
+@@ -1150,8 +1275,15 @@ async fn authenticated_rdg_request(
              http_auth = Some(auth);
              step
          } else {
@@ -875,7 +990,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
                  GatewayHttpAuth::from_challenges(&user, &pass, smart_card.as_deref(), Some(target_name), &refs)
              })
              .await?;
-@@ -1196,6 +1305,7 @@ fn build_rdg_request(
+@@ -1196,6 +1328,7 @@ fn build_rdg_request(
          .uri("/remoteDesktopGateway/")
          .header(hyper::header::HOST, context.gw_host)
          .header("Rdg-Connection-Id", context.connection_id)
@@ -883,7 +998,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
          .header(hyper::header::ACCEPT, "*/*")
          .header(hyper::header::CACHE_CONTROL, "no-cache")
          .header(hyper::header::PRAGMA, "no-cache");
-@@ -1208,6 +1318,11 @@ fn build_rdg_request(
+@@ -1208,6 +1341,11 @@ fn build_rdg_request(
              .header(hyper::header::UPGRADE, "websocket")
              .header(hyper::header::SEC_WEBSOCKET_VERSION, "13")
              .header(hyper::header::SEC_WEBSOCKET_KEY, generate_key());
@@ -895,7 +1010,7 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
      }
      if use_basic {
          request = request.header(
-@@ -1275,7 +1390,8 @@ async fn skip_out_seed(body: &mut Incoming) -> Result<Vec<u8>, Error> {
+@@ -1275,7 +1413,8 @@ async fn skip_out_seed(body: &mut Incoming) -> Result<Vec<u8>, Error> {
      let mut skipped = 0usize;
      while skipped < OUT_SEED_SIZE {
          let Some(frame) = body.frame().await else {
@@ -905,11 +1020,301 @@ index 8205c24bf68bb8548df373b3ea9b2e7940019d14..6285b704fe59260e5238f3f53f612747
          };
          let frame = frame.map_err(|e| custom_err!("read rdg out seed", e))?;
          let Ok(data) = frame.into_data() else {
+diff --git a/src/packet_io/kerberos.rs b/src/packet_io/kerberos.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5020bf9b88f3aa653b797da3f6a679d678fb88b
+--- /dev/null
++++ b/src/packet_io/kerberos.rs
+@@ -0,0 +1,275 @@
++//! Pinned RDG HTTP only. The OUT and IN exchanges share a connection ID, not
++//! TLS identities, GSS handles, tokens, or evidence. Never enter general HTTP
++//! authentication (including Basic, NTLM, extended SSPI and WebSocket retry).
++use super::{
++    AuthenticatedRdgResponse, Error, GatewayCookies, GwErrorKind, GwSessionAuthentication, RdgBody,
++    RdgRequestContext, build_rdg_request, drain_response_body, empty_rdg_body,
++};
++use crate::http_auth::{iter_auth_challenges, run_http_auth, split_auth_challenge};
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++use sspi::SecurityStatus;
++use sspi::credssp::system_gss::{Acquire, Session, Zeroizing};
++use std::sync::Arc;
++
++fn rejected() -> Error {
++    Error::new("system gateway Kerberos", GwErrorKind::SignInUnconfirmed)
++}
++
++pub(crate) type Live = Arc<dyn Fn() -> bool + Send + Sync>;
++
++fn ensure(live: &Live) -> Result<(), Error> {
++    if !(live)() {
++        return Err(rejected());
++    }
++    Ok(())
++}
++
++struct Confirmed {
++    tls: Arc<()>,
++    session: Session,
++}
++
++pub(crate) struct Pair {
++    spn: String,
++    user: String,
++    password: Option<Arc<Zeroizing<String>>>,
++    live: Live,
++    id: Option<String>,
++    legs: Vec<Arc<Confirmed>>,
++    acquire: Acquire,
++}
++
++impl Pair {
++    #[cfg(feature = "rustls")]
++    pub(crate) fn new(
++        host: &str,
++        target: &super::GwConnectTarget,
++        password: &str,
++        live: Live,
++        acquire: Acquire,
++    ) -> Result<Self, Error> {
++        ensure(&live)?;
++        if target.smart_card.is_some()
++            || !target.gw_pass.is_empty()
++            || target.gw_user.is_empty()
++            || password.is_empty()
++            || password.contains('\0')
++            || password.len() > 64 * 1024
++        {
++            return Err(rejected());
++        }
++        Ok(Self {
++            spn: format!("HTTP/{host}"),
++            user: target.gw_user.clone(),
++            password: Some(Arc::new(Zeroizing::new(password.to_owned()))),
++            live,
++            id: None,
++            legs: Vec::new(),
++            acquire,
++        })
++    }
++
++    #[cfg(feature = "rustls")]
++    pub(crate) async fn confirm_http(
++        &mut self,
++        auth: GwSessionAuthentication,
++    ) -> Result<(), Error> {
++        self.password = None;
++        if auth != GwSessionAuthentication::Http {
++            return Err(rejected());
++        }
++        self.check(2, self.id.as_deref().ok_or_else(rejected)?)
++            .await
++    }
++
++    pub(super) async fn check(&self, count: usize, id: &str) -> Result<(), Error> {
++        if self.legs.len() != count || self.id.as_deref() != Some(id) {
++            return Err(rejected());
++        }
++        ensure(&self.live)?;
++        let legs = self.legs.clone();
++        let live = self.live.clone();
++        run_http_auth(move || {
++            for leg in legs {
++                ensure(&live)?;
++                leg.session.confirm(&leg.tls).map_err(|_| rejected())?;
++            }
++            ensure(&live)
++        })
++        .await?;
++        ensure(&self.live)
++    }
++
++    pub(super) fn guard(&self) -> Live {
++        self.live.clone()
++    }
++
++    pub(super) async fn authenticate(
++        &mut self,
++        sender: &mut hyper::client::conn::http1::SendRequest<RdgBody>,
++        context: &RdgRequestContext<'_>,
++        spn: &str,
++        cookies: &mut GatewayCookies,
++        requested: Option<GwSessionAuthentication>,
++    ) -> Result<AuthenticatedRdgResponse, Error> {
++        ensure(&self.live)?;
++        let tls = context.tls.clone().ok_or_else(rejected)?;
++        let leaf = context
++            .leaf
++            .as_deref()
++            .filter(|v| !v.is_empty())
++            .ok_or_else(rejected)?;
++        if context.websocket_upgrade
++            || context.connection_id.is_empty()
++            || spn != self.spn
++            || context.target.gw_user != self.user
++            || context.target.smart_card.is_some()
++            || !context.target.gw_pass.is_empty()
++        {
++            return Err(rejected());
++        }
++        match (context.method, requested, self.legs.as_slice()) {
++            ("RDG_OUT_DATA", None, []) if self.id.is_none() => {
++                self.id = Some(context.connection_id.to_owned())
++            }
++            ("RDG_IN_DATA", Some(GwSessionAuthentication::Http), [out])
++                if !Arc::ptr_eq(&out.tls, &tls) =>
++            {
++                self.check(1, context.connection_id).await?;
++            }
++            _ => return Err(rejected()),
++        }
++        // DER comes from this exact stream after strict chain, name AND pin.
++        // Refuse a missing or unrecognised binding before any authentication.
++        let binding = sspi::credssp::endpoint_application_data(leaf)
++            .map_err(|_| Error::new("gateway binding", GwErrorKind::GatewayIdentity))?;
++        let mut session: Option<Session> = None;
++        let mut header: Option<Zeroizing<String>> = None;
++        for _ in 0..4 {
++            let mut request = build_rdg_request(
++                context,
++                header.as_ref().map(|h| h.as_str()),
++                false,
++                cookies,
++                empty_rdg_body(),
++                false,
++            )?;
++            if let Some(value) = request.headers_mut().get_mut(hyper::header::AUTHORIZATION) {
++                value.set_sensitive(true);
++            }
++            sender
++                .ready()
++                .await
++                .map_err(|_| Error::new("HTTPPIPE", GwErrorKind::Connect))?;
++            // OUT may have expired while IN waited for the peer or MIT.
++            if context.method == "RDG_IN_DATA" {
++                self.check(1, context.connection_id).await?;
++            }
++            if let Some(current) = session.take() {
++                let owner = tls.clone();
++                session = Some(
++                    run_http_auth(move || {
++                        current.pending(&owner).map_err(|_| rejected())?;
++                        Ok(current)
++                    })
++                    .await?,
++                );
++            }
++            ensure(&self.live)?;
++            let response = sender
++                .send_request(request)
++                .await
++                .map_err(|_| Error::new("HTTPIO", GwErrorKind::Connect))?;
++            ensure(&self.live)?;
++            let status = response.status().as_u16();
++            if !matches!(status, 200 | 401) {
++                return Err(Error::new(
++                    "rdg authentication",
++                    GwErrorKind::HttpStatus(status),
++                ));
++            }
++            let field = negotiate(response.headers(), status == 200)?;
++            let input = match (session.is_some(), status, field) {
++                (false, 401, "") => Zeroizing::new(Vec::new()),
++                (true, _, value) if !value.is_empty() => {
++                    Zeroizing::new(STANDARD.decode(value).map_err(|_| rejected())?)
++                }
++                _ => return Err(rejected()),
++            };
++            let live = self.live.clone();
++            let owner = tls.clone();
++            let name = self.user.clone();
++            let service = self.spn.clone();
++            let secret = self.password.clone().ok_or_else(rejected)?;
++            let acquire = self.acquire;
++            let data = binding.clone();
++            let previous = session.take();
++            let (current, result, token) = run_http_auth(move || {
++                ensure(&live)?;
++                let mut current = match previous {
++                    Some(current) => current,
++                    None => Session::open(owner.clone(), &name, &service, &secret, data, acquire)
++                        .map_err(|_| rejected())?,
++                };
++                ensure(&live)?;
++                let mut output = Zeroizing::new(Vec::new());
++                let result = current.step(&input, &mut output).map_err(|_| rejected())?;
++                ensure(&live)?;
++                match result {
++                    SecurityStatus::Ok => current.confirm(&owner),
++                    SecurityStatus::ContinueNeeded => current.pending(&owner),
++                    _ => return Err(rejected()),
++                }
++                .map_err(|_| rejected())?;
++                ensure(&live)?;
++                Ok((current, result, output))
++            })
++            .await?;
++            ensure(&self.live)?;
++            cookies.capture(response.headers());
++            match (status, result) {
++                (200, SecurityStatus::Ok) if token.is_empty() && header.is_some() => {
++                    self.legs.push(Arc::new(Confirmed {
++                        tls,
++                        session: current,
++                    }));
++                    return Ok(AuthenticatedRdgResponse {
++                        response,
++                        session_authentication: GwSessionAuthentication::Http,
++                    });
++                }
++                (401, SecurityStatus::ContinueNeeded) if !token.is_empty() => {
++                    drain_response_body(response.into_body(), "drain rdg authentication body")
++                        .await?;
++                    let mut text = Zeroizing::new(String::from("Negotiate "));
++                    STANDARD.encode_string(token.as_slice(), &mut text);
++                    header = Some(text);
++                    session = Some(current);
++                }
++                _ => return Err(rejected()),
++            }
++        }
++        Err(rejected())
++    }
++}
++
++// A bare 200, ambiguous duplicate (even across header lines) or malformed
++// challenge cannot complete mutual authentication. Ignore other advertisements
++// on 401 only: none can ever be selected by this driver.
++fn negotiate(headers: &hyper::HeaderMap, final_response: bool) -> Result<&str, Error> {
++    let mut challenge = None;
++    for value in headers.get_all(hyper::header::WWW_AUTHENTICATE) {
++        let raw = value.to_str().map_err(|_| rejected())?;
++        if final_response && (raw.is_empty() || raw.contains(',')) {
++            return Err(rejected());
++        }
++        for field in iter_auth_challenges([raw]) {
++            match split_auth_challenge(field, "Negotiate") {
++                Some(token) if challenge.is_none() => challenge = Some(token),
++                None if !final_response => (),
++                _ => return Err(rejected()),
++            }
++        }
++    }
++    challenge.ok_or_else(rejected)
++}
 diff --git a/src/test_support.rs b/src/test_support.rs
-index 97377e7012f7e365e14ba07a6e2d42b060723e07..648934a0e0c66bf5990a5290cbece26c5c25789f 100644
+index 97377e7012f7e365e14ba07a6e2d42b060723e07..464259606745b73442d2bbbeb4a57cfdb6bbdd3f 100644
 --- a/src/test_support.rs
 +++ b/src/test_support.rs
-@@ -20,12 +20,20 @@ impl GatewayTransport {
+@@ -11,6 +11,8 @@ use crate::packet_io::{
+ };
+ use crate::{ConsentFallback, Error, GwClient, GwConnectTarget, GwConsentCallback};
+ 
++pub use sspi::{Result as GssResult, credssp::system_gss as gss};
++
+ /// In-memory gateway transport used by the registered integration tests.
+ pub struct GatewayTransport(NetworkGatewayTransport);
+ 
+@@ -20,12 +22,51 @@ impl GatewayTransport {
          out_stream: tokio::io::DuplexStream,
          in_stream: tokio::io::DuplexStream,
      ) -> Result<Self, String> {
@@ -928,10 +1333,41 @@ index 97377e7012f7e365e14ba07a6e2d42b060723e07..648934a0e0c66bf5990a5290cbece26c
 +        open_test_transport(out_stream, in_stream, false).await.map(Self)
 +    }
 +
++    /// Boundary fixture only: never constructs a GwVerifiedGateway or a real
++    /// TLS stream. Exercise the production paired HTTP driver over duplex I/O.
++    #[cfg(feature = "rustls")]
++    pub async fn connect_paired_kerberos(
++        out: tokio::io::DuplexStream,
++        input: tokio::io::DuplexStream,
++        [out_der, in_der]: [Vec<u8>; 2],
++        scenario: &str,
++        live: impl Fn() -> bool + Send + Sync + 'static,
++        acquire: gss::Acquire,
++    ) -> Result<GwClient, Error> {
++        use crate::packet_io::{HttpLeg, kerberos::Pair, open_transport_with_out_stream};
++        let target = GwConnectTarget {
++            gw_endpoint: "gateway.test:443".into(),
++            gw_user: "edge@LAB.INVALID".into(),
++            gw_pass: String::new(),
++            smart_card: None,
++            server: "target.test".into(),
++        };
++        let mut pair = Pair::new("gateway.test", &target, scenario, std::sync::Arc::new(live), acquire)?;
++        let (transport, _) = open_transport_with_out_stream(
++            HttpLeg::pinned(Box::new(out), out_der), ([127, 0, 0, 1], 0).into(), "gateway.test",
++            &target, false, Some(&mut pair), move || async move { Ok(HttpLeg::pinned(Box::new(input), in_der)) },
++        ).await?;
++        let (client, proof) = GwClient::finish_pair(target, "PTSR", 3389, transport, Some(pair), None).await?;
++        if !matches!(proof, crate::GwSignIn::KerberosPair) {
++            return Err(Error::new("missing paired proof", crate::GwErrorKind::SignInUnconfirmed));
++        }
++        Ok(client)
++    }
++
      /// Open an HTTPS gateway transport with the production TLS connection path.
      pub async fn connect_tls(
          target: &GwConnectTarget,
-@@ -108,11 +116,11 @@ impl GatewayTransport {
+@@ -108,11 +149,11 @@ impl GatewayTransport {
              client_name,
              server_port,
              self.0,

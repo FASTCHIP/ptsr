@@ -40,14 +40,32 @@ fn texts(output: &egui::FullOutput) -> impl Iterator<Item = &str> {
 }
 
 fn sspi_label(lang: Language) -> &'static str {
+    if cfg!(target_os = "linux") {
+        return lang.text("Только Kerberos · MIT GSSAPI", "Kerberos only · MIT GSSAPI");
+    }
     lang.text(
         "Только Kerberos · Windows SSPI",
         "Kerberos only · Windows SSPI",
     )
 }
 
+#[cfg(windows)]
 #[test]
 fn new_profile_offers_only_windows_sspi_for_kerberos() {
+    assert_eq!(sspi_label(Language::En), "Kerberos only · Windows SSPI");
+    check_platform_provider();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn new_profile_offers_only_platform_provider_for_kerberos() {
+    if cfg!(target_os = "linux") {
+        assert_eq!(sspi_label(Language::En), "Kerberos only · MIT GSSAPI");
+    }
+    check_platform_provider();
+}
+
+fn check_platform_provider() {
     let mut choices = Vec::new();
     let mut expected = Vec::new();
     for lang in [Language::Ru, Language::En] {
@@ -64,7 +82,7 @@ fn new_profile_offers_only_windows_sspi_for_kerberos() {
             click_label(&ctx, label, |ui| draw(ui, &mut form));
             choices.push((lang, label.to_owned(), form.draft.rdp_options.nla));
         }
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             expected.push((lang, sspi_label(lang).to_owned(), Nla::SystemKerberosOnly));
         }
     }
@@ -86,7 +104,7 @@ fn nla_choice_is_explicit_reversible_and_localized() {
             click(&mut mode, &kdc_port.to_string());
             assert_eq!(mode, Nla::KerberosOnly { kdc_port });
         }
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             click(&mut mode, sspi_label(lang));
             assert_eq!(mode, Nla::SystemKerberosOnly);
         }
@@ -134,7 +152,30 @@ fn kerberos_ui_explains_local_kdc_and_cancellation() {
     }
 }
 
-#[cfg(windows)]
+#[test]
+fn a2_gateway_kerberos_opt_in_is_independent_and_localized() {
+    use ptsr_model::rdp::gateway::Gateway;
+    for lang in [Language::Ru, Language::En] {
+        let ctx = egui::Context::default();
+        let mut route = Gateway::try_from(format!(
+            "named!edge@LAB.INVALID!gw.invalid:443 {}",
+            "35".repeat(32)
+        ))
+        .unwrap();
+        let saved = route;
+        let label = lang.text(
+            "Шлюз: только Kerberos · MIT GSSAPI (HTTP OUT и IN)",
+            "Gateway: Kerberos only · MIT GSSAPI (HTTP OUT and IN)",
+        );
+        click_label(&ctx, label, |ui| gateway_kerberos_ui(ui, lang, &mut route));
+        assert!(route.system_http() && route.is_complete());
+        assert_eq!(Gateway::try_from(String::from(route)), Ok(route));
+        click_label(&ctx, label, |ui| gateway_kerberos_ui(ui, lang, &mut route));
+        assert_eq!(route, saved);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn legacy_kdc_replacement_requires_explicit_save() {
     use ptsr_model::rdp::{Options, gateway::Gateway};

@@ -11,6 +11,15 @@ use ptsr_rdp::peer;
 use ptsr_rdp::session::rdpdr::Drive;
 use ptsr_rdp::session::{ClipboardSend, Desktop, Failure, Step};
 
+// Only the disposable loopback peer speaks NTLM. The transport takes an
+// explicit decision; a saved profile's ConfirmNtlm requires the UI first.
+fn loopback_options() -> Options {
+    Options {
+        nla: ptsr_model::rdp::Nla::Ntlm,
+        ..Default::default()
+    }
+}
+
 #[test]
 #[ignore = "requires the isolated FreeRDP peer and stdin from the worker transport runner"]
 fn production_desktop_against_disposable_freerdp() {
@@ -304,7 +313,7 @@ fn production_desktop_options_against_freerdp() {
         styles: mask & 8 == 0,
         smoothing: mask & 16 != 0,
         composition: mask & 32 != 0,
-        ..Default::default()
+        ..loopback_options()
     };
     let socket = TcpStream::connect_timeout(
         &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into(),
@@ -391,7 +400,7 @@ fn clipboard_text_crosses_both_directions_against_freerdp() {
             to_remote: true,
             to_local: true,
         },
-        ..Default::default()
+        ..loopback_options()
     };
     let mut desktop =
         Desktop::login_with_options(trusted, &username, secret, Default::default(), options)
@@ -461,7 +470,7 @@ fn clipboard_policy_refusal_keeps_remote_text_and_stops_local_against_freerdp() 
             to_remote: false,
             to_local: true,
         },
-        ..Default::default()
+        ..loopback_options()
     };
     let mut desktop =
         Desktop::login_with_options(trusted, &username, secret, Default::default(), options)
@@ -524,7 +533,7 @@ fn clipboard_policy_off_declares_no_channel_against_freerdp() {
         .unwrap();
     let options = Options {
         clipboard: Policy::default(),
-        ..Default::default()
+        ..loopback_options()
     };
     let mut desktop =
         Desktop::login_with_options(trusted, &username, secret, Default::default(), options)
@@ -602,7 +611,7 @@ fn redirected_drive_serves_peer_reads_and_writes_against_freerdp() {
         &username,
         secret,
         Default::default(),
-        Options::default(),
+        loopback_options(),
         Some(drive),
     )
     .expect("session with a redirected drive");

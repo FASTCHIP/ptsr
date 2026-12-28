@@ -17,6 +17,7 @@ pub fn pin_consent_limitation(lang: crate::Language) -> &'static str {
 pub struct Gateway {
     endpoint: [u8; 332],
     require_login: bool,
+    system_http: bool,
     identity: [u8; 128],
 }
 
@@ -33,6 +34,7 @@ impl Default for Gateway {
         Self {
             endpoint: [0; 332],
             require_login: false,
+            system_http: false,
             identity: [0; 128],
         }
     }
@@ -43,7 +45,21 @@ impl Gateway {
         self.require_login
     }
 
+    /// Independent of target NLA and of the spelling of the gateway username.
+    pub fn system_http(&self) -> bool {
+        self.system_http
+    }
+
+    /// An explicit policy edit only. Legacy routes never opt in by inference.
+    pub fn set_system_http(&mut self, enabled: bool) {
+        self.system_http = enabled;
+        self.require_login |= enabled;
+    }
+
     pub fn set_required(&mut self, required: bool) {
+        if self.system_http && !required {
+            return;
+        }
         self.require_login = required;
         if !required {
             self.identity.fill(0);
@@ -117,13 +133,19 @@ impl Gateway {
     /// A saved route must name its gateway and pin. An edited draft may remain
     /// incomplete in the form, but it can never be written to a profile.
     pub fn is_complete(&self) -> bool {
-        self.parts().is_some()
+        self.parts().is_some_and(|(host, _, _)| {
+            !self.system_http
+                || (self.require_login
+                    && super::Nla::SystemKerberosOnly.valid_for(host, self.identity()))
+        })
     }
 }
 
 impl From<Gateway> for String {
     fn from(value: Gateway) -> Self {
-        if !value.identity().is_empty() {
+        if value.system_http {
+            format!("kerberos!{}!{}", value.identity(), value.as_str())
+        } else if !value.identity().is_empty() {
             format!("named!{}!{}", value.identity(), value.as_str())
         } else if value.require_login {
             format!("login!{}", value.as_str())
@@ -137,13 +159,18 @@ impl TryFrom<String> for Gateway {
     type Error = &'static str;
     fn try_from(value: String) -> Result<Self, Self::Error> {
         // '!' is not legal in a host, so older readers reject this policy.
-        if let Some(named) = value.strip_prefix("named!") {
+        let strict = value.strip_prefix("kerberos!");
+        if let Some(named) = strict.or_else(|| value.strip_prefix("named!")) {
             let (name, address) = named.split_once('!').ok_or("invalid gateway identity")?;
             let mut route = Self::draft(address)
                 .filter(|g| g.parts().is_some())
                 .ok_or("invalid RD Gateway")?;
             if name.is_empty() || !route.set_identity(name) {
                 return Err("invalid gateway identity");
+            }
+            route.set_system_http(strict.is_some());
+            if !route.is_complete() {
+                return Err("invalid gateway Kerberos policy");
             }
             return Ok(route);
         }
@@ -159,6 +186,32 @@ impl TryFrom<String> for Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a2_gateway_kerberos_requires_an_explicit_saved_grant() {
+        let endpoint = format!("gw.invalid:443 {}", "35".repeat(32));
+        let legacy = Gateway::try_from(format!("named!edge@LAB.INVALID!{endpoint}")).unwrap();
+        assert!(!legacy.system_http());
+        let mut strict = legacy;
+        strict.set_system_http(true);
+        assert_ne!(strict, legacy);
+        strict.set_required(false);
+        assert!(strict.requires_login() && strict.is_complete());
+        let encoded = String::from(strict);
+        assert_eq!(encoded, format!("kerberos!edge@LAB.INVALID!{endpoint}"));
+        assert_eq!(Gateway::try_from(encoded), Ok(strict));
+        for invalid in ["edge", "", "LAB\\edge", "edge@LAB", "edge@a@b.invalid"] {
+            assert!(strict.set_identity(invalid));
+            assert!(strict.system_http() && !strict.is_complete());
+            assert!(Gateway::try_from(String::from(strict)).is_err());
+        }
+        assert!(strict.set_identity(legacy.identity()));
+        strict.edit_endpoint(&endpoint.replace("gw.invalid", "127.0.0.1"));
+        assert!(strict.system_http() && !strict.is_complete());
+        strict.edit_endpoint(&endpoint);
+        strict.set_system_http(false);
+        assert_eq!(strict, legacy);
+    }
 
     #[test]
     fn gateway_identity_is_separate_and_cannot_downgrade_on_invalid_edit() {
