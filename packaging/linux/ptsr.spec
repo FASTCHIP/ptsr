@@ -1,5 +1,5 @@
 Name:           ptsr
-Version:        0.1.0~alpha.6
+Version:        0.1.0~alpha.7
 Release:        1%{?dist}
 Summary:        PTSR — Personal Terminal for Sessions and Resources
 License:        MIT AND OFL-1.1
@@ -57,6 +57,10 @@ test "$cli_version" = "PTSR $cargo_version ($preview)"
 %{_datadir}/icons/hicolor/256x256/apps/ptsr.png
 
 %changelog
+* Fri Jan 01 2027 FASTCHIP - 0.1.0~alpha.7-1
+- Use a saved RDP password after explicit per-login NTLM consent.
+- Support system Kerberos on RED OS for the target and RD Gateway.
+
 * Sat Dec 26 2026 FASTCHIP - 0.1.0~alpha.6-1
 - Restore compatibility with Rust 1.94 for RDP clipboard replies.
 - Use canonical local paths in Windows drag-and-drop tests.
