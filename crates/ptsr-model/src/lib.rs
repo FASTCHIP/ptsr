@@ -866,6 +866,11 @@ pub enum Command {
         request: u64,
         answer: SecretText,
     },
+    /// One target, one verified connection. Closing the pane cancels instead.
+    UseSavedRdpPassword {
+        pane: PaneId,
+        request: u64,
+    },
     /// Separate decision for the explicit RD Gateway sign-in step.
     AnswerGatewayLogin {
         pane: PaneId,
@@ -1335,6 +1340,12 @@ pub enum Event {
         request: u64,
         label: String,
     },
+    /// Confirm NTLM on the verified target without putting the saved secret in the UI.
+    ConfirmRdpNtlm {
+        pane: PaneId,
+        request: u64,
+        label: String,
+    },
     /// Sign-in confirmation only after the provider has verified the gateway.
     GatewayLogin {
         pane: PaneId,
@@ -1602,6 +1613,7 @@ impl fmt::Debug for Command {
             Self::AnswerInteractive { .. } => "AnswerInteractive",
             Self::AnswerJump { .. } => "AnswerJump",
             Self::AnswerTrust { .. } => "AnswerTrust",
+            Self::UseSavedRdpPassword { .. } => "UseSavedRdpPassword",
             Self::AnswerGatewayLogin { .. } => "AnswerGatewayLogin",
             Self::AnswerGatewayPassword { .. } => "AnswerGatewayPassword",
             Self::AnswerGatewayTrust { .. } => "AnswerGatewayTrust",
@@ -1672,6 +1684,7 @@ impl fmt::Debug for Event {
             Self::State { .. } => "State",
             Self::Jump { .. } => "Jump",
             Self::Trust { .. } => "Trust",
+            Self::ConfirmRdpNtlm { .. } => "ConfirmRdpNtlm",
             Self::GatewayLogin { .. } => "GatewayLogin",
             Self::GatewayPassword { .. } => "GatewayPassword",
             Self::GatewayTrust { .. } => "GatewayTrust",

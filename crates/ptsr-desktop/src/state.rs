@@ -569,6 +569,11 @@ pub(crate) enum Challenge {
         request: u64,
         label: String,
     },
+    ConfirmRdpNtlm {
+        pane: PaneId,
+        request: u64,
+        label: String,
+    },
     GatewayLogin {
         pane: PaneId,
         request: u64,
@@ -585,6 +590,7 @@ impl Challenge {
         match self {
             Self::Jump { pane, .. }
             | Self::Trust { pane, .. }
+            | Self::ConfirmRdpNtlm { pane, .. }
             | Self::GatewayLogin { pane, .. }
             | Self::GatewayPassword { pane, .. }
             | Self::GatewayTrust { pane, .. }
@@ -851,6 +857,7 @@ impl Workspace {
         let auth = match &command {
             Command::AnswerJump { pane, .. }
             | Command::AnswerTrust { pane, .. }
+            | Command::UseSavedRdpPassword { pane, .. }
             | Command::AnswerGatewayLogin { pane, .. }
             | Command::AnswerGatewayPassword { pane, .. }
             | Command::AnswerGatewayTrust { pane, .. }

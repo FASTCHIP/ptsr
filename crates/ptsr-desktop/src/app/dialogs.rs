@@ -2735,6 +2735,7 @@ impl PtsrApp {
         let modal_id = egui::Id::new(("connection-challenge", pane));
         let modal_id = match challenge {
             Challenge::GatewayTrust { request, .. }
+            | Challenge::ConfirmRdpNtlm { request, .. }
             | Challenge::GatewayLogin { request, .. }
             | Challenge::GatewayPassword { request, .. } => modal_id.with(*request),
             _ => modal_id,
@@ -2777,6 +2778,11 @@ impl PtsrApp {
                         "Сверьте SHA-256 отпечаток сертификата с администратором. Доверие закрепляет этот сертификат за адресом и портом; вход выполняется отдельно.",
                         "Verify the certificate SHA-256 fingerprint with your administrator. Trust pins this certificate to the host and port; it does not sign you in.",
                     ) } else { t("Сверьте отпечаток с администратором. Подтверждение ключа не выполняет вход.", "Verify the fingerprint with your administrator. Trusting it does not sign you in.") });
+                    true
+                }
+                Challenge::ConfirmRdpNtlm { label, .. } => {
+                    ui.heading(t("Подтверждение входа по NTLM", "Confirm NTLM sign-in"));
+                    ui.label(label);
                     true
                 }
                 Challenge::GatewayLogin { host, port, .. } => {
@@ -2829,6 +2835,7 @@ impl PtsrApp {
                     ui.button(match challenge {
                         Challenge::Jump { step:ptsr_model::JumpStep::ContinueToGateway, .. } => t("Продолжить ко второму шлюзу", "Connect to second gateway"),
                         Challenge::Jump { step:ptsr_model::JumpStep::Continue, .. } => t("Продолжить к серверу", "Continue to target"),
+                        Challenge::ConfirmRdpNtlm { .. } => t("Войти с сохранённым паролем", "Sign in with saved password"),
                         Challenge::GatewayLogin { .. } => t("Войти на шлюз", "Sign in to gateway"),
                         Challenge::GatewayTrust { name_mismatch: None, .. } => t("Проверить шлюз", "Verify gateway"),
                         _ => t("Доверять", "Trust"),
@@ -2890,6 +2897,10 @@ impl PtsrApp {
                         fingerprint,
                         accept: accept && !cancel,
                     });
+                }
+                Challenge::ConfirmRdpNtlm { .. } if cancel => self.ws.cancel_rdp_login(pane),
+                Challenge::ConfirmRdpNtlm { request, .. } => {
+                    self.ws.send(Command::UseSavedRdpPassword { pane, request });
                 }
                 Challenge::GatewayLogin { request, .. } => {
                     self.ws.send(Command::AnswerGatewayLogin {

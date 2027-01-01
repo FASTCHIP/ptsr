@@ -31,6 +31,7 @@ fixture = load('rdp_fixture_helpers', 'fixture/rdp_window_peer.py')
 require = fixture.require
 TRUST = 'Verify RDP certificate'
 PROMPT = 'One-time password prompt'
+SAVED = 'Sign in with saved password'
 DESKTOP = 'RDP desktop'
 BAD_PASSWORD = 'The server refused the NLA logon.'
 BAD_CERT = 'The RDP certificate differs from the pinned certificate. Verify the change with the administrator. No password was sent.'
@@ -97,7 +98,7 @@ def peer_wait(peer, start, marker):
     wait(seen, f'fixture did not emit {marker}')
 
 
-def no_modal_until(w, terminal_condition, forbidden=(TRUST, PROMPT)):
+def no_modal_until(w, terminal_condition, forbidden=(TRUST, PROMPT, SAVED)):
     def check():
         observed = names(w)
         require(not observed.intersection(forbidden), f'unexpected dialog: {observed.intersection(forbidden)}')
@@ -457,18 +458,29 @@ def seed_home(args, home, clean, peer):
             and db['settings']['language'] == 'en', 'unexpected disposable profile layout')
 
 
-def confirm_fixture_login(w, io, peer, start, *, negative=False):
+def confirm_fixture_login(w, io, peer, start, *, saved):
     # The default profile now requires a fresh, explicit decision even when
     # the fixture stored a value. Never lower the policy to fit the test.
     require(w.owned() and peer.child.poll() is None, 'fixture is not active')
-    no_modal_until(w, lambda n: PROMPT in n, forbidden=(TRUST,))
+    if saved:
+        no_modal_until(w, lambda n: SAVED in n, forbidden=(TRUST, PROMPT, 'Manual password entry'))
+    else:
+        no_modal_until(w, lambda n: PROMPT in n, forbidden=(TRUST, SAVED))
     visible = names(w)
     label = f'{peer.user}@127.0.0.1:{peer.port} · NLA / NTLM'
     require(any(label in text for text in visible)
             and any('Continuing permits NTLM for this login only.' in text for text in visible),
             'unexpected fixture endpoint or consent mode')
     counts(peer, start, login=[])
-    sample = peer.wrong if negative else peer.good
+    if saved:
+        require('Confirm NTLM sign-in' in visible and 'Manual password entry' not in visible,
+                'a saved password must not require re-entry')
+        require(all(peer.good not in value and peer.wrong not in value for value in visible),
+                'saved password in accessibility tree')
+        w.click(SAVED)
+        no_modal_until(w, lambda n: SAVED not in n, forbidden=(TRUST, PROMPT))
+        return
+    sample = peer.good
     def secret_field():
         hits=[r for r in rows(w) if r['enabled'] and r['name']=='Manual password entry' and r['type']=='ControlType.Edit']
         require(len(hits)==1,'ambiguous or missing temporary masked password field')
@@ -479,8 +491,7 @@ def confirm_fixture_login(w, io, peer, start, *, negative=False):
     # focus from the owned UIA tree before injecting even a synthetic digit.
     require(w.command('focus_masked_field',r['name'],r).get('requested') is True, 'masked focus not requested')
     wait(lambda: secret_field()['focused'],'masked password field did not gain accessible focus',5)
-    require((len(sample) == 40 and all(c in '0123456789abcdef' for c in sample)) if negative
-            else len(sample) == 20 and sample.isascii() and sample.isdecimal(),
+    require(len(sample) == 20 and sample.isascii() and sample.isdecimal(),
             'refusing non-fixture input')
     for chunk in range(0,len(sample),4):
         io.begin_gesture()
@@ -516,13 +527,13 @@ def exercise(args, home, clean, peer, record):
         enabled(w, TRUST)
         enabled(w, peer.fingerprints['a'])
         enabled(w, f'127.0.0.1:{peer.port}')
-        require(PROMPT not in names(w) and not pin.exists(), 'trust gate asked for a password or persisted prematurely')
+        require(not {PROMPT, SAVED}.intersection(names(w)) and not pin.exists(), 'trust gate asked for a password or persisted prematurely')
         counts(peer, start, login=[])
         record('exact_leaf', {'visible_der_sha256': peer.fingerprints['a'], 'endpoint': f'127.0.0.1:{peer.port}',
                               'capture': screenshot(io, args.evidence, '01-first-trust.png')})
         w.click('Cancel')
         peer_wait(peer, start, 'QA_CLOSED')
-        require(not pin.exists() and not {TRUST, PROMPT}.intersection(names(w)), 'cancel left a pin or challenge')
+        require(not pin.exists() and not {TRUST, PROMPT, SAVED}.intersection(names(w)), 'cancel left a pin or challenge')
         record('first_trust_cancel', counts(peer, start, closed=True, login=[]))
         if '×' in names(w):
             close_tab(w)
@@ -532,7 +543,7 @@ def exercise(args, home, clean, peer, record):
         enabled(w, peer.fingerprints['a'])
         counts(peer, start, login=[])
         w.click('Trust')
-        confirm_fixture_login(w, io, peer, start)
+        confirm_fixture_login(w, io, peer, start, saved=True)
         peer_wait(peer, start, 'QA_READY')
         no_modal_until(w, lambda n: DESKTOP in n)
         peer_state = counts(peer, start, login=['QA_LOGIN 1'], ready=1)
@@ -554,7 +565,7 @@ def exercise(args, home, clean, peer, record):
         time.sleep(.35)
         require(len(peer.events()) == tail, 'tab closed but a new connection started automatically')
         start = connect(w, 'QA RDP Good', peer)
-        confirm_fixture_login(w, io, peer, start)
+        confirm_fixture_login(w, io, peer, start, saved=True)
         no_modal_until(w, lambda n: DESKTOP in n and 'QA_READY' in peer.events(start))
         fresh = observe_frame(w, io, args.evidence, '05-reconnected.png', 13, 8)
         require(pin.read_bytes() == saved, 'manual reconnect changed persisted DER pin')
@@ -567,7 +578,7 @@ def exercise(args, home, clean, peer, record):
         # Positive control for the same no-password profile used after renewal. Its prompt
         # must be detectable before we can use absence of that prompt as security evidence.
         start = connect(w, 'QA RDP Prompt', peer)
-        no_modal_until(w, lambda n: PROMPT in n, forbidden=(TRUST,))
+        no_modal_until(w, lambda n: PROMPT in n, forbidden=(TRUST, SAVED))
         counts(peer, start, login=[])
         w.click('Cancel')
         peer_wait(peer, start, 'QA_CLOSED')
@@ -578,9 +589,9 @@ def exercise(args, home, clean, peer, record):
         # Type only OUR decimal, generated, one-use fixture value into the synthetic
         # masked edit; never use SetValue, clipboard, system keyboard injection or argv.
         start = connect(w, 'QA RDP Prompt', peer)
-        no_modal_until(w, lambda n: PROMPT in n, forbidden=(TRUST,))
+        no_modal_until(w, lambda n: PROMPT in n, forbidden=(TRUST, SAVED))
         counts(peer,start,login=[])
-        confirm_fixture_login(w, io, peer, start)
+        confirm_fixture_login(w, io, peer, start, saved=False)
         # Log only the fixture lifecycle and predeclared UI states; never log field content.
         def accepted_once():
             views=names(w);events=peer.events(start)
@@ -598,7 +609,7 @@ def exercise(args, home, clean, peer, record):
         record('one_time_login_unsaved',dict(ephemeral,persisted=False))
 
         start = connect(w, 'QA RDP Wrong', peer)
-        confirm_fixture_login(w, io, peer, start, negative=True)
+        confirm_fixture_login(w, io, peer, start, saved=True)
         try:
             no_modal_until(w, lambda n: BAD_PASSWORD in n)
         except RuntimeError:
@@ -621,7 +632,7 @@ def exercise(args, home, clean, peer, record):
         no_modal_until(w, lambda n: BAD_CERT in n)
         peer_wait(peer, start, 'QA_CLOSED')
         state = counts(peer, start, closed=True, login=[])
-        require(not {TRUST, PROMPT, DESKTOP}.intersection(names(w)) and pin.read_bytes() == saved,
+        require(not {TRUST, PROMPT, SAVED, DESKTOP}.intersection(names(w)) and pin.read_bytes() == saved,
                 'same-key renewal prompted, activated, or updated the original pin')
         record('same_key_renewal_refused', {**state, 'ui': BAD_CERT, 'old_pin_sha256': qa.sha(pin),
                                            'capture': screenshot(io, args.evidence, '06-renewal-refused.png')})

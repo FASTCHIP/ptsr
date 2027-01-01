@@ -402,6 +402,22 @@ impl Workspace {
                     });
                 }
             }
+            Event::ConfirmRdpNtlm {
+                pane,
+                request,
+                label,
+            } => {
+                if self.tab(pane).is_some_and(|tab| {
+                    tab.can_authenticate() && tab.protocol == Some(Protocol::Rdp)
+                }) && !self.challenges.iter().any(|c| c.pane() == pane)
+                {
+                    self.challenges.push_back(Challenge::ConfirmRdpNtlm {
+                        pane,
+                        request,
+                        label,
+                    });
+                }
+            }
             Event::GatewayLogin {
                 pane,
                 request,

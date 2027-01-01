@@ -754,6 +754,13 @@ impl Peer for Desktop {
     }
 }
 
+// Keep target and gateway prompts distinct across retries on the same pane.
+fn next_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 // Private storage boundary. The caller owns the lock, NLA decision and prompt;
 // the production source always rechecks the pinned destination in Store.
 trait CredentialSource {
@@ -813,8 +820,8 @@ async fn credential(
         alive(lane)?;
         let p = &login.profile;
         match p.rdp_options.nla {
-            // A saved/imported password cannot silently authorize NTLM on a
-            // legacy profile or a Kerberos login. Each one needs this login's prompt.
+            // Only explicit NTLM can use a saved password without a new decision.
+            // Kerberos always requires fresh input; it never falls back to NTLM.
             Nla::ConfirmNtlm | Nla::KerberosOnly { .. } | Nla::SystemKerberosOnly => None,
             Nla::Ntlm => store.read_saved(p)?,
         }
@@ -822,6 +829,35 @@ async fn credential(
     let p = &login.profile;
     let secret = match stored {
         Some(secret) => secret,
+        None if p.rdp_options.nla == Nla::ConfirmNtlm && p.has_password => {
+            // Do not unseal the password or hold the store lock while waiting.
+            let request = next_request();
+            let reply = lane
+                .ask_checked(
+                    Expected::SavedRdpNtlm(request),
+                    Event::ConfirmRdpNtlm {
+                        pane: lane.id,
+                        request,
+                        label: login_label(p, lane.lang),
+                    },
+                    || prompt_guard(lane, s, p, Some(fp)),
+                )
+                .await?;
+            if !matches!(reply, Reply::SavedRdpNtlm(id) if id == request) {
+                bail!("Invalid saved RDP password approval");
+            }
+            // Revalidate the destination, NLA policy and leaf under the same lock
+            // as the read. A removed password must not start a second prompt.
+            let mut store = guard(s)?;
+            store.verify_login(lane, login, fp)?;
+            alive(lane)?;
+            store.read_saved(&login.profile)?.ok_or_else(|| {
+                anyhow!(lane.text(
+                    "Сохранённый пароль удалён. Подключитесь заново.",
+                    "The saved password was removed. Reconnect."
+                ))
+            })?
+        }
         None => match lane
             .ask_checked(
                 Expected::PasswordOnly,

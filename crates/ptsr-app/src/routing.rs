@@ -291,6 +291,7 @@ pub(crate) enum Reply {
         fingerprint: String,
         accept: bool,
     },
+    SavedRdpNtlm(u64),
     Password(SecretText),
     GatewayPassword(u64, SecretText),
     KeyFile {
@@ -307,6 +308,7 @@ pub(crate) enum Reply {
 pub(crate) enum Expected {
     Jump(ptsr_model::JumpStep, Option<String>),
     Trust(String),
+    SavedRdpNtlm(u64),
     GatewayLogin(u64),
     GatewayPassword(u64),
     GatewayTrust(u64, String),
@@ -325,6 +327,7 @@ impl Expected {
             (Self::PasswordOnly, Reply::Password(_)) => true,
             (Self::Credential, Reply::Password(_) | Reply::KeyFile { .. }) => true,
             (Self::Trust(want), Reply::Trust { fingerprint, .. }) => fingerprint == want,
+            (Self::SavedRdpNtlm(id), Reply::SavedRdpNtlm(request)) => id == request,
             (Self::GatewayLogin(id), Reply::GatewayLogin { request, .. }) => id == request,
             (Self::GatewayPassword(id), Reply::GatewayPassword(request, _)) => id == request,
             (

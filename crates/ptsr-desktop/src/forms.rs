@@ -826,10 +826,30 @@ impl ProfileForm {
                     });
                 }
                 if self.draft.protocol == Protocol::Rdp {
-                    ui.small(match self.mode {
-              PasswordMode::Keep if self.had_password => t("В профиле есть пароль. Если адрес и пользователь не изменятся, он будет использован после проверки сертификата.","A password is saved. It will be used after certificate verification if the endpoint and user stay unchanged."),
-              PasswordMode::Keep|PasswordMode::Clear => t("Для подключения будет запрошен разовый пароль после проверки сертификата.","A one-time password will be requested after certificate verification."),
-              PasswordMode::Type|PasswordMode::Book =>t("После сохранения этот пароль будет использован при следующем подключении, только после проверки сертификата.","After saving, this password will be used on the next connection, only after certificate verification.")});
+                    use ptsr_model::rdp::Nla;
+                    let saved = match self.mode {
+                        PasswordMode::Book | PasswordMode::Type => true,
+                        PasswordMode::Keep => self.had_password,
+                        PasswordMode::Clear => false,
+                    };
+                    ui.small(match self.draft.rdp_options.nla {
+                        Nla::KerberosOnly { .. } | Nla::SystemKerberosOnly => t(
+                            "Для Kerberos пароль вводится при каждом входе. Сохранённый пароль не используется.",
+                            "Kerberos requires a password on every sign-in. The saved password is not used.",
+                        ),
+                        Nla::ConfirmNtlm if saved => t(
+                            "После проверки сертификата подтвердите вход по NTLM. Вводить сохранённый пароль заново не нужно.",
+                            "After certificate verification, confirm NTLM sign-in. You won’t need to re-enter the saved password.",
+                        ),
+                        Nla::Ntlm if saved => t(
+                            "После проверки сертификата PTSR использует сохранённый пароль.",
+                            "PTSR will use the saved password after certificate verification.",
+                        ),
+                        _ => t(
+                            "Для подключения будет запрошен разовый пароль после проверки сертификата.",
+                            "A one-time password will be requested after certificate verification.",
+                        ),
+                    });
                 }
                 if sign_in && !compact {
                     review(self, ui, &mut provider);

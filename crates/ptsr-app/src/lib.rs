@@ -1561,6 +1561,9 @@ impl Controller {
                 &self.route(pane)?.gate,
                 Reply::GatewayPassword(request, input),
             ),
+            Command::UseSavedRdpPassword { pane, request } => {
+                answer(&self.route(pane)?.gate, Reply::SavedRdpNtlm(request))
+            }
             Command::AnswerGatewayLogin {
                 pane,
                 request,

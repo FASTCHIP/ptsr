@@ -233,7 +233,14 @@ impl CredentialSource for MemorySource {
 
     fn read_saved(&mut self, p: &ProfileMeta) -> Result<Option<SecretText>> {
         assert!(self.saved.same_destination(p));
-        assert_eq!(self.checks, 1);
+        assert_eq!(
+            self.checks,
+            if p.rdp_options.nla == Nla::ConfirmNtlm {
+                2
+            } else {
+                1
+            }
+        );
         self.reads += 1;
         Ok(Some(SecretText::new("stored-synthetic".into())))
     }
@@ -274,7 +281,7 @@ fn memory_login(mode: Nla, host: &str, user: &str) -> (Arc<Mutex<MemorySource>>,
 }
 
 #[tokio::test]
-async fn stored_secret_is_used_only_for_explicit_ntlm() {
+async fn explicit_ntlm_uses_stored_secret_without_prompt() {
     let (source, mut login) = memory_login(Nla::Ntlm, "desk.lab.invalid", "qa@LAB.INVALID");
     let (lane, rx, _halt) = make_lane();
     let secret = timeout(
@@ -291,9 +298,8 @@ async fn stored_secret_is_used_only_for_explicit_ntlm() {
 }
 
 #[tokio::test]
-async fn legacy_confirm_and_kerberos_always_prompt_and_ignore_stored_secret() {
+async fn kerberos_always_prompts_and_ignores_stored_secret() {
     for (mode, host, user, label_part) in [
-        (Nla::ConfirmNtlm, "ntlm.lab.invalid", "qa", "NLA / NTLM"),
         (
             Nla::KerberosOnly { kdc_port: 1088 },
             "desk.lab.invalid",
@@ -398,7 +404,12 @@ async fn windows_protected_ntlm_reopen() {
 #[tokio::test]
 async fn windows_protected_prompt_reopen() {
     for (mode, host, user, label_part) in [
-        (Nla::ConfirmNtlm, "ntlm.lab.invalid", "qa", "NLA / NTLM"),
+        (
+            Nla::SystemKerberosOnly,
+            "desk.lab.invalid",
+            "qa@LAB.INVALID",
+            SYSTEM_LABEL,
+        ),
         (
             Nla::KerberosOnly { kdc_port: 1088 },
             "desk.lab.invalid",
@@ -445,6 +456,213 @@ async fn windows_protected_prompt_reopen() {
             assert!(label.contains("this login only"));
         }
     }
+}
+
+async fn saved_request(rx: &std::sync::mpsc::Receiver<Event>) -> u64 {
+    loop {
+        match rx.try_recv() {
+            Ok(Event::ConfirmRdpNtlm {
+                pane: 1,
+                request,
+                label,
+            }) => {
+                assert!(label.contains("NLA / NTLM") && label.contains("this login only"));
+                assert!(!label.contains("stored-synthetic"));
+                return request;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+            _ => panic!("expected a scoped confirmation, not a password field"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_ntlm_requires_a_fresh_approval_before_each_read() {
+    let (lane, rx, _halt) = make_lane();
+    let mut previous = None;
+    for _ in 0..2 {
+        let (source, mut login) = memory_login(Nla::default(), "127.0.0.1", r"QA\operator");
+        let reply = async {
+            let request = saved_request(&rx).await;
+            assert_ne!(previous, Some(request));
+            if let Some(old) = previous {
+                assert!(answer(&lane.gate, Reply::SavedRdpNtlm(old)).is_err());
+            }
+            assert!(
+                answer(
+                    &lane.gate,
+                    Reply::GatewayLogin {
+                        request,
+                        accept: true
+                    }
+                )
+                .is_err()
+            );
+            assert!(
+                answer(
+                    &lane.gate,
+                    Reply::Password(SecretText::new("wrong route".into()))
+                )
+                .is_err()
+            );
+            assert_eq!(source.try_lock().unwrap().reads, 0);
+            answer(&lane.gate, Reply::SavedRdpNtlm(request)).unwrap();
+            assert!(answer(&lane.gate, Reply::SavedRdpNtlm(request)).is_err());
+            request
+        };
+        let (secret, request) = timeout(Duration::from_secs(2), async {
+            tokio::join!(credential(&lane, &source, &mut login, TEST_PIN), reply)
+        })
+        .await
+        .unwrap();
+        assert!(secret.unwrap().expose() == "stored-synthetic");
+        assert_eq!(source.lock().unwrap().reads, 1);
+        assert_eq!(login.profile.rdp_options.nla, Nla::ConfirmNtlm);
+        assert!(rx.try_recv().is_err());
+        previous = Some(request);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_retargeted_saved_ntlm_never_reads_password() {
+    for cancel in [true, false] {
+        let (source, mut login) = memory_login(Nla::default(), "127.0.0.1", "qa");
+        let (lane, rx, halt) = make_lane();
+        let interrupt = async {
+            let request = saved_request(&rx).await;
+            if cancel {
+                halt.send(true).unwrap();
+            } else {
+                source.try_lock().unwrap().saved.port += 1;
+                answer(&lane.gate, Reply::SavedRdpNtlm(request)).unwrap();
+            }
+        };
+        let (secret, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(credential(&lane, &source, &mut login, TEST_PIN), interrupt)
+        })
+        .await
+        .unwrap();
+        assert!(secret.is_err() && lane.gate.lock().unwrap().is_none());
+        assert_eq!(source.lock().unwrap().reads, 0);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(all(windows, feature = "desktop"))]
+#[tokio::test]
+async fn windows_account_book_default_rdp_sign_in_after_restart() {
+    use ptsr_desktop::{PtsrApp, egui};
+    use ptsr_model::Command;
+    // Use real protected storage. Only the verified loopback TLS boundary is simulated.
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let user = r"QA\operator";
+    let account = store
+        .create_account(
+            "Test account".into(),
+            user.into(),
+            SecretText::new("book fixture".into()),
+        )
+        .unwrap();
+    let profile = draft("Desktop", "127.0.0.1", 3389, user, Nla::default());
+    let saved = store
+        .save_profile(profile, PasswordChange::FromAccount(account.id))
+        .unwrap();
+    assert!(saved.has_password && saved.rdp_options.nla == Nla::ConfirmNtlm);
+    let fp = format!("SHA256:{}", "c".repeat(64));
+    store.pin_rdp_leaf(&saved.host, saved.port, &fp).unwrap();
+    drop(store);
+    let store = Store::open(home.path()).unwrap();
+    let (mut lane, events, _halt) = make_lane();
+    lane.lang = Language::Ru;
+    let (tx, commands) = std::sync::mpsc::channel();
+    let mut app = PtsrApp::new(tx, events);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut clock = 0.;
+    let mut frame = |events| {
+        clock += 0.1;
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 720.),
+                )),
+                time: Some(clock),
+                events,
+                ..Default::default()
+            },
+            |ui| app.show(ui),
+        )
+    };
+    let mut click = |name: &str, check_prompt: bool| {
+        frame(vec![]);
+        let view = frame(vec![]);
+        if check_prompt {
+            let nodes = &view
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes;
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == egui::accesskit::Role::PasswordInput)
+            );
+            assert!(commands.try_recv().is_err());
+        }
+        let pos = view
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == name => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("visible session or saved sign-in button");
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        frame(
+            [true, false]
+                .map(|pressed| egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .into(),
+        );
+    };
+    lane.publish(Event::Snapshot(store.snapshot()))
+        .await
+        .unwrap();
+    click(&format!("Desktop    {user}@127.0.0.1:3389"), false);
+    let Command::ConnectChecked { pane, target, .. } = commands.try_recv().unwrap() else {
+        panic!("expected RDP connection")
+    };
+    assert!(target.same_destination(&saved) && target.has_password);
+    lane.id = pane;
+    let mut login = Login::new(&store, target, Arc::default()).unwrap();
+    let store = Mutex::new(store);
+    lane.publish(lane.state(Stage::Authenticating, String::new()))
+        .await
+        .unwrap();
+    let approve = async {
+        click("Войти с сохранённым паролем", true);
+        let Command::UseSavedRdpPassword { pane, request } = commands.try_recv().unwrap() else {
+            panic!("expected approval without a password")
+        };
+        assert_eq!(pane, lane.id);
+        answer(&lane.gate, Reply::SavedRdpNtlm(request)).unwrap();
+    };
+    let (secret, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(biased; credential(&lane,&store,&mut login,&fp), approve)
+    })
+    .await
+    .unwrap();
+    assert!(secret.unwrap().expose() == "book fixture");
+    assert!(commands.try_recv().is_err());
 }
 
 #[tokio::test]

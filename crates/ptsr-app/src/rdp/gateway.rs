@@ -50,12 +50,6 @@ fn strict_pair(profile: &ProfileMeta, route: Gateway, linux: bool) -> Result<boo
 #[cfg(test)]
 pub(super) use mstsgu::installed;
 
-fn next_request() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 const AUTH_API: &str = "GwClient (SHA256 + consent)";
 #[cfg(test)]
 const TRANSPORT_API: &str = "test transport";
